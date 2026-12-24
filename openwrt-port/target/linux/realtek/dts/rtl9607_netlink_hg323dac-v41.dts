@@ -8,20 +8,31 @@
 
 /*
  * Netlink / V-SOL HG323DAC HW V4.1 (HG-R48080L4G)
- * SoC: RTL9607C rev C (0x96070001, subtype 0x11), 128 MiB DDR2, 128 MiB SPI SLC NAND (FM25S01A)
+ * SoC: RTL9607C rev C (OpenWrt prints subtype 11 rev B / 6831),
+ *      4x MIPS interAptiv VPEs @ 1150 MHz, 256 KiB L2, 128 MiB DDR2,
+ *      128 MiB SPI SLC NAND (FM25S01A, 0xa1:0xe4, BCH-6/512B OOB).
  *
- * Phase 1 RAM-only initramfs safety rules:
- * - Every SPI-NAND partition is marked read-only until ECC/OOB compatibility is verified.
- * - Top 2.5 MiB (0x07d80000..0x08000000, 20 blocks) is left unallocated for flash BBT.
- * - Optical TX GPIOs (gpio0 2 = TXDIS, gpio0 4 = TXPWR, gpio1 30 = INTR) are untouched.
- * - PCIe0/PCIe1 (RTL8812FE / RTL8192F) remain disabled until Phase 2 wired bring-up passes.
- * - Note: rtl960x.dtsi defines 2 VPEs (cpu@0..1); VPEs 2..3 will be enabled after initial RAM boot.
+ * Phase 2 RAM-only initramfs safety rules:
+ * - Every SPI-NAND partition remains read-only until Phase 3 validates writes
+ *   on non-boot secondary slot (k0/r0) with stock k1/r1 rollback intact.
+ * - Top 2.5 MiB (0x07d80000..0x08000000, 20 blocks) stays unallocated for BBT.
+ * - Optical TX GPIOs (gpio0 2 = TXDIS, gpio0 4 = TXPWR, gpio1 30 = INTR)
+ *   and SLIC reset (gpio0 28) are left untouched.
+ * - PCIe0 (reset gpio1 8 = GPIO 40, RTL8812FE) and PCIe1 (reset gpio1 7 = GPIO 39,
+ *   RTL8192F) are enabled strictly for Linux driver enumeration probing.
  */
 
 / {
 	compatible = "netlink,hg323dac-v41", "realtek,rtl9607c-soc";
 
 	model = "Netlink HG323DAC v4.1";
+
+	aliases {
+		led-boot = &led_power;
+		led-failsafe = &led_power;
+		led-running = &led_power;
+		led-upgrade = &led_power;
+	};
 
 	chosen {
 		bootargs = "earlycon";
@@ -33,12 +44,54 @@
 		device_type = "memory";
 		reg = <0x0 0x8000000>;
 	};
+
+	keys {
+		compatible = "gpio-keys";
+
+		/* Verified across RTL9607C reference-derived ONUs (bt-g711ax, asee-1447, dg-gr6011) */
+		reset {
+			label = "reset";
+			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_RESTART>;
+		};
+
+		wps {
+			label = "wps";
+			gpios = <&gpio1 2 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_WPS_BUTTON>;
+		};
+	};
+
+	leds {
+		compatible = "gpio-leds";
+
+		/* Matches G1_DIR bit 28 output at reset & rtl9607c_engboard / asee-1447 */
+		led_power: power {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_POWER;
+			gpios = <&gpio1 28 GPIO_ACTIVE_LOW>;
+		};
+
+		/* Matches stock startup: diag debug gpio set pin 10 state disable & engboard LED_PON */
+		led-pon {
+			color = <LED_COLOR_ID_GREEN>;
+			function = LED_FUNCTION_STATUS;
+			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
+		};
+
+		/* Matches stock startup: diag debug gpio set pin 21 state disable & engboard LED_LOS */
+		led-los {
+			color = <LED_COLOR_ID_RED>;
+			function = LED_FUNCTION_INDICATOR;
+			gpios = <&gpio0 21 GPIO_ACTIVE_LOW>;
+		};
+	};
 };
 
 &i2c_mst1 {
 	status = "okay";
 
-	/* BOSA I2C bus (Semtech GN25L95, read-only probing in Phase 1/2) */
+	/* BOSA I2C bus (Semtech GN25L95 @ 0x50/0x51, read-only probing) */
 	i2c0: i2c@0 {
 		reg = <0>;
 	};
@@ -147,4 +200,14 @@
 		SWITCH_PORT(0, 1, internal)
 		SWITCH_PORT(1, 2, internal)
 	};
+};
+
+/* PCIe0: RTL8812FE (5 GHz, reset gpio1 8 = GPIO 40) - enumeration probe only */
+&pcie0 {
+	status = "okay";
+};
+
+/* PCIe1: RTL8192F (2.4 GHz, reset gpio1 7 = GPIO 39) - enumeration probe only */
+&pcie1 {
+	status = "okay";
 };

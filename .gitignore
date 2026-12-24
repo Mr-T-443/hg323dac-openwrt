@@ -1,0 +1,46 @@
+# Large build trees / third-party clones
+build/
+build-openwrt/
+dl/
+staging_dir/
+build_dir/
+tmp/
+
+# Backups, dumps, firmware blobs, and extracted archives (never commit)
+backups/
+dumps/
+firmware/
+private/
+releases/
+photos/
+*.tar
+*.tar.gz
+*.tgz
+*.tar.xz
+*.tar.bz2
+*.zip
+*.bin
+*.BIN
+*.uImage
+*.img
+*.dtb
+*.elf
+*.ko
+*.o
+*.so
+*.xml
+
+# Credentials, private notes, keys, and local overrides
+*.key
+*.pem
+*.crt
+*.p12
+*.pfx
+*CREDENTIAL*
+*credential*
+conf_*.md
+**/conf_*.md
+.env
+*.local
+__pycache__/
+*.pyc

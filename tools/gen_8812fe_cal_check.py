@@ -78,7 +78,6 @@ EXPECTED_SCALARS: Tuple[Tuple[str, int, int, int, bool], ...] = (
 
 COUNTRYSTR_KEY = "HW_WLAN0_COUNTRYSTR"
 SENSITIVE_SUBSTR = ("MAC", "ADDR", "SSID", "PSK", "KEY", "PASS", "LOID", "SECRET")
-VALUE_TAG_RE = re.compile(r'<Value\s+Name="(HW_WLAN0_[^"]+)"\s+Value="([^"]*)"')
 HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
@@ -89,18 +88,24 @@ def is_allowed_key(name: str) -> bool:
 
 def load_hw_wlan0_keys(path: Path) -> Dict[str, str]:
     raw = path.read_text(encoding="utf-8", errors="replace")
-    keys: Dict[str, str] = {}
     try:
         root = ET.fromstring(raw)
-        for elem in root.iter("Value"):
-            name = elem.attrib.get("Name", "")
-            if is_allowed_key(name):
-                keys[name] = elem.attrib.get("Value", "")
-    except ET.ParseError:
-        for match in VALUE_TAG_RE.finditer(raw):
-            name, val = match.group(1), match.group(2)
-            if is_allowed_key(name):
-                keys[name] = val
+    except ET.ParseError as exc:
+        raise ValueError("malformed XML") from exc
+
+    is_r15_root = root.tag == "Config_Information_File_HS"
+    is_luna_root = root.tag == "Config" and root.attrib.get("Name") == "ROOT"
+    if not (is_r15_root or is_luna_root):
+        raise ValueError("unsupported XML root")
+
+    keys: Dict[str, str] = {}
+    for elem in root.iter("Value"):
+        name = elem.attrib.get("Name", "")
+        if not is_allowed_key(name):
+            continue
+        if name in keys:
+            raise ValueError(f"duplicate key: {name}")
+        keys[name] = elem.attrib.get("Value", "")
     return keys
 
 
@@ -223,7 +228,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     if not args.xml_path.is_file():
         print(f"ERROR: file not found: {args.xml_path}", file=sys.stderr)
         return 2
-    return validate_xml(args.xml_path)
+    try:
+        return validate_xml(args.xml_path)
+    except (ValueError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

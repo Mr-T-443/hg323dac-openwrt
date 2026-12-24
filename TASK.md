@@ -54,7 +54,7 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Bake `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, `wireless-regdb=y` & disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
 - [x] Document live proof, no-USB note & deferred items in `docs/PHASE6_RTL8192FR_BRINGUP.md` and `README.md` (`db0b2d0`)
 - [ ] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
-  - Ready to dispatch `build-initramfs.yml` with `hg323dac-wifi24-test.config` after merging to `main`
+  - CI run `51683298213` in progress (~9m elapsed)
 - [ ] Live phone/client connect test (`CH 6 HT20`, then `HT40+` coex `HT_SCAN` completion, `tx_bd_err=0`, `tx_stall=0`, throughput & RAM/temp)
 - [ ] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile once client test passes
 
@@ -64,8 +64,11 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Add `docs/PHASE6_RTL8812FR_PLAN.md` + `tools/gen_8812fe_cal_check.py` (`661d89e`)
 - [x] Add `tools/test_gen_8812fe_cal_check.py` (10/10 unit tests) + `docs/PHASE6_RTL8812FR_BRINGUP.md` (`4194581`)
 - [x] **M1** — Safe probe-only `10ec:f812` module + pure `48 B` TXDESC / `24 B` RXDESC / `128 B` TX page / `0x1fff` tag / `64 B` HALMAC FW header / `798 B` `F12C` cal record + 1M-iter ASan/UBSan fuzz tests + MIPS32r2 BE `.ko` compile (`2366d5b`)
-- [ ] **M2** — `InitPON88XX` power sequence + MIPS 3081 FW loader (user-staged stock `v3.6` `rtl8812Ffw.bin`, never committed) + `scripts/apply-port.sh` staging
-  - Next milestone after current merge/CI checkpoint
+- [x] **M1.5** — `rtl8812fe` conditional staging in `scripts/apply-port.sh`, 5 GHz `keep.d` paths, opt-in `hg323dac-wifi5-test.config` (`c4214d9`)
+- [x] **M1.6** — Unit-local `798 B` `F12C` cal builder `tools/gen_8812fe_cal.py` + 8/8 unittest suite incl. ASan/UBSan C parser cross-check (`c7c5706`)
+- [x] **M2 (offline logic)** — Pure `InitPON88XX` power-seq + MIPS 3081 FW loader (`rtl8812fe_hw.h/.c`, DMEM/IMEM/EMEM, DDMA ch0, `0xc078`, fail-closed rollback) + 50k-iter ASan/UBSan mock-MMIO tests + MIPS32r2 BE `.ko` link (`ec525c9`)
+- [ ] **M2b (live transport)** — Wire PCIe 48 B TXDESC `send_page` callback + DMA ownership/fencing, opt-in `&pcie0` test DTS, verify `rtl8812Ffw.bin` segment bases against authorized stock `v3.6` image, and compile-test `hg323dac-wifi5-test.config` in CI
+  - Next milestone once `51683298213` finishes
 - [ ] **M3** — RX-only bring-up + `&pcie0` thermal delta measurement (`pcie0` on vs off)
 - [ ] **M4** — Non-DFS 20 MHz controlled TX/AP test with `RFE Type 0` verification
 - [ ] **M5** — `VHT40`/`VHT80` + regulatory/no-IR/DFS compliance
@@ -77,10 +80,13 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] `docs/INSTALLATION.md` (`a1de69e`)
 - [x] Decouple `dl` cache key to `hg323-dl-v3-${OPENWRT_COMMIT}` across both workflows + add `docs/CI_BUILD_SPEED.md` (`e70d41e`)
 - [ ] Measure CI build speedup after `CONFIG_KERNEL_DEBUG_INFO=n` + `hg323-dl-v3`
+  - CI run `51683298213` in progress (~9m elapsed)
 - [ ] Dry-run `workflow_dispatch` on `weekly-release.yml` (`publish_release=false`) to confirm `wired-router` and `minimal-onu` compile green
+  - CI run `51683353432` in progress (~9m elapsed)
 - [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` (check `du -sh` in next CI run)
 - [ ] Merge `feat/p6-wifi-8192fr` -> `main` once validated
 
 ## Deferred — Last Priority
+- [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)
 - [ ] **Live 2nd-floor BSNL FTTH test:** reconnect fiber, verify `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack IPv4/IPv6 PPPoE + raw vs SQM/CAKE throughput + daily/weekly NTP/reconnect checks
 - [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** SLIC bring-up + `rtkfxs` + `baresip` (only after Phases 6–7 & live PPPoE are finalized)

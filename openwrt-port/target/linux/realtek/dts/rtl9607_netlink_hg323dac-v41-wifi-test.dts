@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+/*
+ * Opt-in experimental Wi-Fi / PCIe test DTS overlay for Netlink HG323DAC v4.1.
+ *
+ * WARNING:
+ *   - For isolated RAM-boot experiments only; NOT wired into default builds
+ *     or scripts/apply-port.sh.
+ *   - Enabling both PCIe PHYs without wireless drivers raised SoC die
+ *     temperature by +10 C (47.0 C -> 57.0 C) in Phase 2 bench tests.
+ *   - Optical laser defaults in rtl9607_netlink_hg323dac-v41.dts remain
+ *     unchanged (TX_DISABLE asserted HIGH, epon_auto_init=0).
+ *
+ * Base topology:
+ *   - Includes rtl9607_netlink_hg323dac-v41.dts -> rtl9607c-vb.dtsi ->
+ *     rtl960x.dtsi (rtl9607c-vb.dtsi only overrides pcie0_phy/pcie1_phy
+ *     compatibles; pcie0/pcie1 host nodes live in rtl960x.dtsi).
+ *   - gpio1 8 (GPIO 40) and gpio1 7 (GPIO 39) are unused by LEDs/keys on v4.1.
+ *
+ * To isolate thermal draw of a single radio, set the other node back to
+ * status = "disabled"; before compiling.
+ */
+
+#include "rtl9607_netlink_hg323dac-v41.dts"
+
+/ {
+	model = "Netlink HG323DAC v4.1 (experimental Wi-Fi test)";
+};
+
+/*
+ * PCIe0 (18b20000.pcie): RTL8812FE 5 GHz (10ec:f812), revB Gen2x1 PHY.
+ * Stock Linux 3.18 reported IRQ 65 (GIC_SHARED 49 + 16).
+ * TODO: Verify live IRQ assignment after pci_enable_device() (Phase 2 saw
+ *       irq=255 prior to driver bind), INTx swizzling through root port
+ *       0000:00:00.0 (10ec:8196), and negotiated Gen1/Gen2 link speed.
+ */
+&pcie0 {
+	interrupt-map-mask = <0 0 0 7>;
+	interrupt-map = <0 0 0 1 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 2 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 3 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 4 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>;
+	status = "okay";
+};
+
+/*
+ * PCIe1 (18b00000.pcie): RTL8192F 2.4 GHz (10ec:818c), revB Gen1x1 PHY.
+ * Stock Linux 3.18 reported IRQ 66 (GIC_SHARED 50 + 16), shared on stock
+ * with gpio_wps_button_interrupt (OpenWrt separates gpio1 onto GIC_SHARED 22).
+ * TODO: Verify live IRQ assignment after pci_enable_device() (Phase 2 saw
+ *       irq=255 prior to driver bind), INTx swizzling through root port
+ *       0001:00:00.0 (10ec:8196), and confirm zero spurious IRQ sharing with
+ *       gpio1/wps button presses.
+ */
+&pcie1 {
+	interrupt-map-mask = <0 0 0 7>;
+	interrupt-map = <0 0 0 1 &gic GIC_SHARED 50 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 2 &gic GIC_SHARED 50 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 3 &gic GIC_SHARED 50 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 4 &gic GIC_SHARED 50 IRQ_TYPE_LEVEL_HIGH>;
+	status = "okay";
+};

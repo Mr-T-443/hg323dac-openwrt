@@ -11,9 +11,9 @@ ow = pathlib.Path(sys.argv[1])
 net_f = ow / "target/linux/realtek/base-files/etc/board.d/02_network"
 ns = net_f.read_text()
 if "netlink,hg323dac-v41" not in ns:
-    anchor = "\tdigisol,dg-gr6011|\\"
+    anchor = "\talphion,asee-1447|\\"
     assert anchor in ns, f"anchor not found in {net_f}"
-    ns = ns.replace(anchor, "\tdigisol,dg-gr6011|\\\n\tnetlink,hg323dac-v41|\\", 1)
+    ns = ns.replace(anchor, "\talphion,asee-1447|\\\n\tnetlink,hg323dac-v41|\\", 1)
     net_f.write_text(ns)
     print(f"Patched {net_f}")
 else:

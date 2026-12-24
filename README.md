@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 6 (`2.4 GHz` `RTL8192FR`, CI `51678399506`) live-verified AP (`CH 6` `HT20` `WPA2-CCMP` `AP-ENABLED`) + Phase 5.5 (`ffd2fcd` / run `51673339749`) verified live (laser OFF at boot):** `pcie1 2.5 GT/s 10ec:818c`, `FW v7.3 (31136 B, boot=20 ms)`, `RFE=3 ther=35 xcap=32`, `LCK=1`, `IQK=1`, `GIC 57`, passive scan OK, `bcn_ok=38` in `4 s` (`tx_dma_reclaimed=2`, `rx_ok=30`, `tag_err=0`, `irq=70`), die temp `46.0 °C`, `MemAvailable 63.1 MiB`, `laser=0` / `gpio-2` & `gpio-4` hi. Prior Phase 5.5 proved `GN25L95` `PW2` unlock (`T2` non-`ff`), `gpio0-4` active-low `TXPWR` (`9.99 mA` / `1749 uW` / `+2.43 dBm`, `A2[0x6e]=0x00`), `1.06 s` `pulse_timeout`, and `hg323dac-maint`. **No physical USB connector is populated** on v4.1 (silkscreen/footprint only; USB drivers omitted). **Next / deferred:** `HT40+` coex `HT_SCAN` client test, live BSNL FTTH `reg_ack` + `oamd` `OPERATIONAL`, PPPoE 2nd-floor test, and FXS/VoIP (`IC12` MaxLinear `SLLU4`, last priority).
+> **Status:** **`weekly-release.yml` dry-run PASSED (`51683353432`: `minimal-onu` + `wired-router` green, `prune-caches` green, `22m42s`) · `RTL8812FR` (`5 GHz`) M1/M1.5/M1.6/M2 offline + M2b prep complete · Phase 6 (`2.4 GHz` `RTL8192FR`, CI `51678399506`) live-verified AP (`CH 6` `HT20` `WPA2-CCMP` `AP-ENABLED`) + Phase 5.5 (`ffd2fcd` / run `51673339749`) verified live (laser OFF at boot):** `pcie1 2.5 GT/s 10ec:818c`, `FW v7.3 (31136 B, boot=20 ms)`, `RFE=3 ther=35 xcap=32`, `LCK=1`, `IQK=1`, `GIC 57`, passive scan OK, `bcn_ok=38` in `4 s` (`tx_dma_reclaimed=2`, `rx_ok=30`, `tag_err=0`, `irq=70`), die temp `46.0 °C`, `MemAvailable 63.1 MiB`, `laser=0` / `gpio-2` & `gpio-4` hi. Prior Phase 5.5 proved `GN25L95` `PW2` unlock (`T2` non-`ff`), `gpio0-4` active-low `TXPWR` (`9.99 mA` / `1749 uW` / `+2.43 dBm`, `A2[0x6e]=0x00`), `1.06 s` `pulse_timeout`, and `hg323dac-maint`. **No physical USB connector is populated** on v4.1 (silkscreen/footprint only; USB drivers omitted). See [`TASK.md`](TASK.md) for live progress. **Next / deferred:** `RTL8812FR` M2b live wire/test, `HT40+` coex `HT_SCAN` client test, live BSNL FTTH `reg_ack` + `oamd` `OPERATIONAL`, PPPoE 2nd-floor test, and FXS/VoIP (`IC12` MaxLinear `SLLU4`, last priority).
 
 ## Hardware Snapshot
 
@@ -17,7 +17,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 | Optical / BOSA | **Semtech GN25L95** (`I2C_PORT=0`, `INTR_PIN=62`, `TXDIS_PIN=2`, `TXPWR_PIN=4`) — EPON-focused; GPON untested |
 | FXS / SLIC | MaxLinear **SLLU4** (`IC12`, `DUSLIC XS` family, `slic_id=3`, `slic_md=3`, `ZSI_ISI_PIN_MODE=0x40018c7`) — deferred / last priority |
 | USB | No physical USB connector populated on HW V4.1 (silkscreen/footprint only); USB drivers intentionally omitted |
-| Wi-Fi (PCIe) | `wlan0` **RTL8812FR** (`10ec:f812`, 5 GHz, PCIe0 RST GPIO 40, no Linux `6.18` driver yet; disabled) · `wlan1` **RTL8192FR** (`IC11`, `10ec:818c`, 2.4 GHz, PCIe1 RST GPIO 39, `2.5 GT/s`) — live-verified on native `mac80211` `rtl8192fe` (CI `51678399506`, `CH 6` `HT20` `WPA2-CCMP` AP, `46.0 °C`, `63.1 MiB` `MemAvailable`) |
+| Wi-Fi (PCIe) | `wlan0` **RTL8812FR** (`10ec:f812`, 5 GHz, PCIe0 RST GPIO 40, disabled by default; M1/M1.5/M1.6/M2 offline + M2b prep complete) · `wlan1` **RTL8192FR** (`IC11`, `10ec:818c`, 2.4 GHz, PCIe1 RST GPIO 39, `2.5 GT/s`) — live-verified on native `mac80211` `rtl8192fe` (CI `51678399506`, `CH 6` `HT20` `WPA2-CCMP` AP, `46.0 °C`, `63.1 MiB` `MemAvailable`) |
 | Serial Console | `ttyS0` at `0x18002000` (IRQ 39), `115200 8N1` |
 
 ## Safety & Privacy Rules
@@ -34,20 +34,26 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 
 ## Layout
 
+- [`TASK.md`](TASK.md) — Live tracker covering all phases, sub-phases, merges, and verification status.
 - `.github/workflows/build-initramfs.yml` — Multi-layer cached, all-core Phase 1 `initramfs` CI build (`dl` + `feeds/packages` + host/toolchain + `ccache`, `XZ_DEFAULTS=-T0`, `ZSTD_NBTHREADS=0`, always-save caches on failure).
-- `docs/PHASE0_FINDINGS.md` — Verified Phase 0 hardware, flash, ECC, U-Boot env, port-mapping, and backup summary.
-- `docs/UBOOT_FINDINGS.md` — Captured `Phoebus#` U-Boot 2020.01 / Bismarck Preloader 3.7 specs, OOB/ECC layout, and boot command reference.
-- `docs/PHASE1_BOOT_VERIFIED.md` — Verified RAM-boot CI artifact, 4-VPE/L2/RAM stats, BCH-6/512B MD5 match, `iperf3` throughput, `fw_env.config`, and `GN25L95` I2C results.
-- `docs/PHASE2_VERIFIED.md` — Verified `3m 00s` warm CI build, auto `fw_env.config`, 3 LEDs + 2 IRQ keys, `RTL8812FE` + `RTL8192F` PCIe enumeration, and `+10 °C` thermal delta.
-- `docs/PHASE3_VERIFIED.md` — Verified single-slot persistent SPI-NAND install (`5 MiB` raw `kernel` + `109 MiB` `ubi`), BCH-6/512B write proof (`Phoebus#` `iminfo` OK), and cold-reboot UBIFS persistence.
-- `docs/PHASE4_XPON_PORT.md` — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
-- `docs/PHASE4_VERIFIED.md` — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
-- `docs/PHASE5_VERIFIED.md` — Verified Phase 5 (`95abe8e` / run `51652503189`), cold-boot `PONPBO` `BIT(5)|BIT(25)` unlock, `pon-track` UAF fix, `eth0` IRQ `24` pinning, `keep.d`, and unused daemon cleanup.
-- `docs/PHASE5_5_TX_DEBUG.md` — Verified Phase 5.5 (`ffd2fcd` / run `51673339749`) `GN25L95` `PW2` unlock, `gpio0-4` active-low `TXPWR`, `+2.43 dBm` pure-driver TX proof, `pulse_timeout` cutoff, and `hg323dac-maint`.
-- `docs/PHASE6_WIFI_RESEARCH.md` — Phase 6 Wi-Fi feasibility matrix (`RTL8812FR` / `RTL8192FR`), `irq=255` / GIC analysis, MIPS BE risks, and opt-in PCIe overlay DTS.
-- `docs/PHASE6_RTL8192FR_BRINGUP.md` — Live-verified `HG323DAC` v4.1 2.4 GHz `RTL8192FR` proof (CI `51678399506`), driver audit, offline cal generator usage, and bring-up checklist.
-- `docs/PHASE6_RTL8812FR_PLAN.md` — Phase 6 5 GHz `RTL8812FR` `mac80211` feasibility plan and `HW_WLAN0` schema validator notes.
-- `docs/INSTALLATION.md` — End-to-end public build, RAM-boot test, persistent NAND install, calibration staging, rollback, and troubleshooting guide.
+- [`docs/HARDWARE_NOTES.md`](docs/HARDWARE_NOTES.md) — Consolidated public-safe hardware reference (SoC, DDR2/FM25S01A, `GN25L95`, Wi-Fi, `SLLU4`, unpopulated USB note, GPIO map, safe MTD rules).
+- [`docs/PHASE0_FINDINGS.md`](docs/PHASE0_FINDINGS.md) — Verified Phase 0 hardware, flash, ECC, U-Boot env, port-mapping, and backup summary.
+- [`docs/UBOOT_FINDINGS.md`](docs/UBOOT_FINDINGS.md) — Captured `Phoebus#` U-Boot 2020.01 / Bismarck Preloader 3.7 specs, OOB/ECC layout, and boot command reference.
+- [`docs/PHASE1_BOOT_VERIFIED.md`](docs/PHASE1_BOOT_VERIFIED.md) — Verified RAM-boot CI artifact, 4-VPE/L2/RAM stats, BCH-6/512B MD5 match, `iperf3` throughput, `fw_env.config`, and `GN25L95` I2C results.
+- [`docs/PHASE2_VERIFIED.md`](docs/PHASE2_VERIFIED.md) — Verified `3m 00s` warm CI build, auto `fw_env.config`, 3 LEDs + 2 IRQ keys, `RTL8812FE` + `RTL8192F` PCIe enumeration, and `+10 °C` thermal delta.
+- [`docs/PHASE3_VERIFIED.md`](docs/PHASE3_VERIFIED.md) — Verified single-slot persistent SPI-NAND install (`5 MiB` raw `kernel` + `109 MiB` `ubi`), BCH-6/512B write proof (`Phoebus#` `iminfo` OK), and cold-reboot UBIFS persistence.
+- [`docs/PHASE4_XPON_PORT.md`](docs/PHASE4_XPON_PORT.md) — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
+- [`docs/PHASE4_VERIFIED.md`](docs/PHASE4_VERIFIED.md) — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
+- [`docs/PHASE5_VERIFIED.md`](docs/PHASE5_VERIFIED.md) — Verified Phase 5 (`95abe8e` / run `51652503189`), cold-boot `PONPBO` `BIT(5)|BIT(25)` unlock, `pon-track` UAF fix, `eth0` IRQ `24` pinning, `keep.d`, and unused daemon cleanup.
+- [`docs/PHASE5_5_TX_DEBUG.md`](docs/PHASE5_5_TX_DEBUG.md) — Verified Phase 5.5 (`ffd2fcd` / run `51673339749`) `GN25L95` `PW2` unlock, `gpio0-4` active-low `TXPWR`, `+2.43 dBm` pure-driver TX proof, `pulse_timeout` cutoff, and `hg323dac-maint`.
+- [`docs/PHASE6_WIFI_RESEARCH.md`](docs/PHASE6_WIFI_RESEARCH.md) — Phase 6 Wi-Fi feasibility matrix (`RTL8812FR` / `RTL8192FR`), `irq=255` / GIC analysis, MIPS BE risks, and opt-in PCIe overlay DTS.
+- [`docs/PHASE6_RTL8192FR_BRINGUP.md`](docs/PHASE6_RTL8192FR_BRINGUP.md) — Live-verified `HG323DAC` v4.1 2.4 GHz `RTL8192FR` proof (CI `51678399506`), driver audit, offline cal generator usage, and bring-up checklist.
+- [`docs/PHASE6_RTL8812FR_PLAN.md`](docs/PHASE6_RTL8812FR_PLAN.md) — Phase 6 5 GHz `RTL8812FR` `mac80211` feasibility plan and `HW_WLAN0` schema validator notes.
+- [`docs/PHASE6_RTL8812FR_BRINGUP.md`](docs/PHASE6_RTL8812FR_BRINGUP.md) — Option B (`M1 -> M6`) bring-up checklist for 5 GHz `RTL8812FR` (`pcie0`, `10ec:f812`).
+- [`docs/PHASE6_RTL8812FR_TESTING.md`](docs/PHASE6_RTL8812FR_TESTING.md) — Operator live bench runbook (`M2b -> M4`): `verify_rtl8812f_fw.py`, `gen_8812fe_cal.py`, `wifi5-test.dts`, `probe_fw=0/1`, thermal delta, RX-only, non-DFS `20 MHz` gates, and rollback.
+- [`docs/CI_BUILD_SPEED.md`](docs/CI_BUILD_SPEED.md) — CI cache strategy (`hg323-dl-v3`), `CONFIG_KERNEL_DEBUG_INFO=n` savings, and build-time notes.
+- [`docs/PHASE8_FXS_PLAN.md`](docs/PHASE8_FXS_PLAN.md) — Deferred read-only architectural comparison and staged port plan for `IC12` MaxLinear `SLLU4` (`DUSLIC XS`) FXS SLIC.
+- [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — End-to-end public build, RAM-boot test, persistent NAND install, calibration staging, rollback, and troubleshooting guide.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/config/hg323dac-wifi24-test.config` — Built-in 2.4 GHz `RTL8192FR` Wi-Fi image config (`kmod-{cfg80211,mac80211,rtl8192fe}=y`, `wireless-regdb=y`, `wpad-basic-mbedtls`, no kernel debug info, zero OpenSSL/Python/`fw3`/USB/VoIP).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
@@ -63,8 +69,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 5. **Phase 4 (Done — RX Locked)** — XPON bring-up (`GN25L95` + local `rtkbosa_k.bin` + `PONPBO` `BIT(5)|BIT(25)` + `RTL9607C rev C V3` SerDes `rx_state=0x111`, `oamd` / `pon-track`, laser OFF). *GPON untested.*
 6. **Phase 5 (Done — Live on `192.168.5.1`)** — GUI router stack (`luci-app-onu`, `fw4`, SQM/CAKE `90/90`, DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS off, `hg323dac-tidy`, `eth0` IRQ `24` on `CPU1`, `keep.d` calibration backup).
 7. **Phase 5.5 (Offline Proof Done; WAN Deferred)** — `GN25L95` `PW2` unlock and `+2.43 dBm` pure-driver TX verified offline; live EPON registration (`epon_mac`, opt-in `laser=1`, `oamd`), PPPoE 2nd-floor test, and raw vs. SQM speed tests remain deferred.
-8. **Phase 6 (2.4 GHz Live-Verified; 5 GHz Planned)** — `RTL8192FR` (`10ec:818c`, `pcie1`) live-verified `CH 6` `HT20` `WPA2-CCMP` `AP-ENABLED` (CI `51678399506`, `46.0 °C`, `63.1 MiB` `MemAvailable`, `HT40+` coex `HT_SCAN` pending client test); `RTL8812FR` (`pcie0`, 5 GHz) stays disabled pending driver work.
-9. **Phase 7 (Configs & Docs Merged)** — Release editions (`wired-router`, `minimal-onu`), `weekly-release.yml`, `INSTALLATION.md` + rollback docs; `CONFIG_KERNEL_DEBUG_INFO*` disabled across GUI/Wi-Fi configs for faster CI builds.
+8. **Phase 6 (2.4 GHz Live-Verified; 5 GHz M1/M1.5/M1.6/M2 Offline + M2b Prep Done)** — `RTL8192FR` (`10ec:818c`, `pcie1`) live-verified `CH 6` `HT20` `WPA2-CCMP` `AP-ENABLED` (CI `51678399506`, `46.0 °C`, `63.1 MiB` `MemAvailable`, `HT40+` coex `HT_SCAN` pending client test); `RTL8812FR` (`pcie0`, 5 GHz) stays disabled by default with M1/M1.5/M1.6/M2 offline logic and M2b prep (`wifi5-test.dts`, `rtl8812fe_txpage`, `verify_rtl8812f_fw.py`) complete.
+9. **Phase 7 (`weekly-release.yml` Dry-Run PASSED)** — Release editions (`wired-router`, `minimal-onu`) verified green in `workflow_dispatch` run `51683353432` (`prune-caches` green, `release` skipped, `22m42s`), [`docs/INSTALLATION.md`](docs/INSTALLATION.md) + rollback docs, [`docs/CI_BUILD_SPEED.md`](docs/CI_BUILD_SPEED.md), and `CONFIG_KERNEL_DEBUG_INFO*` disabled across GUI/Wi-Fi configs.
 10. **Deferred (Last Priority)** — VoIP (`siproxd`) and FXS (`IC12` MaxLinear `SLLU4` / `DUSLIC XS` / `rtkfxs`). No USB drivers (v4.1 has no populated USB connector).
 
 ## License & Credits

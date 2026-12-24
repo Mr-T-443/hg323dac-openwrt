@@ -24,7 +24,7 @@ Verified live on `HG323DAC` HW V4.1 (`RTL9607C`, `mips_24kc_musl` BE, Linux `6.1
 **Packaging & hardware notes:**
 - `hg323dac-wifi24-test.config` now builds `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, and `wireless-regdb=y` into the image (no manual `apk` snapshot fetches needed after boot) and disables `CONFIG_KERNEL_DEBUG_INFO*` (also disabled in `hg323dac-gui-router.config`) for faster CI builds. Zero OpenSSL, zero Python, zero `fw3`, zero USB drivers, zero VoIP/FXS.
 - **`HG323DAC` v4.1 has NO physical USB connector populated** (silkscreen/footprint only), so USB drivers are intentionally omitted from all configs.
-- Note on reload commands below: because `kmod-rtl8192fe` is now built-in (`=y`) in `hg323dac-wifi24-test.config`, `modprobe -r` / `modprobe` only applies to module (`=m`) builds; the default `clk_mhz=25` verified cleanly on live silicon.
+- Note: `CONFIG_PACKAGE_kmod-rtl8192fe=y` bakes the `.ko` module and autoload entry into the image (no manual `apk` fetch needed); the default `clk_mhz=25` verified cleanly on live silicon.
 
 ## 1. Driver Audit Summary (`openwrt-port/package/kernel/rtl8192fe/`)
 

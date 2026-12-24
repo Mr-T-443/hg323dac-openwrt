@@ -58,6 +58,13 @@ if grep -qE '^CONFIG_PACKAGE_kmod-rtl8192fe=[ym]' "${CFG_SRC}"; then
   fi
 fi
 
+# Optional Phase 6 5 GHz Wi-Fi (opt-in RTL8812FE/FR module, GPL-2.0-only).
+if grep -qE '^CONFIG_PACKAGE_kmod-rtl8812fe=[ym]' "${CFG_SRC}"; then
+  rm -rf "${OW_DIR}/package/kernel/rtl8812fe"
+  mkdir -p "${OW_DIR}/package/kernel"
+  cp -a "${REPO_ROOT}/openwrt-port/package/kernel/rtl8812fe" "${OW_DIR}/package/kernel/rtl8812fe"
+fi
+
 # Feeds: packages (+ optional Phase 5 extras) + luci (when enabled).
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then
   (cd "${OW_DIR}" && ./scripts/feeds update packages)

@@ -45,7 +45,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
 
     steps:
       - name: Checkout repository
@@ -143,6 +143,10 @@ jobs:
           key: hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-
+
+      - name: Report cache restore hits
+        run: |
+          echo "dl hit=${{ steps.restore_dl.outputs.cache-hit }} | feeds hit=${{ steps.restore_feeds.outputs.cache-hit }} | tc hit=${{ steps.restore_tc.outputs.cache-hit }} | ccache hit=${{ steps.restore_ccache.outputs.cache-hit }}"
 
       - name: Apply HG323DAC port & generate config
         run: ./scripts/apply-port.sh openwrt "${CONFIG_FILE}"
@@ -242,6 +246,12 @@ jobs:
             openwrt/build_dir/host
             openwrt/build_dir/hostpkg
           key: hg323-tc-v1-${{ env.OPENWRT_COMMIT }}
+
+      - name: Stop lingering compilers before ccache archive (cancelled runs)
+        if: cancelled()
+        run: |
+          pkill -TERM -f 'openwrt/staging_dir/host/bin/ccache|mips-openwrt-linux-musl-' || true
+          sleep 2
 
       - name: Save ccache (always, including on failure)
         if: always()

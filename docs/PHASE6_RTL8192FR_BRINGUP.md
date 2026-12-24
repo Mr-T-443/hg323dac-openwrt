@@ -1,9 +1,30 @@
 # Phase 6 — `RTL8192FR` (`2.4 GHz`, `10ec:818c`) Bring-Up & Driver Audit
 
-**Status:** Ready for first-boot hardware validation once the experimental `hg323dac-wifi24-test.config` CI build completes.  
-**Related:** [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Phase 6 Wi-Fi Feasibility](PHASE6_WIFI_RESEARCH.md) · [`tools/gen_8192fe_cal.py`](../tools/gen_8192fe_cal.py) · [`rtl8192fe` driver README](../openwrt-port/package/kernel/rtl8192fe/src/README.md)
+**Status:** **Live-verified AP bring-up on `HG323DAC` v4.1 (`CI 51678399506`, 2.4 GHz `RTL8192FR`):** `CH 6` `HT20` `WPA2-CCMP` `AP-ENABLED` with optical laser kept OFF (`laser=0`). `HT40+` coexistence (`HT_SCAN`) client test, 2nd-floor PPPoE test, and FXS/VoIP (`IC12` MaxLinear `SLLU4`) remain deferred.  
+**Related:** [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Phase 6 Wi-Fi Feasibility](PHASE6_WIFI_RESEARCH.md) · [`tools/gen_8192fe_cal.py`](../tools/gen_8192fe_cal.py) · [`rtl8192fe` driver README](../openwrt-port/package/kernel/rtl8192fe/src/README.md) · [`hg323dac-wifi24-test.config`](../openwrt-port/config/hg323dac-wifi24-test.config)
 
 > **Privacy & safety:** Generate and stage `r15-8192fe-cal.bin` strictly offline (`chmod 0600`). Never commit HS XML exports, calibration binaries, MAC addresses, or PSKs to git. Optical laser defaults stay untouched (`TX_DISABLE` asserted HIGH, `epon_auto_init=0`).
+
+## 0. Live Hardware Verification (`HG323DAC` v4.1, CI `51678399506`)
+
+Verified live on `HG323DAC` HW V4.1 (`RTL9607C`, `mips_24kc_musl` BE, Linux `6.18.68`, `pcie1` enabled, `pcie0` disabled):
+
+| Check | Live Result |
+|---|---|
+| PCIe link & ID | `pcie1` `2.5 GT/s`, `10ec:818c` (`RTL8192FR`) |
+| Firmware | `FW v7.3` (`31136 B`, `boot=20 ms`) |
+| Calibration & RF init | `RFE=3`, `ther=35`, `xcap=32`, `LCK=1`, `IQK=1` |
+| Interrupt line | `GIC 57` |
+| Scan | Passive scan OK |
+| `hostapd` AP (`WPA2-CCMP`) | `CH 6` `HT20` `AP-ENABLED` (`bcn_ok=38` in `4 s`, `tx_dma_reclaimed=2`, `rx_ok=30`, `tag_err=0`, `irq=70`) |
+| Thermals & memory | Die temp `46.0 °C`; `MemAvailable` `63.1 MiB` |
+| Optical TX safety | `laser=0`, `gpio-2` (`TX_DISABLE`) & `gpio-4` (`TXPWR`) high |
+| Remaining / pending | `HT40+` coex `HT_SCAN` pending client test; PPPoE 2nd-floor test and FXS/VoIP (`IC12` MaxLinear `SLLU4`) remain deferred / last priority |
+
+**Packaging & hardware notes:**
+- `hg323dac-wifi24-test.config` now builds `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, and `wireless-regdb=y` into the image (no manual `apk` snapshot fetches needed after boot) and disables `CONFIG_KERNEL_DEBUG_INFO*` (also disabled in `hg323dac-gui-router.config`) for faster CI builds. Zero OpenSSL, zero Python, zero `fw3`, zero USB drivers, zero VoIP/FXS.
+- **`HG323DAC` v4.1 has NO physical USB connector populated** (silkscreen/footprint only), so USB drivers are intentionally omitted from all configs.
+- Note: `CONFIG_PACKAGE_kmod-rtl8192fe=y` bakes the `.ko` module and autoload entry into the image (no manual `apk` fetch needed); the default `clk_mhz=25` verified cleanly on live silicon.
 
 ## 1. Driver Audit Summary (`openwrt-port/package/kernel/rtl8192fe/`)
 
@@ -75,7 +96,7 @@ cat /sys/kernel/debug/ieee80211/phy0/rtl8192fe/stats
 - Pass criteria:
   - `dmesg` shows `loaded rtlwifi/r15-8192fe-cal.bin (RFE=3 ... tx2path=1)`, `FW rtlwifi/rtl8192fufw.bin ... loaded`, `PHY init done ch=...`, and `hardware started (irq=<non-255> ch=...)`.
   - `cal` reports `cal_loaded: 1 lck_ok: 1 iqk_ok: 1` with matching `xcap_afe` and non-`0xffff` `rf18` / `txagc_*`.
-  - `stats` reports `hw_started: 1 hw_failed: 0 running: 1` and incrementing `irq` counts; `/proc/interrupts` shows `rtl8192fe` bound to the `pcie1` GIC line (`GIC_SHARED 50`, stock IRQ `66`) with no collision on `gpio1`/`wps`.
+  - `stats` reports `hw_started: 1 hw_failed: 0 running: 1` and incrementing `irq` counts; `/proc/interrupts` shows `rtl8192fe` bound to the `pcie1` GIC line (live `HG323DAC` v4.1 reported `GIC 57`; earlier static DTS estimate was `GIC_SHARED 50` / stock IRQ `66`) with no collision on `gpio1`/`wps`.
 
 ### Step 4 — `clk_mhz=25` vs `clk_mhz=40` Check
 If Step 3 hits `LCK calibration timeout`, `IQK` failure, zero scan results, or wrong channel centering:

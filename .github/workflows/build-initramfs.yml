@@ -104,8 +104,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-gui-router.config') }}
+          key: hg323-dl-v3-${{ env.OPENWRT_COMMIT }}
           restore-keys: |
+            hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-
             hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-
             hg323-dl-v2-
             hg323-dl-v1-
@@ -186,7 +187,7 @@ jobs:
           elif command -v ccache >/dev/null 2>&1; then
             ccache -s || true
           fi
-          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/toolchain-* 2>/dev/null || true
+          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/hostpkg openwrt/staging_dir/toolchain-* openwrt/build_dir/host openwrt/build_dir/hostpkg 2>/dev/null || true
 
       - name: Verify initramfs image & write summary
         run: |
@@ -238,7 +239,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-gui-router.config') }}
+          key: hg323-dl-v3-${{ env.OPENWRT_COMMIT }}
 
       - name: Save OpenWrt packages feed cache
         if: always() && steps.restore_feeds.outputs.cache-hit != 'true'
@@ -282,7 +283,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for prefix in hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v1- hg323-ccache-v1-; do
+          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v1- hg323-ccache-v1-; do
             gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do

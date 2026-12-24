@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 3 persistent on SPI-NAND; Phase 4 (XPON/EPON-first) staged & building!** OpenWrt `6.18.68` boots hands-free (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `90.4M` / `85.7M` free UBIFS `/overlay`, `4/4` VPEs, `fw4`, `0` bad blocks). Phase 4 adds `GN25L95` hwmon, `pon0` (port 5), `rtl9607c-pon` (`epon_auto_init=0`, laser strictly OFF), `oamd`, `pon-track`, and `hg323dac-bosa`.
+> **Status:** **Phase 4 (EPON-first bench mode) live & persistent on SPI-NAND!** OpenWrt `6.18.68` boots hands-free (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `fw4`, `4/4` VPEs, `0` bad blocks) with `GN25L95` (`hwmon1`), standalone `pon0` (port `5`), `/dev/pon0epon`, `oam_en=0x20`, `oamd` (inert), and `pon-track` — laser strictly OFF (`tx_dis_gpio=1`, `epon_auto_init=0`). Next: **Phase 5** (LuCI, `siproxd`, SQM, DoH, Chrony, MQTT+WS).
 
 ## Hardware Snapshot
 
@@ -39,6 +39,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - `docs/PHASE1_BOOT_VERIFIED.md` — Verified RAM-boot CI artifact, 4-VPE/L2/RAM stats, BCH-6/512B MD5 match, `iperf3` throughput, `fw_env.config`, and `GN25L95` I2C results.
 - `docs/PHASE2_VERIFIED.md` — Verified `3m 00s` warm CI build, auto `fw_env.config`, 3 LEDs + 2 IRQ keys, `RTL8812FE` + `RTL8192F` PCIe enumeration, and `+10 °C` thermal delta.
 - `docs/PHASE3_VERIFIED.md` — Verified single-slot persistent SPI-NAND install (`5 MiB` raw `kernel` + `109 MiB` `ubi`), BCH-6/512B write proof (`Phoebus#` `iminfo` OK), and cold-reboot UBIFS persistence.
+- `docs/PHASE4_XPON_PORT.md` — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
+- `docs/PHASE4_VERIFIED.md` — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).
@@ -50,7 +52,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 2. **Phase 1 (Done)** — RAM-only `initramfs` boot verified (4 VPEs, 256 KiB L2, 117.9 MiB RAM, byte-exact BCH-6/512B NAND reads, `GN25L95` I2C DDM, `lan2` 1G + `iperf3`).
 3. **Phase 2 (Done)** — Auto `fw_env.config`, 3 LEDs + 2 IRQ keys, both PCIe Wi-Fi radios enumerated (`10ec:f812`, `10ec:818c`), PHY IDs `0x001cc981` verified (keep `pcie0`/`pcie1` off in wired builds to save ~10 °C).
 4. **Phase 3 (Done)** — Persistent single-slot SPI-NAND OpenWrt verified (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `boot`/`config`/BBT protected, reboot persistence OK) (dual-bank safe staging or single-slot `5 MiB` raw `kernel` + `109 MiB` `ubi` reclaiming stock slots once verified, keeping `boot`/`env`/`env2`/`config`/BBT intact).
-5. **Phase 4 (In Progress)** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
+5. **Phase 4 (Bench Done; Live Fiber Pending)** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
 6. **Phase 5** — Optional FXS (`DUSLIC XS` / `rtkfxs`) and `siproxd` parity.
 7. **Phase 6** — Optional Wi-Fi research (`RTL8812FE` / `RTL8192F`).
 8. **Phase 7** — Packaging, release workflow, `INSTALLATION.md`, and privacy audit.

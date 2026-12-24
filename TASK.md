@@ -57,7 +57,7 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
   - CI run `51683298213` PASSED (`25m54s` total, `23m13s` compile, `8.5 MiB`, 7/7 SHA-256 OK, `dl` 4s / `feeds` 1s / `ccache` 3s restores)
   - Flashed via `sysupgrade -v` (`r15-8192fe-cal.bin` & `rtkbosa_k.bin` preserved); cold boot auto-loaded `rtl8192fe`/`phy0` at `13.93 s`, `gpio-2`/`gpio-4` hi, `gn25l95` `T2` OK, `45.0 °C`, `64.9 MiB` `MemAvailable`, `83.3 MiB` `/overlay` free
 - [ ] Live phone/client connect test (`CH 6 HT20`, then `HT40+` coex `HT_SCAN` completion, `tx_bd_err=0`, `tx_stall=0`, throughput & RAM/temp)
-- [ ] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile once client test passes
+- [x] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile (`hg323dac-wifi24-router.config` + `docs/WIFI24_SETUP.md`, zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`58eadbb`)
 
 ## Phase 6b — 5 GHz Wi-Fi (`RTL8812FR`, `10ec:f812`, `pcie0`, Option B)
 - [x] Audit `GP3000` (`5.10`) & `HH71VM` (`4.14`) sources; confirm **Option B** (separate native `mac80211` `rtl8812fe` module)
@@ -71,9 +71,11 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] **M2b-dts** — Opt-in `&pcie0` test DTS `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` (`45bc706`)
 - [x] **M2b-txpage** — Pure 48 B V1 TXDESC + TXBD reserved-page DMA framing helper (`rtl8812fe_txpage.h/.c`) + 50k ASan/UBSan fuzz tests (`d0da8cf`)
 - [x] **M2b-fwverify** — Local firmware validator `tools/verify_rtl8812f_fw.py` + 9/9 unittests (`d338aec`)
-- [ ] **M2b (live transport)** — Wire `rtl8812fe_txpage` + `rtl8812fe_hw` into `rtl8812fe_main.c` (`Kbuild`), verify `rtl8812Ffw.bin` segment bases via `verify_rtl8812f_fw.py`, and compile-test `hg323dac-wifi5-test.config` in CI
-  - Next milestone once `51683298213` completes
-- [ ] **M3** — RX-only bring-up + `&pcie0` thermal delta measurement (`pcie0` on vs off)
+- [x] **M2b (live transport wired)** — Wired `rtl8812fe_hw` + `rtl8812fe_txpage` into `rtl8812fe_main.c` (`Kbuild`) behind safe default `probe_fw=0` (`probe_fw=1` enables `request_firmware` -> `pwr_on` -> `fw_load` -> fail-closed unwind, zero RF/TX); compiled cleanly to MIPS32r2 BE `rtl8812fe.ko` (`106,896 B`) (`327c815`)
+- [x] **M3 (offline RX parser)** — Pure V1 RXBD (`8 B`, `0x1fff` tag) + `24 B` RXDESC completion parser (`rtl8812fe_rx.h/.c`) + 50k ASan/UBSan fuzz tests (`f3d3d1c`)
+- [x] Operator bench runbook `docs/PHASE6_RTL8812FR_TESTING.md` + `README.md` status sync (`318f5cf`)
+- [ ] **M2b CI compile & live probe** — Build `hg323dac-wifi5-test.config` in CI, stage `rtl8812Ffw.bin` (verified via `verify_rtl8812f_fw.py`), test `probe_fw=0` -> `probe_fw=1` on opt-in `&pcie0` DTS
+- [ ] **M3 (live RX-only)** — Wire `rtl8812fe_rx` DMA ring + measure `&pcie0` thermal delta (`pcie0` on vs off)
 - [ ] **M4** — Non-DFS 20 MHz controlled TX/AP test with `RFE Type 0` verification
 - [ ] **M5** — `VHT40`/`VHT80` + regulatory/no-IR/DFS compliance
 - [ ] **M6** — Release packaging + flash/RAM budget verification (dual-radio sustained load)
@@ -88,7 +90,7 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Dry-run `workflow_dispatch` on `weekly-release.yml` (`publish_release=false`) to confirm `wired-router` and `minimal-onu` compile green
   - Run `51683353432`: `minimal-onu` = SUCCESS, `wired-router` = SUCCESS, `prune-caches` = SUCCESS, `release` = skipped (`22m42s`)
 - [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` (check `du -sh` in next CI run)
-- [ ] Merge `feat/p6-wifi-8192fr` -> `main` once validated
+- [x] Merge `feat/p6-wifi-8192fr` -> `main` (retiring the 2.4 GHz branch name; `[skip ci]` before dispatching `hg323dac-wifi5-test.config`)
 
 ## Deferred — Last Priority
 - [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)

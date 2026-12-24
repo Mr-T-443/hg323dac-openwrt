@@ -10,10 +10,11 @@ Data cross-checked from [Phase 0](PHASE0_FINDINGS.md), [Phase 2](PHASE2_VERIFIED
 
 | Controller | MMIO Base | PHY Compatible (`rtl9607c-vb.dtsi`) | Reset GPIO | Root Port -> Endpoint | Radio Role | BAR 2 (MEM) / BAR 0 (IO) | Stock `3.18` IRQ | OpenWrt `GIC_SHARED` |
 |---|---|---|---|---|---|---|---|---|
-| `pcie0` | `0x18b20000` | `realtek,rtl9607c-revB-gen2x1-pcie-phy` | `gpio1 8` (GPIO 40, active-low, free) | `0000:00:00.0` (`10ec:8196`) -> `0000:00:01.0` (`10ec:f812`) | `RTL8812FE` (5 GHz, 802.11ac) | `0x1a000000-0x1a00ffff` / `0x1000-0x10ff` | `65` (`wlan0`) | `49` (`49 + 16 = 65`) |
-| `pcie1` | `0x18b00000` | `realtek,rtl9607c-revB-gen1x1-pcie-phy` | `gpio1 7` (GPIO 39, active-low, free) | `0001:00:00.0` (`10ec:8196`) -> `0001:00:01.0` (`10ec:818c`) | `RTL8192F` (2.4 GHz, 802.11n, `2.5 GT/s`) | `0x19000000-0x1900ffff` / `0x11000-0x110ff` | `66` (`gpio_wps_button_interrupt, wlan1`) | `50` (`50 + 16 = 66`) |
+| `pcie0` | `0x18b20000` | `realtek,rtl9607c-revB-gen2x1-pcie-phy` | `gpio1 8` (GPIO 40, active-low, free) | `0000:00:00.0` (`10ec:8196`) -> `0000:00:01.0` (`10ec:f812`) | `RTL8812FR` (HAL `8812FE`, 5 GHz, 802.11ac) | `0x1a000000-0x1a00ffff` / `0x1000-0x10ff` | `65` (`wlan0`) | `49` (`49 + 16 = 65`) |
+| `pcie1` | `0x18b00000` | `realtek,rtl9607c-revB-gen1x1-pcie-phy` | `gpio1 7` (GPIO 39, active-low, free) | `0001:00:00.0` (`10ec:8196`) -> `0001:00:01.0` (`10ec:818c`) | `RTL8192FR` (`IC11`, HAL `8192FE`, 2.4 GHz, 802.11n, `2.5 GT/s`) | `0x19000000-0x1900ffff` / `0x11000-0x110ff` | `66` (`gpio_wps_button_interrupt, wlan1`) | `50` (`50 + 16 = 66`) |
 
 Notes:
+- **Verified PCB silkscreen markings (board photos):** `IC11` = `REALTEK 8192FR` (`N6DP1H1 GN27`), 5 GHz radio = `RTL8812FR` (`MB1TWP1 GN21`), FXS SLIC `IC12` = MaxLinear `SLLU4` (`SP5LK.0 2328 K`, `DUSLIC XS` family). Stock `3.18.24` uses built-in `rtl8192cd 4.0.6 (2020-06-30), SVN 11952` (`hal_Associate_8812FE` / `hal_Associate_8192FE`).
 - `pcie0` link speed (`2.5` vs `5.0 GT/s`) was not logged in [Phase 2](PHASE2_VERIFIED.md); verify on live RAM boot.
 - Both `gpio1 7` and `gpio1 8` are unused by LEDs or buttons on `HG323DAC` v4.1, so each radio can be reset and tested independently.
 - Both `pcie0` (`0x18e00000`, `0x10000` IO) and `pcie1` (`0x18c00000`, `0x10000` IO) assigned BAR 0 and BAR 2 cleanly during Phase 2 enumeration.

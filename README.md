@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 5.5 TX root cause SOLVED live (`+2.42 dBm` / `1744.6 uW`, `10 mA` bias, `A2[0x6e]=0x00` with `epon_init` + `gpio0-4` active-low `TXPWR` + `REG_BEN_TTL_OUT=1`).** Merged `GN25L95` `PW2` unlock (`92ef493`), `rtl9603d_pon` `BEN`/safety cutoffs + `hg323dac-maint` (`5146833`), and optional DT `tx-power-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>`. Next: CI build, flash, cold-boot check, then live BSNL FTTH EPON registration + VLAN `202` PPPoE.
+> **Status:** **Phase 5.5 (`ffd2fcd` / run `51673339749`) verified live on `192.168.5.1/24` (offline, laser OFF at boot):** `GN25L95` `PW2` unlock (`T2` non-`ff`), pure-driver `gpio0-4` active-low `TXPWR` (`9.99 mA` / `1749 uW` / `+2.43 dBm`, `A2[0x6e]=0x00`), `1.06 s` `pulse_timeout` auto-cutoff, `hg323dac-maint`, `69.5 MiB` `MemAvailable`, `83.9M` `/overlay` free. Phase 6 Wi-Fi research + opt-in DTS and Phase 7 release editions (`wired-router`, `minimal-onu`) + `weekly-release.yml` + `INSTALLATION.md` merged. **Next:** Live BSNL FTTH `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` PPPoE test, and first `weekly-release.yml` dispatch.
 
 ## Hardware Snapshot
 
@@ -15,8 +15,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 | Dual-Slot Env | `sw_active` / `sw_commit` / `sw_tryactive` (`k0`/`r0` slot 0, `k1`/`r1` slot 1 active/committed) |
 | Ethernet / Switch | 2× external GbE jacks (`port0 -> eth0.2`, `port1 -> eth0.3`), `pon0` WAN port 5 (`0xb8012000`, IRQ 52), CPU port 9/10 |
 | Optical / BOSA | **Semtech GN25L95** (`I2C_PORT=0`, `INTR_PIN=62`, `TXDIS_PIN=2`, `TXPWR_PIN=4`) — EPON-focused; GPON untested |
-| FXS / SLIC | **DUSLIC XS** (`slic_id=3`, `slic_md=3`, `ZSI_ISI_PIN_MODE=0x40018c7`) |
-| Wi-Fi (PCIe) | `wlan0` RTL8812FE (`10ec:f812`, 5 GHz, PCIe0 RST GPIO 40) · `wlan1` RTL8192F (`10ec:818c`, 2.4 GHz, PCIe1 RST GPIO 39) — unverified on mainline `mac80211` |
+| FXS / SLIC | MaxLinear **SLLU4** (`IC12`, `DUSLIC XS` family, `slic_id=3`, `slic_md=3`, `ZSI_ISI_PIN_MODE=0x40018c7`) |
+| Wi-Fi (PCIe) | `wlan0` **RTL8812FR** (`10ec:f812`, 5 GHz, PCIe0 RST GPIO 40) · `wlan1` **RTL8192FR** (`IC11`, `10ec:818c`, 2.4 GHz, PCIe1 RST GPIO 39) — stock `rtl8192cd 4.0.6`; no Linux `6.18` driver |
 | Serial Console | `ttyS0` at `0x18002000` (IRQ 39), `115200 8N1` |
 
 ## Safety & Privacy Rules
@@ -42,6 +42,9 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - `docs/PHASE4_XPON_PORT.md` — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
 - `docs/PHASE4_VERIFIED.md` — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
 - `docs/PHASE5_VERIFIED.md` — Verified Phase 5 (`95abe8e` / run `51652503189`), cold-boot `PONPBO` `BIT(5)|BIT(25)` unlock, `pon-track` UAF fix, `eth0` IRQ `24` pinning, `keep.d`, and unused daemon cleanup.
+- `docs/PHASE5_5_TX_DEBUG.md` — Verified Phase 5.5 (`ffd2fcd` / run `51673339749`) `GN25L95` `PW2` unlock, `gpio0-4` active-low `TXPWR`, `+2.43 dBm` pure-driver TX proof, `pulse_timeout` cutoff, and `hg323dac-maint`.
+- `docs/PHASE6_WIFI_RESEARCH.md` — Phase 6 Wi-Fi feasibility matrix (`RTL8812FR` / `RTL8192FR`), `irq=255` / GIC analysis, MIPS BE risks, and opt-in PCIe overlay DTS.
+- `docs/INSTALLATION.md` — End-to-end public build, RAM-boot test, persistent NAND install, calibration staging, rollback, and troubleshooting guide.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).

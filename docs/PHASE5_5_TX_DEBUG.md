@@ -76,4 +76,10 @@ Installed at `/usr/sbin/hg323dac-maint`; **not** registered in cron or init scri
 3. **Fix wired into repo:**
    - `gn25l95.c`: `PW2` unlock from `buf[0x24d..0x250]`, `PERSIST_OFF`-first guard, `0xc4` clear/restore, `T0`/`T2[0x80..0xf7]` cap, read-back checks.
    - `rtl9607_netlink_hg323dac-v41.dts` + `rtl9603d_pon.c`: optional `tx-power-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>` (boot default OFF = physical HIGH; enabled only inside `sds_enable_laser()` and disabled inside `sds_keep_laser_off()` / safety cutoffs).
-4. **Next:** Run CI build, flash, cold-boot verify `T2` read-back (`b1`/`b7`/`c7` non-`ff`) + `tx-power` OFF at boot, then reconnect to BSNL FTTH for `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack PPPoE.
+4. **Flashed & verified live (`ffd2fcd` / GH Actions `51673339749`, `7.9 MiB`, `133` pkgs, `7/7` SHA-256 OK):**
+   - Cold-boot `dmesg`: `gn25l95 0-0050: initialized from 1024B calibration (T2 a0=6a a5=53 a8=b8 b1=0c b7=40 bb=19 c0=de c7=03 d1=a3, laser untouched)` (`T2[0xa9..0xac]` stayed `00` benignly with warning).
+   - Cold-boot safe GPIOs: `gpio-2` (`tx-disable`) `out hi`, `gpio-4` (`tx-power`) `out hi ACTIVE LOW`; `ben_cfg:` reports `reg17=0x00002a99 cml=1 ttl=1 swing=4 txdis_dly=4 tx_dis_gpio=1 gpio0_4_dir=1 gpio0_4_dat=1`.
+   - Pure-driver TX (`echo 1 > laser` with `tx_pulse_timeout_ms=1000` + `EPON_TX_CTRL=8`, zero manual `gpio0-4` `devmem`): **`bias=9994 uA`, `TX=1740.8–1749 uW (+2.41–2.43 dBm)`, `A2[0x6e]=0x00`**, `temp_mC=24477`.
+   - Auto-cutoff fired at **`1.06 s`** (`pulse_timeout`, `trips=1`): forced `gpio0-2=hi`, `gpio0-4=hi`, `bias=0`, `tx=0`, blocked re-enable while tripped, cleared cleanly on `echo 0 > laser`.
+   - `hg323dac-maint` (`ntp-check`, `pon-health`, `reconnect` no-op when `laser!=1`) verified. `MemAvailable=69.5 MiB`, `/overlay=83.9M free (0%)`, `eth0` IRQ `24` on `CPU1`, all 6 MTDs `bad=0 corr=0`.
+5. **Next:** Reconnect to BSNL FTTH for `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack PPPoE.

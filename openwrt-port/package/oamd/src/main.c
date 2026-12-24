@@ -484,11 +484,11 @@ int main(int argc, char **argv)
 	}
 
 	if (cfg_load(&g_cfg, conf_dir) != 0) {
-		fprintf(stderr, "oamd: missing or invalid gr6011.pon.epon_mac in UCI\n");
+		fprintf(stderr, "oamd: missing or invalid hg323dac.pon.epon_mac in UCI\n");
 		return 1;
 	}
 	if (strcmp(g_cfg.mode, "epon") != 0) {
-		fprintf(stderr, "oamd: gr6011.pon.mode='%s' is not epon; exiting\n",
+		fprintf(stderr, "oamd: hg323dac.pon.mode='%s' is not epon; exiting\n",
 			g_cfg.mode);
 		return 0;
 	}
@@ -503,12 +503,12 @@ int main(int argc, char **argv)
 	/* Explicit UCI laser opt-in ONLY: never auto-enable if laser != '1'. */
 	if (g_cfg.laser) {
 		if (drv_laser_set(1) == 0)
-			say("optical laser ENABLED (gr6011.pon.laser=1)");
+			say("optical laser ENABLED (hg323dac.pon.laser=1)");
 		else
 			say("failed to enable optical laser");
 	} else {
 		(void)drv_laser_set(0);
-		say("optical laser kept OFF (gr6011.pon.laser!=1)");
+		say("optical laser kept OFF (hg323dac.pon.laser!=1)");
 	}
 
 	if (g_cfg.data_hold)
@@ -531,7 +531,7 @@ int main(int argc, char **argv)
 	memcpy(g_ctc_cfg.loid, g_cfg.loid, sizeof(g_ctc_cfg.loid));
 	memcpy(g_ctc_cfg.passwd, g_cfg.loid_passwd, sizeof(g_ctc_cfg.passwd));
 	snprintf(g_ctc_cfg.sw_ver, sizeof(g_ctc_cfg.sw_ver), "v24");
-	snprintf(g_ctc_cfg.fw_ver, sizeof(g_ctc_cfg.fw_ver), "dg-gr6011 v24");
+	snprintf(g_ctc_cfg.fw_ver, sizeof(g_ctc_cfg.fw_ver), "hg323dac v24");
 	g_ctc_cfg.accept_reboot = (uint8_t)g_cfg.accept_reboot;
 	g_ctc_cfg.swdl_reject = (uint8_t)g_cfg.swdl_reject;
 	if (drv_status(&st) == 0)

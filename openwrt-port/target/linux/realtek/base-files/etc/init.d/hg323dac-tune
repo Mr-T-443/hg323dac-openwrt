@@ -1,0 +1,54 @@
+#!/bin/sh /etc/rc.common
+# Bring standalone pon0 UP with a non-colliding locally-administered MAC (isolated from br-lan).
+# Keeps optical laser strictly OFF; never starts oamd unless epon_mac is explicitly configured.
+
+START=99
+
+_valid_unicast_mac() {
+	local mac="$1" first
+	case "$mac" in
+	[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f])
+		[ "$mac" = "00:00:00:00:00:00" ] && return 1
+		first="0x${mac%%:*}"
+		[ $((first & 1)) -eq 0 ] && return 0
+		;;
+	esac
+	return 1
+}
+
+start() {
+	local lan_mac cur_mac target_mac epon_mac wan_mac pon_mtu
+	[ -d /sys/class/net/pon0 ] || return 0
+
+	epon_mac=$(uci -q get hg323dac.pon.epon_mac 2>/dev/null | tr 'A-F' 'a-f')
+	wan_mac=$(uci -q get hg323dac.pon.wan_mac 2>/dev/null | tr 'A-F' 'a-f')
+	pon_mtu=$(uci -q get hg323dac.pon.mtu 2>/dev/null)
+	lan_mac=$(cat /sys/class/net/lan1/address /sys/class/net/br-lan/address 2>/dev/null | head -n1 | tr 'A-F' 'a-f')
+	cur_mac=$(cat /sys/class/net/pon0/address 2>/dev/null | tr 'A-F' 'a-f')
+	target_mac=""
+
+	if _valid_unicast_mac "$wan_mac" && [ "$wan_mac" != "$lan_mac" ]; then
+		target_mac="$wan_mac"
+	elif _valid_unicast_mac "$epon_mac" && [ "$epon_mac" != "$lan_mac" ]; then
+		target_mac="$epon_mac"
+	elif _valid_unicast_mac "$lan_mac" && [ -r /lib/functions/system.sh ]; then
+		. /lib/functions/system.sh
+		target_mac=$(macaddr_setbit_la "$(macaddr_add "$lan_mac" 1)" 2>/dev/null | tr 'A-F' 'a-f')
+	fi
+
+	if _valid_unicast_mac "$target_mac" && [ "$target_mac" != "$lan_mac" ] && [ "$target_mac" != "$cur_mac" ]; then
+		ip link set dev pon0 down 2>/dev/null
+		ip link set dev pon0 address "$target_mac" 2>/dev/null && \
+			logger -t hg323dac-tune "pon0 MAC set (isolated from br-lan)"
+	fi
+
+	case "$pon_mtu" in
+	''|*[!0-9]*) ;;
+	*)
+		[ "$pon_mtu" -ge 1500 ] && [ "$pon_mtu" -le 1572 ] && \
+			ip link set dev pon0 mtu "$pon_mtu" 2>/dev/null || true
+		;;
+	esac
+
+	ip link set dev pon0 up 2>/dev/null || true
+}

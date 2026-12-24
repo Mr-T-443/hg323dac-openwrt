@@ -1,15 +1,319 @@
 #!/bin/sh
+# Default persistent configuration for Netlink HG323DAC HW V4.1 (RTL9607C).
+# Default LAN IP: 192.168.5.1/24 (avoids collisions with 192.168.1.1 / 192.168.3.1).
+# FXS and VoIP are intentionally deferred; laser stays strictly OFF by default.
 
 . /lib/functions.sh
 
 case "$(board_name)" in
-netlink,hg323dac-v41)
-	cat > /etc/fw_env.config <<'CFG'
+netlink,hg323dac-v41) ;;
+*) exit 0 ;;
+esac
+
+cat > /etc/fw_env.config <<'CFG'
 /dev/mtd1 0x0 0x4000 0x20000 1
 /dev/mtd2 0x0 0x4000 0x20000 1
 CFG
-	chmod 0644 /etc/fw_env.config
-	;;
-esac
+chmod 0644 /etc/fw_env.config
+
+# Default LAN to 192.168.5.1/24; keep pon0 isolated as standalone L2 (never in br-lan).
+uci -q batch <<-EOF_NET
+	delete network.lan.ipaddr
+	add_list network.lan.ipaddr='192.168.5.1/24'
+	set network.pon=interface
+	set network.pon.device='pon0'
+	set network.pon.proto='none'
+	set network.pon.auto='1'
+	set network.lan.ip6assign='60'
+	set network.@device[0].stp='0'
+	set network.@globals[0].packet_steering='0'
+	commit network
+EOF_NET
+
+# Fail-closed firewall4 defaults.
+if { [ -x /sbin/fw4 ] || [ -x /usr/sbin/fw4 ]; } && [ -f /etc/config/firewall ]; then
+	uci -q batch <<-EOF_FW
+		set firewall.@defaults[0].syn_flood='1'
+		set firewall.@defaults[0].input='REJECT'
+		set firewall.@defaults[0].output='ACCEPT'
+		set firewall.@defaults[0].forward='REJECT'
+		commit firewall
+	EOF_FW
+fi
+
+# LAN IPv4 DHCP + IPv6 RA/SLAAC/DHCPv6-PD.
+if [ -x /usr/sbin/dnsmasq ] || [ -x /usr/sbin/odhcpd ]; then
+	[ -f /etc/config/dhcp ] || touch /etc/config/dhcp
+	uci -q batch <<-EOF_DHCP
+		set dhcp.lan=dhcp
+		set dhcp.lan.interface='lan'
+		set dhcp.wan=dhcp
+		set dhcp.wan.interface='wan'
+		set dhcp.wan.ignore='1'
+	EOF_DHCP
+	if [ -x /usr/sbin/dnsmasq ]; then
+		uci -q batch <<-EOF_DHCP4
+			set dhcp.lan.start='100'
+			set dhcp.lan.limit='150'
+			set dhcp.lan.leasetime='12h'
+			set dhcp.lan.dhcpv4='server'
+			set dhcp.@dnsmasq[0].filter_aaaa='0'
+		EOF_DHCP4
+	fi
+	if [ -x /usr/sbin/odhcpd ]; then
+		uci -q batch <<-EOF_DHCP6
+			set dhcp.lan.ra='server'
+			set dhcp.lan.dhcpv6='server'
+			set dhcp.lan.ra_slaac='1'
+			delete dhcp.lan.ra_flags
+			add_list dhcp.lan.ra_flags='managed-config'
+			add_list dhcp.lan.ra_flags='other-config'
+		EOF_DHCP6
+	fi
+	uci -q commit dhcp
+fi
+
+# Preconfigure DNS-over-HTTPS (dual-stack Cloudflare + Google, no ISP DNS, notrack_dns=0).
+if [ -x /usr/sbin/https-dns-proxy ]; then
+	touch /etc/config/https-dns-proxy
+	while uci -q delete https-dns-proxy.@https-dns-proxy[0]; do :; done
+	uci -q batch <<-EOF_HDP
+		set https-dns-proxy.config=main
+		set https-dns-proxy.config.canary_domains_icloud='1'
+		set https-dns-proxy.config.canary_domains_mozilla='1'
+		set https-dns-proxy.config.dnsmasq_config_update='*'
+		set https-dns-proxy.config.force_dns='1'
+		set https-dns-proxy.config.notrack_dns='0'
+		delete https-dns-proxy.config.force_dns_port
+		add_list https-dns-proxy.config.force_dns_port='53'
+		add_list https-dns-proxy.config.force_dns_port='853'
+		delete https-dns-proxy.config.force_dns_src_interface
+		add_list https-dns-proxy.config.force_dns_src_interface='lan'
+		set https-dns-proxy.config.procd_trigger_wan6='1'
+		set https-dns-proxy.config.user='nobody'
+		set https-dns-proxy.config.group='nogroup'
+		set https-dns-proxy.config.listen_addr='127.0.0.1'
+		set https-dns-proxy.config.force_ip_family='auto'
+		set https-dns-proxy.config.tcp_client_limit='64'
+		set https-dns-proxy.config.polling_interval='300'
+		set https-dns-proxy.config.max_idle_time='300'
+		set https-dns-proxy.config.conn_loss_time='10'
+		set https-dns-proxy.dns1=https-dns-proxy
+		set https-dns-proxy.dns1.bootstrap_dns='1.1.1.1,1.0.0.1,2606:4700:4700::1111,2606:4700:4700::1001'
+		set https-dns-proxy.dns1.resolver_url='https://cloudflare-dns.com/dns-query'
+		set https-dns-proxy.dns1.listen_port='5053'
+		set https-dns-proxy.dns1.dscp_codepoint='34'
+		set https-dns-proxy.dns2=https-dns-proxy
+		set https-dns-proxy.dns2.bootstrap_dns='8.8.8.8,8.8.4.4,2001:4860:4860::8888,2001:4860:4860::8844'
+		set https-dns-proxy.dns2.resolver_url='https://dns.google/dns-query'
+		set https-dns-proxy.dns2.listen_port='5054'
+		set https-dns-proxy.dns2.dscp_codepoint='34'
+		commit https-dns-proxy
+	EOF_HDP
+	if [ -x /usr/sbin/dnsmasq ]; then
+		uci -q set dhcp.@dnsmasq[0].noresolv='1'
+		uci -q set dhcp.@dnsmasq[0].filter_aaaa='0'
+		uci -q commit dhcp
+	fi
+	if uci -q get network.wan >/dev/null 2>&1; then
+		uci -q set network.wan.peerdns='0'
+		uci -q commit network
+	fi
+	[ -x /etc/init.d/https-dns-proxy ] && /etc/init.d/https-dns-proxy enable
+fi
+
+# Preconfigure SQM/CAKE at 90/90 Mbps on pppoe-wan (flow offloading disabled).
+if [ -x /usr/lib/sqm/run.sh ] || [ -f /etc/config/sqm ]; then
+	touch /etc/config/sqm
+	uci -q delete sqm.eth1 || true
+	uci -q batch <<-EOF_SQM
+		set sqm.wan=queue
+		set sqm.wan.enabled='1'
+		set sqm.wan.interface='pppoe-wan'
+		set sqm.wan.download='90000'
+		set sqm.wan.upload='90000'
+		set sqm.wan.qdisc='cake'
+		set sqm.wan.script='layer_cake.qos'
+		set sqm.wan.qdisc_advanced='1'
+		set sqm.wan.squash_dscp='0'
+		set sqm.wan.squash_ingress='0'
+		set sqm.wan.ingress_ecn='ECN'
+		set sqm.wan.egress_ecn='NOECN'
+		set sqm.wan.qdisc_really_really_advanced='1'
+		set sqm.wan.iqdisc_opts='nat dual-dsthost'
+		set sqm.wan.eqdisc_opts='nat dual-srchost'
+		set sqm.wan.linklayer='ethernet'
+		set sqm.wan.overhead='44'
+		set sqm.wan.linklayer_advanced='1'
+		set sqm.wan.tcMPU='64'
+		set sqm.wan.itarget='auto'
+		set sqm.wan.etarget='auto'
+		set sqm.wan.debug_logging='0'
+		set sqm.wan.verbosity='5'
+		commit sqm
+	EOF_SQM
+	if [ -f /etc/config/firewall ]; then
+		uci -q set firewall.@defaults[0].flow_offloading='0'
+		uci -q set firewall.@defaults[0].flow_offloading_hw='0'
+		uci -q commit firewall
+	fi
+	[ -x /etc/init.d/sqm ] && /etc/init.d/sqm enable
+fi
+
+# Preconfigure high-accuracy non-NTS Chrony serving LAN NTP over IPv4 only.
+if [ -x /usr/sbin/chronyd ]; then
+	uci -q set system.ntp.enabled='0'
+	uci -q set system.ntp.enable_server='0'
+	uci -q commit system
+	if [ -x /etc/init.d/sysntpd ]; then
+		/etc/init.d/sysntpd stop 2>/dev/null || true
+		/etc/init.d/sysntpd disable 2>/dev/null || true
+	fi
+	mkdir -p /etc/chrony
+	cat > /etc/chrony/chrony.conf <<'EOF_CHRONY'
+# Netlink HG323DAC v4.1 — High-Accuracy Non-NTS Chrony (IPv4-Only LAN NTP Server)
+# No local stratum (never serve fake synced time without upstream consensus).
+# Leap-smearing providers excluded.
+
+confdir /var/etc/chrony.d
+driftfile /var/run/chrony/chrony.drift
+dscp 46
+cmdport 0
+leapsecmode system
+
+minsources 3
+maxdistance 0.25
+maxjitter 0.020
+combinelimit 3
+corrtimeratio 10
+maxclockerror 1.0
+minsamples 6
+maxsamples 32
+makestep 0.5 3
+maxupdateskew 100.0
+logchange 0.5
+clientloglimit 65536
+
+server time.nplindia.org  iburst minpoll 5 maxpoll 8 polltarget 30 maxdelay 0.15 maxdelaydevratio 2.0 filter 3
+server time.nplindia.in   iburst minpoll 5 maxpoll 8 polltarget 30 maxdelay 0.15 maxdelaydevratio 2.0 filter 3
+server samay1.nic.in      iburst minpoll 5 maxpoll 8 polltarget 30 maxdelay 0.15 maxdelaydevratio 2.0 filter 3
+server samay2.nic.in      iburst minpoll 5 maxpoll 8 polltarget 30 maxdelay 0.15 maxdelaydevratio 2.0 filter 3
+server ptbtime1.ptb.de    iburst xleave minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server ptbtime2.ptb.de    iburst xleave minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server sth1.ntp.netnod.se iburst xleave minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server sth2.ntp.netnod.se iburst xleave minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server ntppool1.time.nl   iburst minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server ntppool2.time.nl   iburst minpoll 7 maxpoll 10 maxdelay 0.40 maxdelaydevratio 2.0
+server stdtime.gov.hk     iburst minpoll 6 maxpoll 10 maxdelay 0.20 maxdelaydevratio 2.0
+server ntp.nict.jp        iburst minpoll 6 maxpoll 10 maxdelay 0.25 maxdelaydevratio 2.0
+server time.cloudflare.com iburst ipv4 noselect minpoll 6 maxpoll 9 maxdelay 0.10 maxdelaydevratio 2.0
+pool in.pool.ntp.org noselect iburst maxsources 2 minpoll 7 maxpoll 10
+
+bindaddress 0.0.0.0
+allow 127.0.0.1
+allow 192.168.0.0/16
+allow 10.0.0.0/8
+allow 172.16.0.0/12
+deny ::/0
+ratelimit interval 0 burst 16 leak 2
+EOF_CHRONY
+	touch /etc/config/chrony
+	while uci -q delete chrony.@pool[0]; do :; done
+	while uci -q delete chrony.@server[0]; do :; done
+	uci -q batch <<-EOF_CHR_UCI
+		set chrony.dhcp_ntp_server=dhcp_ntp_server
+		set chrony.dhcp_ntp_server.disabled='1'
+		delete chrony.allow
+		commit chrony
+	EOF_CHR_UCI
+	[ -x /etc/init.d/chronyd ] && /etc/init.d/chronyd enable
+fi
+
+# Preconfigure lean, RAM-only LAN MQTT + WebSocket broker (Mosquitto 2.0.x + libwebsockets-mbedtls).
+# Fail-closed & disabled by default until credentials are added to /etc/mosquitto/passwd.
+if [ -x /usr/sbin/mosquitto ]; then
+	mkdir -p /etc/mosquitto
+	cat > /etc/mosquitto/mosquitto.conf <<'EOF_MOSQ'
+# Netlink HG323DAC v4.1 — Lean LAN MQTT + WebSocket Broker (Zero Flash Wear, Zero OpenSSL)
+user mosquitto
+per_listener_settings false
+
+persistence false
+autosave_interval 0
+log_dest syslog
+log_type error
+log_type warning
+log_type notice
+connection_messages false
+sys_interval 0
+
+memory_limit 4194304
+persistent_client_expiration 1h
+max_keepalive 600
+max_inflight_messages 16
+max_queued_messages 64
+max_queued_bytes 65536
+max_packet_size 65536
+message_size_limit 32768
+set_tcp_nodelay true
+allow_zero_length_clientid false
+retain_available true
+check_retain_source true
+queue_qos0_messages false
+websockets_headers_size 2048
+websockets_log_level 0
+
+allow_anonymous false
+password_file /etc/mosquitto/passwd
+
+listener 1883 192.168.5.1
+protocol mqtt
+socket_domain ipv4
+max_connections 48
+
+listener 9001 192.168.5.1
+protocol websockets
+socket_domain ipv4
+max_connections 16
+EOF_MOSQ
+	[ -f /etc/mosquitto/passwd ] || : > /etc/mosquitto/passwd
+	chmod 600 /etc/mosquitto/mosquitto.conf /etc/mosquitto/passwd
+	chown mosquitto:mosquitto /etc/mosquitto/mosquitto.conf /etc/mosquitto/passwd 2>/dev/null || true
+	touch /etc/config/mosquitto
+	uci -q set mosquitto.owrt=owrt
+	uci -q set mosquitto.owrt.use_uci='0'
+	uci -q set mosquitto.owrt.write_pid='0'
+	uci -q commit mosquitto
+	chmod 600 /etc/config/mosquitto
+	[ -x /etc/init.d/mosquitto ] && /etc/init.d/mosquitto disable 2>/dev/null || true
+fi
+
+# Create /etc/config/hg323dac with laser strictly OFF and epon_mac empty (oamd stays inert until set).
+if [ ! -f /etc/config/hg323dac ]; then
+	touch /etc/config/hg323dac
+	uci -q batch <<-EOF_HG
+		set hg323dac.pon=pon
+		set hg323dac.pon.mode='epon'
+		set hg323dac.pon.epon_mac=''
+		set hg323dac.pon.wan_mac=''
+		set hg323dac.pon.laser='0'
+		commit hg323dac
+	EOF_HG
+fi
+for f in /etc/config/hg323dac /etc/config/network /etc/config/dropbear; do
+	[ -f "$f" ] && chmod 0600 "$f"
+done
+
+[ -x /etc/init.d/hg323dac-bosa ] && /etc/init.d/hg323dac-bosa enable 2>/dev/null || true
+[ -x /etc/init.d/hg323dac-tune ] && /etc/init.d/hg323dac-tune enable 2>/dev/null || true
+
+if [ -x /usr/sbin/hg323dac-tidy ]; then
+	mkdir -p /etc/crontabs
+	touch /etc/crontabs/root
+	if ! grep -qF '/usr/sbin/hg323dac-tidy' /etc/crontabs/root; then
+		echo '*/15 * * * * /usr/sbin/hg323dac-tidy -q' >> /etc/crontabs/root
+	fi
+	[ -x /etc/init.d/cron ] && /etc/init.d/cron enable 2>/dev/null || true
+fi
 
 exit 0

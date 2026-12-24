@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OW_DIR="${1:-${REPO_ROOT}/openwrt}"
-CONFIG_FILE="${2:-hg323dac-router-base.config}"
+CONFIG_FILE="${2:-hg323dac-gui-router.config}"
 
 test -d "${OW_DIR}/target/linux/realtek" || {
   echo "ERROR: OpenWrt tree not found at ${OW_DIR}" >&2
@@ -16,10 +16,11 @@ cmp -s \
   "${REPO_ROOT}/openwrt-port/package/oamd/src/rtl9603d_epon.h"
 
 cp -r "${REPO_ROOT}/openwrt-port/target/linux/realtek/"* "${OW_DIR}/target/linux/realtek/"
-rm -rf "${OW_DIR}/package/oamd" "${OW_DIR}/package/utils/pon-track"
+rm -rf "${OW_DIR}/package/oamd" "${OW_DIR}/package/utils/pon-track" "${OW_DIR}/package/utils/hg323dac-tidy"
 cp -r "${REPO_ROOT}/openwrt-port/package/oamd" "${OW_DIR}/package/oamd"
 mkdir -p "${OW_DIR}/package/utils"
 cp -r "${REPO_ROOT}/openwrt-port/package/utils/pon-track" "${OW_DIR}/package/utils/pon-track"
+cp -r "${REPO_ROOT}/openwrt-port/package/utils/hg323dac-tidy" "${OW_DIR}/package/utils/hg323dac-tidy"
 
 python3 "${REPO_ROOT}/scripts/patch-openwrt-board.py" "${OW_DIR}"
 
@@ -44,15 +45,42 @@ TARGET_DEVICES += netlink_hg323dac-v41
 MK_EOF
 fi
 
-# Minimal feed update: only packages feed is needed (iperf3 + i2c-tools).
+CFG_SRC="${REPO_ROOT}/openwrt-port/config/${CONFIG_FILE}"
+test -f "${CFG_SRC}" || { echo "ERROR: missing config ${CFG_SRC}" >&2; exit 1; }
+
+# Feeds: packages (+ optional Phase 5 extras) + luci (when enabled).
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then
   (cd "${OW_DIR}" && ./scripts/feeds update packages)
 else
   (cd "${OW_DIR}" && ./scripts/feeds update -i)
 fi
 (cd "${OW_DIR}" && ./scripts/feeds install -p packages iperf3 i2c-tools)
+grep -q '^CONFIG_PACKAGE_sqm-scripts=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages sqm-scripts) || true
+grep -q '^CONFIG_PACKAGE_https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages https-dns-proxy) || true
+grep -q '^CONFIG_PACKAGE_chrony=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages chrony) || true
+if grep -q '^CONFIG_PACKAGE_mosquitto-nossl=y' "${CFG_SRC}"; then
+  python3 "${REPO_ROOT}/openwrt-port/package/utils/mosquitto-min/enable-ws-mbedtls.py" \
+    "${OW_DIR}/feeds/packages/net/mosquitto/Makefile"
+  (cd "${OW_DIR}" && ./scripts/feeds update -i)
+  (cd "${OW_DIR}" && ./scripts/feeds install -p packages mosquitto libwebsockets)
+fi
 python3 "${REPO_ROOT}/openwrt-port/package/utils/i2c-tools-min/strip-python.py" \
   "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile"
+
+if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
+  rm -rf "${OW_DIR}/luci-app-onu-src" "${OW_DIR}/package/luci-app-onu"
+  gh repo clone Mr-T-443/luci-app-onu "${OW_DIR}/luci-app-onu-src" -- --depth 1
+  mkdir -p "${OW_DIR}/package/luci-app-onu"
+  cp -a "${OW_DIR}/luci-app-onu-src/openwrt" "${OW_DIR}/luci-app-onu-src/src" \
+        "${OW_DIR}/luci-app-onu-src/root" "${OW_DIR}/luci-app-onu-src/htdocs" \
+        "${OW_DIR}/package/luci-app-onu/"
+  if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
+    (cd "${OW_DIR}" && ./scripts/feeds update luci)
+  fi
+  (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-light)
+  grep -q '^CONFIG_PACKAGE_luci-app-sqm=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-sqm) || true
+  grep -q '^CONFIG_PACKAGE_luci-app-https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-https-dns-proxy) || true
+fi
 
 # Keep cached host tools/toolchain stamps valid across fresh git checkouts.
 if [ -d "${OW_DIR}/staging_dir/host/stamp" ] && [ -x "${OW_DIR}/staging_dir/host/bin/ccache" ] \
@@ -61,27 +89,25 @@ if [ -d "${OW_DIR}/staging_dir/host/stamp" ] && [ -x "${OW_DIR}/staging_dir/host
   find "${OW_DIR}/tools" "${OW_DIR}/toolchain" -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
 fi
 
-cp "${REPO_ROOT}/openwrt-port/config/${CONFIG_FILE}" "${OW_DIR}/.config"
+cp "${CFG_SRC}" "${OW_DIR}/.config"
 printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> "${OW_DIR}/.config"
 make -C "${OW_DIR}" defconfig
 
-# Enforce safety invariants
+# Enforce safety & hygiene invariants
 grep -q '^CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y' "${OW_DIR}/.config" || {
   echo "ERROR: target device netlink_hg323dac-v41 not selected after defconfig!" >&2
   exit 1
 }
-if grep -q '^CONFIG_PACKAGE_libopenssl=y' "${OW_DIR}/.config"; then
-  echo "ERROR: OpenSSL unexpectedly pulled in!" >&2
-  exit 1
-fi
-if grep -q '^CONFIG_PACKAGE_firewall=y' "${OW_DIR}/.config"; then
-  echo "ERROR: legacy firewall3 unexpectedly enabled!" >&2
-  exit 1
-fi
+for banned in libopenssl firewall siproxd baresip baresip-mod-rtkfxs; do
+  if grep -q "^CONFIG_PACKAGE_${banned}=y" "${OW_DIR}/.config"; then
+    echo "ERROR: banned package ${banned} unexpectedly enabled!" >&2
+    exit 1
+  fi
+done
 if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' "${OW_DIR}/.config"; then
   grep -q '^CONFIG_PACKAGE_firewall4=y' "${OW_DIR}/.config" || {
     echo "ERROR: router SquashFS build missing firewall4!" >&2
     exit 1
   }
 fi
-grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_PON|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|oamd|pon-track|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|libopenssl)=)' "${OW_DIR}/.config" || true
+grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_PON|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|oamd|pon-track|hg323dac-tidy|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|luci-app-onu|luci-app-firewall|sqm-scripts|kmod-sched-cake|luci-app-sqm|https-dns-proxy|luci-app-https-dns-proxy|chrony|chrony-nts|mosquitto-nossl|libwebsockets-mbedtls|libopenssl|siproxd|baresip)=)' "${OW_DIR}/.config" || true

@@ -47,7 +47,7 @@
 #define RTL9603D_SYSCTL_SOC_STATE		0x044
 #define RTL9603D_SYSCTL_SOC_STATE_READY		BIT(0)
 #define RTL9603D_SYSCTL_BLOCK_EN		0x63c
-#define RTL9603D_SYSCTL_BLOCK_EN_PKTBUF		BIT(5)
+#define RTL9603D_SYSCTL_BLOCK_EN_PKTBUF		BIT(25)	/* RTL9607C rev B/C PONPBO (dal_rtl9607c_switch.c) */
 
 /* Switch chip ID & ability registers (base 0x1b000000) */
 #define RTL9603D_CHIP_ID_WORD			0x010000
@@ -98,6 +98,9 @@
 /* Switch PON trap priority (verified stock REG[756] = 0x0110ec) */
 #define RTL9603D_PON_TRAP_CFG			0x011144
 #define RTL9603D_PON_TRAP_OMCI_MPCP_PRIO_MASK	GENMASK(2, 0)
+
+/* DS PBO accumulation flow-control low bound (RTL9607C V3 EPON init) */
+#define RTL9607C_PON_INBW_LBOUND		0x023288
 
 /* Switch MIB counter base (0x32000 TX, +0x600 RX, +0xc00 OAM; stride 0x80) */
 #define RTL9603D_MIB_PORT_BASE			0x032000

@@ -12,7 +12,7 @@ on:
       config_file:
         description: 'Config fragment under openwrt-port/config/'
         required: false
-        default: 'hg323dac-router-base.config'
+        default: 'hg323dac-gui-router.config'
         type: string
       nuke_cache:
         description: 'Cold build: delete existing Actions caches before building'
@@ -25,12 +25,12 @@ permissions:
   actions: write
 
 concurrency:
-  group: hg323dac-initramfs-${{ github.ref }}-${{ github.event.inputs.config_file || 'hg323dac-router-base.config' }}
+  group: hg323dac-initramfs-${{ github.ref }}-${{ github.event.inputs.config_file || 'hg323dac-gui-router.config' }}
   cancel-in-progress: true
 
 env:
   OPENWRT_COMMIT: b4e9ce1383970bbc50b59e082eefb453ff5f34e3
-  CONFIG_FILE: ${{ github.event.inputs.config_file || 'hg323dac-router-base.config' }}
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'hg323dac-gui-router.config' }}
   CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
   CCACHE_MAXSIZE: 5G
@@ -104,9 +104,10 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-initramfs.config') }}
+          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-gui-router.config') }}
           restore-keys: |
             hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-
+            hg323-dl-v2-
             hg323-dl-v1-
 
       - name: Restore OpenWrt packages feed cache
@@ -114,9 +115,12 @@ jobs:
         if: github.event.inputs.nuke_cache != 'true'
         uses: actions/cache/restore@v6
         with:
-          path: openwrt/feeds/packages
-          key: hg323-feeds-v1-${{ env.OPENWRT_COMMIT }}
+          path: |
+            openwrt/feeds/packages
+            openwrt/feeds/luci
+          key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
           restore-keys: |
+            hg323-feeds-v2-
             hg323-feeds-v1-
 
       - name: Restore host tools & cross-toolchain cache
@@ -149,6 +153,8 @@ jobs:
           echo "dl hit=${{ steps.restore_dl.outputs.cache-hit }} | feeds hit=${{ steps.restore_feeds.outputs.cache-hit }} | tc hit=${{ steps.restore_tc.outputs.cache-hit }} | ccache hit=${{ steps.restore_ccache.outputs.cache-hit }}"
 
       - name: Apply HG323DAC port & generate config
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./scripts/apply-port.sh openwrt "${CONFIG_FILE}"
 
       - name: Download sources (all cores)
@@ -232,15 +238,17 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-initramfs.config') }}
+          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles('openwrt-port/config/hg323dac-gui-router.config') }}
 
       - name: Save OpenWrt packages feed cache
         if: always() && steps.restore_feeds.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v6
         with:
-          path: openwrt/feeds/packages
-          key: hg323-feeds-v1-${{ env.OPENWRT_COMMIT }}
+          path: |
+            openwrt/feeds/packages
+            openwrt/feeds/luci
+          key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
 
       - name: Save host tools & cross-toolchain cache
         if: always() && steps.restore_tc.outputs.cache-hit != 'true'
@@ -274,7 +282,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for prefix in hg323-dl-v1- hg323-feeds-v1- hg323-tc-v1- hg323-ccache-v1-; do
+          for prefix in hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v1- hg323-ccache-v1-; do
             gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do

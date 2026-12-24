@@ -1,0 +1,441 @@
+name: Weekly Release (HG323DAC v4.1 Editions)
+
+on:
+  schedule:
+    # Every Monday at 03:00 UTC
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish or update the GitHub Release with built images'
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: 'Optional tag name (blank updates rolling weekly-latest release)'
+        required: false
+        default: ''
+        type: string
+      nuke_cache:
+        description: 'Cold build: clear matching Actions caches before building'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hg323dac-weekly-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OPENWRT_COMMIT: b4e9ce1383970bbc50b59e082eefb453ff5f34e3
+  CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
+  CCACHE_MAXSIZE: 5G
+  CCACHE_COMPRESS: '1'
+  CCACHE_COMPRESSLEVEL: '1'
+  CCACHE_SLOPPINESS: time_macros,file_macro,include_file_mtime,include_file_ctime
+  CCACHE_NOHASHDIR: 'true'
+  CCACHE_DIRECT: 'true'
+  XZ_DEFAULTS: '-T0'
+  ZSTD_NBTHREADS: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include:
+          - edition: wired-router
+            config_file: hg323dac-wired-router.config
+          - edition: minimal-onu
+            config_file: hg323dac-minimal-onu.config
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Reclaim runner disk & inspect cores/RAM
+        run: |
+          FREE_GB=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
+          echo "Free disk before prune: ${FREE_GB} GB"
+          if [ "${FREE_GB}" -lt 30 ]; then
+            sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          fi
+          echo "BUILD_THREADS=$(nproc)" >> "${GITHUB_ENV}"
+          nproc
+          free -h
+          df -h /
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            build-essential clang ccache flex bison g++ gawk gcc-multilib g++-multilib \
+            gettext git libncurses-dev libssl-dev python3-setuptools rsync swig \
+            unzip zlib1g-dev file wget xz-utils cpio zstd
+
+      - name: Fetch pinned OpenWrt source (shallow)
+        run: |
+          mkdir -p openwrt
+          cd openwrt
+          git init -q
+          git config advice.detachedHead false
+          git remote add origin https://github.com/openwrt/openwrt.git
+          git fetch --depth 1 --no-tags origin "${OPENWRT_COMMIT}"
+          git checkout -q FETCH_HEAD
+          git log -n 1 --oneline
+
+      # Reuse multi-layer cache keys from build-initramfs.yml so weekly builds start warm.
+      - name: Restore OpenWrt downloads cache
+        id: restore_dl
+        if: github.event.inputs.nuke_cache != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/dl
+          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles(format('openwrt-port/config/{0}', matrix.config_file)) }}
+          restore-keys: |
+            hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-
+            hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-
+            hg323-dl-v2-
+            hg323-dl-v1-
+
+      - name: Restore OpenWrt packages & luci feed cache
+        id: restore_feeds
+        if: github.event.inputs.nuke_cache != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            openwrt/feeds/packages
+            openwrt/feeds/luci
+          key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
+          restore-keys: |
+            hg323-feeds-v2-
+            hg323-feeds-v1-
+
+      - name: Restore host tools & cross-toolchain cache
+        id: restore_tc
+        if: github.event.inputs.nuke_cache != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+          key: hg323-tc-v1-${{ env.OPENWRT_COMMIT }}
+          restore-keys: |
+            hg323-tc-v1-
+
+      - name: Restore ccache
+        id: restore_ccache
+        if: github.event.inputs.nuke_cache != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: openwrt/.ccache
+          key: hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ matrix.edition }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ matrix.edition }}-
+            hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-
+
+      - name: Report cache restore hits
+        run: |
+          echo "edition=${{ matrix.edition }} | dl=${{ steps.restore_dl.outputs.cache-hit }} | feeds=${{ steps.restore_feeds.outputs.cache-hit }} | tc=${{ steps.restore_tc.outputs.cache-hit }} | ccache=${{ steps.restore_ccache.outputs.cache-hit }}"
+
+      - name: Apply HG323DAC port & generate config
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./scripts/apply-port.sh openwrt "${{ matrix.config_file }}"
+
+      - name: Enforce release hardening & edition invariants
+        run: |
+          set -euo pipefail
+          CFG="openwrt/.config"
+          # Common forbidden flags across both release editions
+          for bad in \
+            CONFIG_DEVMEM \
+            CONFIG_KERNEL_DEVMEM \
+            CONFIG_KERNEL_DEBUG_INFO \
+            CONFIG_BUSYBOX_CONFIG_DEVMEM \
+            CONFIG_PACKAGE_libopenssl \
+            CONFIG_PACKAGE_openssl-util \
+            CONFIG_PACKAGE_python3 \
+            CONFIG_PACKAGE_firewall \
+            CONFIG_PACKAGE_chrony-nts \
+            CONFIG_PACKAGE_luci-app-chrony \
+            CONFIG_PACKAGE_mosquitto-ssl \
+            CONFIG_PACKAGE_libwebsockets-openssl \
+            CONFIG_PACKAGE_libwebsockets-full \
+            CONFIG_PACKAGE_siproxd \
+            CONFIG_PACKAGE_baresip \
+            CONFIG_PACKAGE_baresip-mod-rtkfxs \
+            CONFIG_REALTEK_RTL9603D_RTKFXS; do
+            if grep -q "^${bad}=y" "${CFG}"; then
+              echo "ERROR: forbidden release symbol enabled: ${bad}=y" >&2
+              exit 1
+            fi
+          done
+
+          if [ "${{ matrix.edition }}" = "wired-router" ]; then
+            for req in \
+              CONFIG_PACKAGE_firewall4 \
+              CONFIG_PACKAGE_luci-app-firewall \
+              CONFIG_PACKAGE_luci-app-onu \
+              CONFIG_PACKAGE_sqm-scripts \
+              CONFIG_PACKAGE_kmod-sched-cake \
+              CONFIG_PACKAGE_luci-app-sqm \
+              CONFIG_PACKAGE_https-dns-proxy \
+              CONFIG_PACKAGE_luci-app-https-dns-proxy \
+              CONFIG_PACKAGE_chrony \
+              CONFIG_PACKAGE_oamd \
+              CONFIG_PACKAGE_pon-track \
+              CONFIG_PACKAGE_hg323dac-tidy \
+              CONFIG_PACKAGE_ubi-utils; do
+              grep -q "^${req}=y" "${CFG}" || { echo "ERROR: wired-router missing ${req}=y" >&2; exit 1; }
+            done
+            for drop in CONFIG_PACKAGE_mosquitto-nossl CONFIG_PACKAGE_libwebsockets-mbedtls; do
+              if grep -q "^${drop}=y" "${CFG}"; then
+                echo "ERROR: wired-router should omit ${drop}=y by default" >&2
+                exit 1
+              fi
+            done
+          else
+            for req in \
+              CONFIG_PACKAGE_firewall4 \
+              CONFIG_PACKAGE_luci-app-onu \
+              CONFIG_PACKAGE_oamd \
+              CONFIG_PACKAGE_pon-track \
+              CONFIG_PACKAGE_ethtool \
+              CONFIG_PACKAGE_i2c-tools \
+              CONFIG_PACKAGE_uboot-envtools \
+              CONFIG_PACKAGE_mtd \
+              CONFIG_PACKAGE_ubi-utils; do
+              grep -q "^${req}=y" "${CFG}" || { echo "ERROR: minimal-onu missing ${req}=y" >&2; exit 1; }
+            done
+            for drop in \
+              CONFIG_PACKAGE_sqm-scripts \
+              CONFIG_PACKAGE_https-dns-proxy \
+              CONFIG_PACKAGE_chrony \
+              CONFIG_PACKAGE_mosquitto-nossl \
+              CONFIG_PACKAGE_libwebsockets-mbedtls \
+              CONFIG_PACKAGE_hg323dac-tidy; do
+              if grep -q "^${drop}=y" "${CFG}"; then
+                echo "ERROR: minimal-onu should omit ${drop}=y" >&2
+                exit 1
+              fi
+            done
+          fi
+          echo "Edition invariants passed for ${{ matrix.edition }}"
+
+      - name: Download sources (all cores)
+        run: make -C openwrt download -j"${BUILD_THREADS}"
+
+      - name: Build edition firmware (verbose V=s log on failure)
+        run: |
+          set -o pipefail
+          T0=$(date +%s)
+          if ! make -C openwrt -j"${BUILD_THREADS}"; then
+            echo "=== Parallel build failed; retrying single-threaded with V=s ==="
+            make -C openwrt -j1 V=s 2>&1 | tee "build-verbose-${{ matrix.edition }}.log"
+            rc=${PIPESTATUS[0]}
+            {
+              echo "### Failed Build Tail (\`${{ matrix.edition }}\`)"
+              echo '```text'
+              tail -n 120 "build-verbose-${{ matrix.edition }}.log"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit "${rc}"
+          fi
+          echo "BUILD_SECS=$(( $(date +%s) - T0 ))" >> "${GITHUB_ENV}"
+
+      - name: Show ccache stats & cache sizes
+        if: always()
+        run: |
+          if [ -x openwrt/staging_dir/host/bin/ccache ]; then
+            openwrt/staging_dir/host/bin/ccache -s || true
+          elif command -v ccache >/dev/null 2>&1; then
+            ccache -s || true
+          fi
+          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/toolchain-* 2>/dev/null || true
+
+      - name: Package edition outputs & verify image
+        run: |
+          set -euo pipefail
+          OUT="openwrt/bin/targets/realtek/rtl960x"
+          DIST="release-dist/${{ matrix.edition }}"
+          mkdir -p "${DIST}"
+          SYSUP=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-squashfs-sysupgrade.bin' | head -n 1)
+          test -n "${SYSUP}"
+          DEST="openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}-squashfs-sysupgrade.bin"
+          cp "${SYSUP}" "${DIST}/${DEST}"
+          for mf in "${OUT}"/*.manifest; do
+            if [ -f "${mf}" ]; then
+              cp "${mf}" "${DIST}/openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}.manifest"
+              if grep -qE '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}"; then
+                echo "ERROR: forbidden package found in manifest for ${{ matrix.edition }}" >&2
+                grep -E '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}" >&2
+                exit 1
+              fi
+            fi
+          done
+          (cd "${DIST}" && sha256sum "${DEST}" > "sha256sums-${{ matrix.edition }}")
+          tar -tf "${DIST}/${DEST}"
+          ls -lh "${DIST}"
+          {
+            echo "### Built \`${{ matrix.edition }}\` (${BUILD_SECS:-?}s, \`${BUILD_THREADS}\` threads)"
+            echo '```text'
+            cat "${DIST}/sha256sums-${{ matrix.edition }}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload verbose failure log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-verbose-${{ matrix.edition }}-${{ github.run_number }}
+          path: build-verbose-${{ matrix.edition }}.log
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload edition artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: hg323dac-${{ matrix.edition }}-${{ github.run_number }}
+          path: release-dist/${{ matrix.edition }}/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Save OpenWrt downloads cache
+        if: always() && steps.restore_dl.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/dl
+          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles(format('openwrt-port/config/{0}', matrix.config_file)) }}
+
+      - name: Save OpenWrt packages & luci feed cache
+        if: always() && steps.restore_feeds.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            openwrt/feeds/packages
+            openwrt/feeds/luci
+          key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
+
+      - name: Save host tools & cross-toolchain cache
+        if: always() && steps.restore_tc.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+          key: hg323-tc-v1-${{ env.OPENWRT_COMMIT }}
+
+      - name: Stop lingering compilers before ccache archive (cancelled runs)
+        if: cancelled()
+        run: |
+          pkill -TERM -f 'openwrt/staging_dir/host/bin/ccache|mips-openwrt-linux-musl-' || true
+          sleep 2
+
+      - name: Save ccache (always, including on failure)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: openwrt/.ccache
+          key: hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ matrix.edition }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  release:
+    needs: build
+    if: success() && (github.event_name == 'schedule' || github.event.inputs.publish_release != 'false')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built editions
+        uses: actions/download-artifact@v4
+        with:
+          pattern: hg323dac-*-${{ github.run_number }}
+          path: release-assets
+          merge-multiple: true
+
+      - name: Prepare tag, combined sha256sums & metadata
+        env:
+          INPUT_TAG: ${{ github.event.inputs.release_tag || '' }}
+        run: |
+          set -euo pipefail
+          DATE_UTC=$(date -u +%Y-%m-%d)
+          TAG="${INPUT_TAG:-weekly-latest}"
+          echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
+          echo "RELEASE_DATE=${DATE_UTC}" >> "${GITHUB_ENV}"
+          cd release-assets
+          cat sha256sums-* > sha256sums
+          rm -f sha256sums-*
+          sha256sum -c sha256sums
+          cat sha256sums
+          ls -lh
+
+      - name: Publish or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: "HG323DAC v4.1 OpenWrt (${{ env.RELEASE_TAG }} — ${{ env.RELEASE_DATE }})"
+          make_latest: "true"
+          body: |
+            Automated weekly build (`${{ env.RELEASE_DATE }}`) for **Netlink / V-SOL HG323DAC HW V4.1** (`RTL9607C rev C`, `realtek/rtl960x`, OpenWrt `${{ env.OPENWRT_COMMIT }}`, **EPON-focused; GPON untested**).
+
+            ### Editions
+            - **`wired-router`** (`hg323dac-wired-router.config`): LuCI + `luci-app-onu`, `fw4` + `luci-app-firewall`, SQM/CAKE + LuCI, dual-stack `https-dns-proxy` + LuCI, non-NTS `chrony` (IPv4-only LAN NTP), `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`). `mosquitto` is omitted by default in generic releases.
+            - **`minimal-onu`** (`hg323dac-minimal-onu.config`): ultra-lean EPON ONU / bridge profile with `fw4`, minimal LuCI + `luci-app-onu`, `oamd`, `pon-track`, `ethtool`, C-only `i2c-tools`, `uboot-envtools`, `mtd`, and `ubi-utils` (drops `sqm`, `https-dns-proxy`, `chrony`, `mosquitto`, `hg323dac-tidy`, `iperf3`, `ppp`, and `dnsmasq`; access at static `192.168.5.1`).
+
+            ### Safety & Hardening
+            - Zero `CONFIG_DEVMEM`, zero `CONFIG_KERNEL_DEVMEM`, zero `CONFIG_KERNEL_DEBUG_INFO`, zero OpenSSL, zero Python, zero legacy `fw3`, and zero VoIP/FXS.
+            - Optical TX stays strictly OFF by default (`laser=0`, `epon_auto_init=0`, `tx_dis_gpio=1`, active-low `tx-power-gpios` OFF at boot).
+            - User calibration (`rtkbosa_k.bin`) is never bundled in images; extract locally and stage at `/etc/hg323dac/rtkbosa_k.bin` (`0600`).
+
+            Verify checksums with `sha256sum -c sha256sums` before flashing. See `docs/INSTALLATION.md` for RAM-boot validation, persistent install, calibration staging, and rollback.
+          files: release-assets/*
+
+  prune-caches:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+
+    steps:
+      - name: Prune superseded weekly caches (stay within 10 GB repo limit)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for prefix in hg323-dl-v2- hg323-feeds-v2- hg323-tc-v1-; do
+            gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
+              --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
+              | while read -r id; do
+                  [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+                done
+          done
+          for ed in wired-router minimal-onu; do
+            prefix="hg323-ccache-v1-${OPENWRT_COMMIT}-${ed}-"
+            gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
+              --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
+              | while read -r id; do
+                  [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+                done
+          done
+          gh api "repos/${GITHUB_REPOSITORY}/actions/cache/usage" || true

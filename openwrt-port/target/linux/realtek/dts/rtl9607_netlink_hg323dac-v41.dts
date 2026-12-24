@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+/dts-v1/;
+
+#include "rtl9607c-vb.dtsi"
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
+
+/*
+ * Netlink / V-SOL HG323DAC HW V4.1 (HG-R48080L4G)
+ * SoC: RTL9607C rev C (0x96070001, subtype 0x11), 128 MiB DDR2, 128 MiB SPI SLC NAND (FM25S01A)
+ *
+ * Phase 1 RAM-only initramfs safety rules:
+ * - Every SPI-NAND partition is marked read-only until ECC/OOB compatibility is verified.
+ * - Top 2.5 MiB (0x07d80000..0x08000000, 20 blocks) is left unallocated for flash BBT.
+ * - Optical TX GPIOs (gpio0 2 = TXDIS, gpio0 4 = TXPWR, gpio1 30 = INTR) are untouched.
+ * - PCIe0/PCIe1 (RTL8812FE / RTL8192F) remain disabled until Phase 2 wired bring-up passes.
+ * - Note: rtl960x.dtsi defines 2 VPEs (cpu@0..1); VPEs 2..3 will be enabled after initial RAM boot.
+ */
+
+/ {
+	compatible = "netlink,hg323dac-v41", "realtek,rtl9607c-soc";
+
+	model = "Netlink HG323DAC v4.1";
+
+	chosen {
+		bootargs = "earlycon";
+		stdout-path = "serial0:115200n8";
+	};
+
+	/* Bismarck Preloader 3.7 / U-Boot bdinfo: DRAM size=0x8000000 (128 MiB DDR2 @ 525 MHz) */
+	memory@0 {
+		device_type = "memory";
+		reg = <0x0 0x8000000>;
+	};
+};
+
+&i2c_mst1 {
+	status = "okay";
+
+	/* BOSA I2C bus (Semtech GN25L95, read-only probing in Phase 1/2) */
+	i2c0: i2c@0 {
+		reg = <0>;
+	};
+};
+
+&ecc0 {
+	status = "okay";
+};
+
+&snand {
+	status = "okay";
+
+	flash@0 {
+		compatible = "spi-nand";
+		reg = <0>;
+
+		nand-ecc-engine = <&ecc0>;
+		nand-ecc-strength = <6>;
+		nand-ecc-step-size = <512>;
+		nand-ecc-algo = "bch";
+		nand-ecc-placement = "oob";
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@0 {
+				label = "boot";
+				reg = <0x0 0xc0000>;
+				read-only;
+			};
+
+			partition@c0000 {
+				compatible = "u-boot,env-redundant-count";
+				label = "env";
+				reg = <0xc0000 0x20000>;
+				read-only;
+			};
+
+			partition@e0000 {
+				compatible = "u-boot,env-redundant-count";
+				label = "env2";
+				reg = <0xe0000 0x20000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "config";
+				reg = <0x100000 0xa80000>;
+				read-only;
+			};
+
+			partition@b80000 {
+				label = "k0";
+				reg = <0xb80000 0x500000>;
+				read-only;
+			};
+
+			partition@1080000 {
+				label = "r0";
+				reg = <0x1080000 0x1400000>;
+				read-only;
+			};
+
+			partition@2480000 {
+				label = "k1";
+				reg = <0x2480000 0x500000>;
+				read-only;
+			};
+
+			partition@2980000 {
+				label = "r1";
+				reg = <0x2980000 0x1400000>;
+				read-only;
+			};
+
+			partition@3d80000 {
+				label = "framework1";
+				reg = <0x3d80000 0x800000>;
+				read-only;
+			};
+
+			partition@4580000 {
+				label = "framework2";
+				reg = <0x4580000 0x800000>;
+				read-only;
+			};
+
+			partition@4d80000 {
+				label = "app";
+				reg = <0x4d80000 0x3000000>;
+				read-only;
+			};
+		};
+	};
+};
+
+&mdio_ctrl {
+	PHY_C22(0, 0)
+	PHY_C22(1, 1)
+};
+
+&switch0 {
+	ethernet-ports {
+		SWITCH_PORT(0, 1, internal)
+		SWITCH_PORT(1, 2, internal)
+	};
+};

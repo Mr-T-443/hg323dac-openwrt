@@ -13,10 +13,19 @@
 #include "rtl8812fe_txpage.h"
 
 #define RTL8812FE_FW_NAME		"rtlwifi/rtl8812Ffw.bin"
-#define RTL8812FE_FIFO_HEAD_HI		0x0205U
-#define RTL8812FE_FIFO_DONE_BIT		0x80U
+#define RTL8812FE_SYS_CFG1		0x00f0U
+#define RTL8812FE_MCUFW_CTRL		0x0080U
+#define RTL8812FE_FIFO_HEAD		0x0204U
+#define RTL8812FE_RX_RXBD_NUM		0x0382U
+#define RTL8812FE_BCNQ_DOORBELL		0x0383U
+#define RTL8812FE_BCNQ_DOORBELL_BIT	0x10U
+#define RTL8812FE_BCNQ_DESC_MODE_SHIFT	13U
+#define RTL8812FE_BCNQ_DESC_MODE_MASK	0x6000U
+#define RTL8812FE_BCNQ_DESC_MODE_4SEG	1U
+#define RTL8812FE_SYS_32_64_BIT		0x8000U
 #define RTL8812FE_TXQ_CTRL_2		0x0422U
 #define RTL8812FE_TXQ_STOP_BCNQ		0x40U
+#define RTL8812FE_DDMA_CH0CTRL		0x1208U
 #define RTL8812FE_TXPAGE_TIMEOUT_US	10000U
 #define RTL8812FE_POLL_STEP_US		10U
 
@@ -24,6 +33,11 @@ static bool probe_fw;
 module_param(probe_fw, bool, 0444);
 MODULE_PARM_DESC(probe_fw,
 		 "Opt-in M2b firmware load test via BAR2/DDMA (default 0, RF/TX disabled)");
+
+static unsigned int cut_override;
+module_param(cut_override, uint, 0444);
+MODULE_PARM_DESC(cut_override,
+		 "Optional cut_mask override (0 = auto from REG_SYS_CFG1)");
 
 struct rtl8812fe_priv {
 	struct pci_dev *pdev;
@@ -117,6 +131,8 @@ static bool rtl8812fe_txpage_submit_cb(void *ctx,
 				       u32 dma_addr, u32 total_len)
 {
 	struct rtl8812fe_priv *priv = ctx;
+	u16 rxbd_num;
+	u8 db;
 
 	if (!priv->mmio || !priv->bcn_bd || !bd || !total_len ||
 	    dma_addr != (u32)priv->tx_dma ||
@@ -125,8 +141,18 @@ static bool rtl8812fe_txpage_submit_cb(void *ctx,
 
 	memcpy(priv->bcn_bd, bd, sizeof(*bd));
 	dma_wmb();
+	rxbd_num = ioread16(priv->mmio + RTL8812FE_RX_RXBD_NUM);
+	rxbd_num &= ~(RTL8812FE_BCNQ_DESC_MODE_MASK | RTL8812FE_SYS_32_64_BIT);
+	rxbd_num |= (u16)(RTL8812FE_BCNQ_DESC_MODE_4SEG <<
+			  RTL8812FE_BCNQ_DESC_MODE_SHIFT);
+	iowrite16(rxbd_num, priv->mmio + RTL8812FE_RX_RXBD_NUM);
 	iowrite32((u32)priv->bcn_bd_dma, priv->mmio + RTL8812FE_BCN_BASE);
 	iowrite32(0U, priv->mmio + RTL8812FE_BCN_BASE + 4U);
+	dma_wmb();
+	/* Match Hal88XXFirmware DownloadRsvdPage88XX doorbell (0x0383 BIT(4)). */
+	db = ioread8(priv->mmio + RTL8812FE_BCNQ_DOORBELL);
+	iowrite8(db | RTL8812FE_BCNQ_DOORBELL_BIT,
+		 priv->mmio + RTL8812FE_BCNQ_DOORBELL);
 	dma_wmb();
 	return true;
 }
@@ -143,10 +169,10 @@ rtl8812fe_txpage_wait_cb(void *ctx, u32 dma_addr, u32 total_len, u32 timeout_us)
 		polls = 1U;
 
 	for (u32 i = 0; i < polls; i++) {
-		u8 sts = ioread8(priv->mmio + RTL8812FE_FIFO_HEAD_HI);
+		u8 db = ioread8(priv->mmio + RTL8812FE_BCNQ_DOORBELL);
 
 		dma_rmb();
-		if (sts & RTL8812FE_FIFO_DONE_BIT)
+		if (!(db & RTL8812FE_BCNQ_DOORBELL_BIT))
 			return RTL8812FE_TXPAGE_OK;
 		if (i + 1U < polls)
 			udelay(RTL8812FE_POLL_STEP_US);
@@ -276,6 +302,33 @@ static void rtl8812fe_cleanup(struct rtl8812fe_priv *priv)
 	}
 }
 
+static u8 rtl8812fe_detect_cut_mask(struct rtl8812fe_priv *priv)
+{
+	u32 cfg = ioread32(priv->mmio + RTL8812FE_SYS_CFG1);
+	u32 ver = (cfg >> 12U) & 0x0fU;
+	u8 mask = (u8)(ver <= 5U ? (RTL8812FE_CUT_A << ver) : RTL8812FE_CUT_A);
+
+	if (cut_override && cut_override <= 0xffU)
+		mask = (u8)cut_override;
+	dev_info(&priv->pdev->dev,
+		 "SYS_CFG1=0x%08x chip_ver=%u cut_mask=0x%02x (override=0x%02x)\n",
+		 cfg, ver, mask, cut_override);
+	return mask;
+}
+
+static void rtl8812fe_log_regs(const struct rtl8812fe_priv *priv,
+			       const char *tag)
+{
+	dev_info(&priv->pdev->dev,
+		 "%s: cfg1=0x%08x mcufw=0x%04x ddma=0x%08x rxbd=0x%04x fifo=0x%04x\n",
+		 tag,
+		 ioread32(priv->mmio + RTL8812FE_SYS_CFG1),
+		 ioread16(priv->mmio + RTL8812FE_MCUFW_CTRL),
+		 ioread32(priv->mmio + RTL8812FE_DDMA_CH0CTRL),
+		 ioread16(priv->mmio + RTL8812FE_RX_RXBD_NUM),
+		 ioread16(priv->mmio + RTL8812FE_FIFO_HEAD));
+}
+
 static void rtl8812fe_init_hal_hw(struct rtl8812fe_priv *priv)
 {
 	priv->hal = (struct rtl8812fe_hal){
@@ -292,7 +345,7 @@ static void rtl8812fe_init_hal_hw(struct rtl8812fe_priv *priv)
 		.io = &priv->hal,
 		.send_page = rtl8812fe_send_page_cb,
 		.interface_mask = RTL8812FE_PCI_MASK,
-		.cut_mask = RTL8812FE_CUT_A,
+		.cut_mask = rtl8812fe_detect_cut_mask(priv),
 	};
 }
 
@@ -335,6 +388,7 @@ static int rtl8812fe_load_fw_checked(struct rtl8812fe_priv *priv,
 	if (res != RTL8812FE_OK) {
 		dev_err(&priv->pdev->dev, "pwr_on failed: res=%d step=%d state=%d\n",
 			res, priv->hw.step, priv->hw.state);
+		rtl8812fe_log_regs(priv, "pwr_on_fail");
 		priv->hw_active = (priv->hw.state != RTL8812FE_DISABLED);
 		return -EIO;
 	}
@@ -344,10 +398,12 @@ static int rtl8812fe_load_fw_checked(struct rtl8812fe_priv *priv,
 	if (res != RTL8812FE_OK) {
 		dev_err(&priv->pdev->dev, "fw_load failed: res=%d step=%d state=%d\n",
 			res, priv->hw.step, priv->hw.state);
+		rtl8812fe_log_regs(priv, "fw_load_fail");
 		priv->hw_active = (priv->hw.state != RTL8812FE_DISABLED);
 		return -EIO;
 	}
 
+	rtl8812fe_log_regs(priv, "fw_load_ok");
 	dev_info(&priv->pdev->dev,
 		 "FW loaded (RF/TX off): ver=0x%04x sub=%u.%u build=%04u-%02u-%02u dmem=%u imem=%u emem=%u\n",
 		 info->version, info->subversion, info->subindex,

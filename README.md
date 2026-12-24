@@ -52,8 +52,15 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 7. **Phase 6** — Optional Wi-Fi research (`RTL8812FE` / `RTL8192F`).
 8. **Phase 7** — Packaging, release workflow, `INSTALLATION.md`, and privacy audit.
 
-## Credits & Acknowledgments
+## License & Credits
 
+Repository license: **`GPL-2.0-only`** ([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Individual files keep their own SPDX headers (e.g. devicetrees marked `GPL-2.0-or-later OR MIT`).
+
+### Reusing This Repository
+If you fork, redistribute, publish firmware images based on this port, or reuse code, scripts, or docs from this repository, please preserve all copyright and license notices (required under GPL-2.0) and credit **Mr-T-443** with a link to [`Mr-T-443/hg323dac-openwrt`](https://github.com/Mr-T-443/hg323dac-openwrt) and any issues or discussions you rely on (including [digisol-gr6011-openwrt#1](https://github.com/Mr-T-443/digisol-gr6011-openwrt/issues/1)).
+
+### Credits & Acknowledgments
 - **[imathanasia](https://github.com/imathanasia)** ([GitLab](https://gitlab.com/imathanasia)) — RTL9607C install architecture notes and hardware findings exchanged on [digisol-gr6011-openwrt#1](https://github.com/Mr-T-443/digisol-gr6011-openwrt/issues/1) (D-Link G416, `RTL9607C rev A`): dual-bank `sw_active`/`sw_commit`/`sw_tryactive` watchdog-armed trial boot flow, Bank-0 / single-bank reclaim install approach, RAM-boot write guard, offline `nandsim` validation harness design, and USB/DWC xHCI PHY register notes (`0x1814xxxx`).
 - **[OpenWrt `realtek/rtl960x`](https://github.com/openwrt/openwrt)** (`b4e9ce138397`) — Upstream Linux 6.18 target, `rtl9607c-vb.dtsi`, GMAC/DSA switch, SPI-NAND, and Realtek BCH ECC drivers.
-- **[DIGISOL DG-GR6011 OpenWrt Port](https://github.com/Mr-T-443/digisol-gr6011-openwrt)** — Shared `GN25L95` BOSA, `oamd`, `pon-track`, and RTL960x tooling baseline for upcoming phases.
+- **[DIGISOL DG-GR6011 OpenWrt Port](https://github.com/Mr-T-443/digisol-gr6011-openwrt)** — Shared `i2c-tools-min` helper and upcoming `GN25L95` BOSA, `oamd`, and `pon-track` baseline.
+- **OpenWrt Forum RTL9607C Thread (#240741)** — `jameywine`, `ProMix0`, `plappermaul`, and `dheerajreddy_j` for upstream RTL9607C target/DTS reference work (`alphion_asee-1447`, `bt-g711ax`).

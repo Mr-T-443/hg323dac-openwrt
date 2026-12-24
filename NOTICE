@@ -1,0 +1,35 @@
+Copyright (c) 2026 Mr-T-443 (https://github.com/Mr-T-443)
+Repository: https://github.com/Mr-T-443/hg323dac-openwrt
+License: GPL-2.0-only (see LICENSE)
+
+Repository license is `GPL-2.0-only` (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). Individual files retain their SPDX identifiers (e.g., devicetrees marked `GPL-2.0-or-later OR MIT`, shared `i2c-tools-min` helper).
+
+================================================================================
+Attribution & Reuse Notice
+================================================================================
+Under GPL-2.0-only, redistributors and derivative works must keep all copyright,
+license, and modification notices intact (no additional legal restrictions are
+added beyond the terms of GPL-2.0-only).
+
+If you use, fork, redistribute, build firmware images from, or publish work
+based on this repository, please credit Mr-T-443 with a link to this repository
+and any relevant issues, pull requests, or discussions you rely on:
+- `https://github.com/Mr-T-443/digisol-gr6011-openwrt/issues/1` (RTL960x dual-VPE SMP, SPI-NOR/NAND persistence & RTL9607C install exchange)
+
+================================================================================
+Third-Party & Upstream Attributions
+================================================================================
+Upstream & Contributor Credits:
+- OpenWrt (https://github.com/openwrt/openwrt, commit b4e9ce138397)
+  Upstream realtek/rtl960x target, Linux 6.18 support, rtl9607c-vb.dtsi,
+  GMAC/DSA switch, SPI-NAND, and Realtek BCH ECC drivers.
+- imathanasia (https://github.com/imathanasia | https://gitlab.com/imathanasia)
+  RTL9607C rev A (D-Link G416) install architecture notes, dual-bank selector /
+  watchdog trial-boot flow, single-bank reclaim approach, RAM-boot write guard,
+  nandsim validation harness design, and USB/DWC xHCI PHY notes (0x1814xxxx),
+  shared in https://github.com/Mr-T-443/digisol-gr6011-openwrt/issues/1.
+- Mr-T-443/digisol-gr6011-openwrt (https://github.com/Mr-T-443/digisol-gr6011-openwrt)
+  Shared i2c-tools-min/strip-python.py helper and planned GN25L95 / oamd /
+  pon-track baseline.
+- OpenWrt Forum RTL9607C/RTL8198D Thread #240741 contributors (jameywine,
+  ProMix0, plappermaul, dheerajreddy_j) for upstream RTL9607C reference DTS/drivers.

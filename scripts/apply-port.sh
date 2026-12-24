@@ -64,6 +64,14 @@ if grep -qE '^CONFIG_PACKAGE_kmod-rtl8812fe=[ym]' "${CFG_SRC}"; then
   mkdir -p "${OW_DIR}/package/kernel"
   cp -a "${REPO_ROOT}/openwrt-port/package/kernel/rtl8812fe" "${OW_DIR}/package/kernel/rtl8812fe"
 fi
+if [ "${CONFIG_FILE}" = "hg323dac-wifi5-test.config" ]; then
+  echo "Staging opt-in pcie0 DTS for experimental 5 GHz Wi-Fi test build"
+  DTS_DIR="${OW_DIR}/target/linux/realtek/dts"
+  mv -f "${DTS_DIR}/rtl9607_netlink_hg323dac-v41.dts" "${DTS_DIR}/rtl9607_netlink_hg323dac-v41-base.dts"
+  sed 's|"rtl9607_netlink_hg323dac-v41.dts"|"rtl9607_netlink_hg323dac-v41-base.dts"|' \
+    "${DTS_DIR}/rtl9607_netlink_hg323dac-v41-wifi5-test.dts" \
+    > "${DTS_DIR}/rtl9607_netlink_hg323dac-v41.dts"
+fi
 
 # Feeds: packages (+ optional Phase 5 extras) + luci (when enabled).
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then

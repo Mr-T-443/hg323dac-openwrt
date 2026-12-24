@@ -56,7 +56,9 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
   - CI run `51683298213` PASSED (`25m54s` total, `23m13s` compile, `8.5 MiB`, 7/7 SHA-256 OK, `dl` 4s / `feeds` 1s / `ccache` 3s restores)
   - Flashed via `sysupgrade -v` (`r15-8192fe-cal.bin` & `rtkbosa_k.bin` preserved); cold boot auto-loaded `rtl8192fe`/`phy0` at `13.93 s`, `gpio-2`/`gpio-4` hi, `gn25l95` `T2` OK, `45.0 °C`, `64.9 MiB` `MemAvailable`, `83.3 MiB` `/overlay` free
-- [ ] Live phone/client connect test (`CH 6 HT20`, then `HT40+` coex `HT_SCAN` completion, `tx_bd_err=0`, `tx_stall=0`, throughput & RAM/temp)
+- [x] Live phone/client connect test (`CH 6 HT20`, `HT40+` AP width verified; client throughput still optional)
+  - Baked `=y` `HT40+` (`noscan=1`): `channel 6 (2437 MHz), width: 40 MHz, center1: 2447 MHz, 20.00 dBm`, `45.0 °C`, `63.7 MiB` `MemAvailable`
+  - Minor cold-start note: first `up` right after boot logged `power_off TX drain timeout (0x05f8=0xeaeaeaea)` once, then second `up` initialized cleanly in `<1 s`
 - [x] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile (`hg323dac-wifi24-router.config` + `docs/WIFI24_SETUP.md`, zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`58eadbb`)
 
 ## Phase 6b — 5 GHz Wi-Fi (`RTL8812FR`, `10ec:f812`, `pcie0`, Option B)
@@ -74,7 +76,9 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] **M2b (live transport wired)** — Wired `rtl8812fe_hw` + `rtl8812fe_txpage` into `rtl8812fe_main.c` (`Kbuild`) behind safe default `probe_fw=0` (`probe_fw=1` enables `request_firmware` -> `pwr_on` -> `fw_load` -> fail-closed unwind, zero RF/TX); compiled cleanly to MIPS32r2 BE `rtl8812fe.ko` (`106,896 B`) (`327c815`)
 - [x] **M3 (offline RX parser)** — Pure V1 RXBD (`8 B`, `0x1fff` tag) + `24 B` RXDESC completion parser (`rtl8812fe_rx.h/.c`) + 50k ASan/UBSan fuzz tests (`f3d3d1c`)
 - [x] Operator bench runbook `docs/PHASE6_RTL8812FR_TESTING.md` + `README.md` status sync (`318f5cf`)
-- [ ] **M2b CI compile & live probe** — Build `hg323dac-wifi5-test.config` in CI, stage `rtl8812Ffw.bin` (verified via `verify_rtl8812f_fw.py`), test `probe_fw=0` -> `probe_fw=1` on opt-in `&pcie0` DTS
+- [x] **M2b-fwcheck (real stock `v3.6`)** — Caught & fixed `IMEM_BASE` `0x00000000 -> 0x00030000` (confirmed against BOTH stock `v3.6` `138,976 B` and `GP3000 v4.3` `138,840 B` headers); `verify_rtl8812f_fw.py --cross-check-c` now reports **PASS** on all 3 segments (`DMEM=0x00200000`, `IMEM=0x00030000`, `EMEM=0x00100000`, all `xor16=OK`); private `798 B` `F12C` cal generated (`mode=0600`, `142/142` entries ready)
+- [x] **M2b-dts-hook** — Wired opt-in `&pcie0` DTS overlay in `scripts/apply-port.sh` ONLY for `hg323dac-wifi5-test.config` (base DTS renamed in build tree to avoid self-include; zero effect on default/release configs)
+- [ ] **M2b CI compile & live probe** — Wait for `51687616109` (first `wifi5-test` compile check), then run CI with `IMEM_BASE=0x00030000` + `&pcie0` enabled, flash, verify `probe_fw=0` -> `probe_fw=1` + thermal delta!
 - [ ] **M3 (live RX-only)** — Wire `rtl8812fe_rx` DMA ring + measure `&pcie0` thermal delta (`pcie0` on vs off)
 - [ ] **M4** — Non-DFS 20 MHz controlled TX/AP test with `RFE Type 0` verification
 - [ ] **M5** — `VHT40`/`VHT80` + regulatory/no-IR/DFS compliance

@@ -43,6 +43,7 @@ enum {
 #define DDMA_CONTINUE	(1U << 24)
 #define TXBUF_BASE	0x18780000U
 #define DMEM_BASE	0x00200000U
+#define IMEM_BASE	0x00030000U
 #define EMEM_BASE	0x00100000U
 #define IMEM_OK		0x18U
 #define DMEM_OK		0x60U
@@ -230,7 +231,7 @@ prepare_segments(const u8 *image, size_t len, struct fw_segment *segments)
 	if (!segment_valid(&segments[0], image + 32, fw.dmem,
 			   DMEM_BASE, RTL8812FE_DMEM_MAX) ||
 	    !segment_valid(&segments[1], image + 60, fw.imem,
-			   0, RTL8812FE_IMEM_MAX))
+			   IMEM_BASE, RTL8812FE_IMEM_MAX))
 		return RTL8812FE_BOUNDS;
 	if (fw.emem && !segment_valid(&segments[2], image + 56, fw.emem,
 				     EMEM_BASE, RTL8812FE_EMEM_MAX))

@@ -262,7 +262,7 @@ static void build_image(u32 dmem, u32 imem, u32 emem)
 {
 	static const u8 size_field[] = { 36, 48, 52 };
 	static const u8 addr_field[] = { 32, 60, 56 };
-	static const u32 bases[] = { 0x200000, 0, 0x100000 };
+	static const u32 bases[] = { 0x200000, 0x030000, 0x100000 };
 
 	m.lengths[0] = dmem;
 	m.lengths[1] = imem;
@@ -530,7 +530,7 @@ static void fuzz_one(void)
 	CHECK(m.reg[0x62] == (initial | 0xe0) && m.reg[0x61] == (initial & 0x1f));
 	CHECK(rtl8812fe_pwr_on(&hw) == RTL8812FE_BAD_STATE);
 	build_image(2 + (choice & 126), 2 + ((choice >> 8) & 126), (choice >> 16) & 126);
-	m.dest[1] = random_word() & 0xff00;
+	m.dest[1] = 0x00030000U | (random_word() & 0x7f00U);
 	rtl8812fe_put32(image + 60, m.dest[1]);
 	random_load();
 	CHECK(rtl8812fe_pwr_off(&hw) == RTL8812FE_OK);

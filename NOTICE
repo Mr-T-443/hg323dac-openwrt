@@ -43,3 +43,7 @@ Upstream & Contributor Credits:
 - jameywine/realtek-registers (https://github.com/jameywine/realtek-registers)
   RTL9607C register offset reference (reglist-rtl9607c.csv) used to adapt
   drivers/net/pon/rtl9603d-pon-regs.h for RTL9607C (PORT_PON=5, PBO/OAM/RMA).
+- tinyredphoenix/DLink-R15-OpenWRT (https://github.com/tinyredphoenix/DLink-R15-OpenWRT,
+  commit a504b2f7ca1e359d3ccaf5ce757553a3857a07f0, SPDX-License-Identifier: GPL-2.0-only)
+  Native Linux 6.18 mac80211 RTL8192FE/FR (10ec:818c, 2.4 GHz PCIe) driver in
+  openwrt-port/package/kernel/rtl8192fe/ and rtl8192fu-firmware packaging patch.

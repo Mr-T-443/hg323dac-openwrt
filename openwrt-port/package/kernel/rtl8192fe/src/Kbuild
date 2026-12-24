@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m := rtl8192fe.o
+rtl8192fe-y := main.o fw.o phy.o iqk.o dma.o debugfs.o
+
+ccflags-y += -Wall

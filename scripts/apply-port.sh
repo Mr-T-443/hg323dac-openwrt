@@ -48,6 +48,16 @@ fi
 CFG_SRC="${REPO_ROOT}/openwrt-port/config/${CONFIG_FILE}"
 test -f "${CFG_SRC}" || { echo "ERROR: missing config ${CFG_SRC}" >&2; exit 1; }
 
+# Optional Phase 6 2.4 GHz Wi-Fi (native mac80211 RTL8192FE/FR driver, GPL-2.0-only).
+if grep -qE '^CONFIG_PACKAGE_kmod-rtl8192fe=[ym]' "${CFG_SRC}"; then
+  rm -rf "${OW_DIR}/package/kernel/rtl8192fe"
+  cp -a "${REPO_ROOT}/openwrt-port/package/kernel/rtl8192fe" "${OW_DIR}/package/kernel/rtl8192fe"
+  FW_MK="${OW_DIR}/package/firmware/linux-firmware/realtek.mk"
+  if ! grep -q 'Package/rtl8192fu-firmware' "${FW_MK}"; then
+    (cd "${OW_DIR}" && patch -p1 --forward < "${REPO_ROOT}/openwrt-port/package/kernel/rtl8192fe/0003-linux-firmware-add-rtl8192fu-firmware.patch")
+  fi
+fi
+
 # Feeds: packages (+ optional Phase 5 extras) + luci (when enabled).
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then
   (cd "${OW_DIR}" && ./scripts/feeds update packages)

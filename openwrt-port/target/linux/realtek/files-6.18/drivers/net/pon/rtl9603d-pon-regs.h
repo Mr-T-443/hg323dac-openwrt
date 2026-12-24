@@ -47,7 +47,7 @@
 #define RTL9603D_SYSCTL_SOC_STATE		0x044
 #define RTL9603D_SYSCTL_SOC_STATE_READY		BIT(0)
 #define RTL9603D_SYSCTL_BLOCK_EN		0x63c
-#define RTL9603D_SYSCTL_BLOCK_EN_PKTBUF		BIT(25)	/* RTL9607C rev B/C PONPBO (dal_rtl9607c_switch.c) */
+#define RTL9603D_SYSCTL_BLOCK_EN_PKTBUF		(BIT(25) | BIT(5))	/* RTL9607C rev B/C PONPBO (dal_rtl9607c_switch.c) */
 
 /* Switch chip ID & ability registers (base 0x1b000000) */
 #define RTL9603D_CHIP_ID_WORD			0x010000

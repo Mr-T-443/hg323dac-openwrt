@@ -2182,15 +2182,22 @@ static int rtl9603d_pbo_enable_clk_and_init(struct rtl9603d_pon *p)
 {
 	u32 block_en;
 
-	/* RTL9607C rev B/C: enable PONPBO IP (BIT(25) of 0x1800063c) before MMIO. */
+	/* RTL9607C rev B/C: enable both BIT(5) and BIT(25) of 0x1800063c before PBO MMIO. */
 	block_en = readl(p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
-	if (!(block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF)) {
-		writel(block_en | RTL9603D_SYSCTL_BLOCK_EN_PKTBUF,
-		       p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
+	if (!(block_en & BIT(5))) {
+		block_en |= BIT(5);
+		writel(block_en, p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
+		usleep_range(50, 100);
+	}
+	if ((block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF) !=
+	    RTL9603D_SYSCTL_BLOCK_EN_PKTBUF) {
+		block_en |= RTL9603D_SYSCTL_BLOCK_EN_PKTBUF;
+		writel(block_en, p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
 		usleep_range(50, 100);
 		block_en = readl(p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
 	}
-	p->pktbuf_on = !!(block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF);
+	p->pktbuf_on = (block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF) ==
+		       RTL9603D_SYSCTL_BLOCK_EN_PKTBUF;
 	if (!p->pktbuf_on)
 		return -ENODEV;
 	return rtl9603d_pbo_init(p);
@@ -2722,7 +2729,7 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 	sds_keep_laser_off(p);
 
 	block_en = readl(p->sysctl + RTL9603D_SYSCTL_BLOCK_EN);
-	p->pktbuf_on = !!(block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF);
+	p->pktbuf_on = (block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF) == RTL9603D_SYSCTL_BLOCK_EN_PKTBUF;
 	p->epon_mode = want_epon;
 
 	mutex_lock(&p->lock);

@@ -422,13 +422,14 @@ static int find_gn25l95_hwmon(char *out, size_t sz)
 		if (snprintf(path, sizeof(path), "/sys/class/hwmon/%s/name",
 			     de->d_name) >= (int)sizeof(path))
 			continue;
+		if (strlen(de->d_name) > 31)
+			continue;
 		if (read_str(path, name, sizeof(name)) &&
 		    strcmp(name, "gn25l95") == 0) {
+			int n = snprintf(out, sz, "/sys/class/hwmon/%.31s",
+					 de->d_name);
 			closedir(d);
-			if (snprintf(out, sz, "/sys/class/hwmon/%s",
-				     de->d_name) >= (int)sz)
-				return -1;
-			return 0;
+			return (n > 0 && (size_t)n < sz) ? 0 : -1;
 		}
 	}
 	closedir(d);
@@ -450,12 +451,12 @@ int main(int argc, char **argv)
 	};
 	int watch_sec = 0;
 	int compact = 0;
-	(void)find_gn25l95_hwmon(hwmon_buf, sizeof(hwmon_buf));
 	int rc = parse_args(argc, argv, &watch_sec, &compact);
 	int clear;
 
 	if (rc != 0)
 		return rc > 0 ? 0 : 2;
+	(void)find_gn25l95_hwmon(hwmon_buf, sizeof(hwmon_buf));
 	clear = watch_sec > 0 && isatty(STDOUT_FILENO) && !compact;
 	do {
 		render_once(&paths, clear, compact);

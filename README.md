@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 4 (EPON-first bench mode) live & persistent on SPI-NAND!** OpenWrt `6.18.68` boots hands-free (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `fw4`, `4/4` VPEs, `0` bad blocks) with `GN25L95` (`hwmon1`), standalone `pon0` (port `5`), `/dev/pon0epon`, `oam_en=0x20`, `oamd` (inert), and `pon-track` — laser strictly OFF (`tx_dis_gpio=1`, `epon_auto_init=0`). Next: **Phase 5** (LuCI, `siproxd`, SQM, DoH, Chrony, MQTT+WS).
+> **Status:** **Phase 5 GUI router live on `192.168.5.1/24` with verified `PONPBO` (`BIT(5)|BIT(25)`), `GN25L95` RX (`4 uW`), and EPON signal lock (`rx_state=0x111`, `disc=4`, `fec/crc8=0`) — laser strictly OFF.** Includes LuCI (`luci-app-onu`), `fw4`, SQM/CAKE (`90/90`), DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS (disabled until creds set), and `hg323dac-tidy` (`~83.9M` overlay free, `~71.7 MiB` RAM avail). FXS & VoIP deferred (last priority).
 
 ## Hardware Snapshot
 
@@ -41,6 +41,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - `docs/PHASE3_VERIFIED.md` — Verified single-slot persistent SPI-NAND install (`5 MiB` raw `kernel` + `109 MiB` `ubi`), BCH-6/512B write proof (`Phoebus#` `iminfo` OK), and cold-reboot UBIFS persistence.
 - `docs/PHASE4_XPON_PORT.md` — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
 - `docs/PHASE4_VERIFIED.md` — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
+- `docs/PHASE5_VERIFIED.md` — Verified Phase 5 GUI router stack, `PONPBO` `BIT(5)|BIT(25)` unlock (`init_done=1`), live EPON signal lock (`rx_state=0x111`, `laser=0`), and `pon-track` UAF fix.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).

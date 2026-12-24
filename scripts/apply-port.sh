@@ -3,7 +3,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OW_DIR="${1:-${REPO_ROOT}/openwrt}"
-CONFIG_FILE="${2:-hg323dac-initramfs.config}"
+CONFIG_FILE="${2:-hg323dac-router-base.config}"
 
 test -d "${OW_DIR}/target/linux/realtek" || {
   echo "ERROR: OpenWrt tree not found at ${OW_DIR}" >&2
@@ -11,6 +11,7 @@ test -d "${OW_DIR}/target/linux/realtek" || {
 }
 
 cp -r "${REPO_ROOT}/openwrt-port/target/linux/realtek/"* "${OW_DIR}/target/linux/realtek/"
+python3 "${REPO_ROOT}/scripts/patch-openwrt-board.py" "${OW_DIR}"
 
 MK="${OW_DIR}/target/linux/realtek/image/rtl960x.mk"
 if ! grep -q '^define Device/netlink_hg323dac-v41$' "${MK}"; then
@@ -33,7 +34,7 @@ TARGET_DEVICES += netlink_hg323dac-v41
 MK_EOF
 fi
 
-# Minimal feed update: only packages feed is needed for Phase 1 initramfs (iperf3 + i2c-tools).
+# Minimal feed update: only packages feed is needed (iperf3 + i2c-tools).
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then
   (cd "${OW_DIR}" && ./scripts/feeds update packages)
 else
@@ -54,17 +55,23 @@ cp "${REPO_ROOT}/openwrt-port/config/${CONFIG_FILE}" "${OW_DIR}/.config"
 printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> "${OW_DIR}/.config"
 make -C "${OW_DIR}" defconfig
 
-# Enforce Phase 1 safety invariants
+# Enforce safety invariants
 grep -q '^CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y' "${OW_DIR}/.config" || {
   echo "ERROR: target device netlink_hg323dac-v41 not selected after defconfig!" >&2
   exit 1
 }
-grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' "${OW_DIR}/.config" || {
-  echo "ERROR: CONFIG_TARGET_ROOTFS_INITRAMFS=y missing!" >&2
-  exit 1
-}
 if grep -q '^CONFIG_PACKAGE_libopenssl=y' "${OW_DIR}/.config"; then
-  echo "ERROR: OpenSSL unexpectedly pulled into initramfs!" >&2
+  echo "ERROR: OpenSSL unexpectedly pulled in!" >&2
   exit 1
 fi
-grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_DEVEL=|CONFIG_CCACHE=|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|iperf3|i2c-tools|libopenssl)=)' "${OW_DIR}/.config" || true
+if grep -q '^CONFIG_PACKAGE_firewall=y' "${OW_DIR}/.config"; then
+  echo "ERROR: legacy firewall3 unexpectedly enabled!" >&2
+  exit 1
+fi
+if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' "${OW_DIR}/.config"; then
+  grep -q '^CONFIG_PACKAGE_firewall4=y' "${OW_DIR}/.config" || {
+    echo "ERROR: router SquashFS build missing firewall4!" >&2
+    exit 1
+  }
+fi
+grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_DEVEL=|CONFIG_CCACHE=|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|libopenssl)=)' "${OW_DIR}/.config" || true

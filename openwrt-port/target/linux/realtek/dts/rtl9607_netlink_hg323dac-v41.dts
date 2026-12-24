@@ -12,14 +12,16 @@
  *      4x MIPS interAptiv VPEs @ 1150 MHz, 256 KiB L2, 128 MiB DDR2,
  *      128 MiB SPI SLC NAND (FM25S01A, 0xa1:0xe4, BCH-6/512B OOB).
  *
- * Phase 2 RAM-only initramfs safety rules:
- * - Every SPI-NAND partition remains read-only until Phase 3 validates writes
- *   on non-boot secondary slot (k0/r0) with stock k1/r1 rollback intact.
- * - Top 2.5 MiB (0x07d80000..0x08000000, 20 blocks) stays unallocated for BBT.
- * - Optical TX GPIOs (gpio0 2 = TXDIS, gpio0 4 = TXPWR, gpio1 30 = INTR)
- *   and SLIC reset (gpio0 28) are left untouched.
- * - PCIe0 (reset gpio1 8 = GPIO 40, RTL8812FE) and PCIe1 (reset gpio1 7 = GPIO 39,
- *   RTL8192F) are enabled strictly for Linux driver enumeration probing.
+ * Single-slot persistent layout (no bootloader changes; uses Phoebus# b0 path):
+ * - boot (0x0..0xc0000, blocks 0..5): read-only (raw 0x840 preloader ECC).
+ * - env/env2: writable for fw_setenv (0x4000 redundant env).
+ * - config (0x100000..0xb80000): read-only (preserves rtkbosa_k.bin & factory XMLs).
+ * - kernel (0xb80000..0x1080000, 5 MiB): raw legacy LZMA uImage at stock k0 (fl_kernel1).
+ * - ubi (0x1080000..0x7d80000, 109 MiB): auto-attached ubi0 (vol 0 = rootfs, vol 1 = rootfs_data).
+ * - Top 2.5 MiB (0x7d80000..0x8000000, 20 blocks) stays unallocated for flash BBT.
+ * - Optical TX GPIOs (gpio0 2/4, gpio1 30) and SLIC reset (gpio0 28) stay untouched.
+ * - PCIe0/1 verified in Phase 2 (10ec:f812, 10ec:818c) stay disabled here to save ~10 C
+ *   until wireless drivers are integrated (Phase 6).
  */
 
 / {
@@ -35,7 +37,7 @@
 	};
 
 	chosen {
-		bootargs = "earlycon";
+		bootargs = "earlycon ubi.block=0,rootfs root=/dev/ubiblock0_0";
 		stdout-path = "serial0:115200n8";
 	};
 
@@ -48,7 +50,6 @@
 	keys {
 		compatible = "gpio-keys";
 
-		/* Verified across RTL9607C reference-derived ONUs (bt-g711ax, asee-1447, dg-gr6011) */
 		reset {
 			label = "reset";
 			gpios = <&gpio1 5 GPIO_ACTIVE_LOW>;
@@ -65,21 +66,18 @@
 	leds {
 		compatible = "gpio-leds";
 
-		/* Matches G1_DIR bit 28 output at reset & rtl9607c_engboard / asee-1447 */
 		led_power: power {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_POWER;
 			gpios = <&gpio1 28 GPIO_ACTIVE_LOW>;
 		};
 
-		/* Matches stock startup: diag debug gpio set pin 10 state disable & engboard LED_PON */
 		led-pon {
 			color = <LED_COLOR_ID_GREEN>;
 			function = LED_FUNCTION_STATUS;
 			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
 		};
 
-		/* Matches stock startup: diag debug gpio set pin 21 state disable & engboard LED_LOS */
 		led-los {
 			color = <LED_COLOR_ID_RED>;
 			function = LED_FUNCTION_INDICATOR;
@@ -129,14 +127,12 @@
 				compatible = "u-boot,env-redundant-count";
 				label = "env";
 				reg = <0xc0000 0x20000>;
-				read-only;
 			};
 
 			partition@e0000 {
 				compatible = "u-boot,env-redundant-count";
 				label = "env2";
 				reg = <0xe0000 0x20000>;
-				read-only;
 			};
 
 			partition@100000 {
@@ -146,45 +142,13 @@
 			};
 
 			partition@b80000 {
-				label = "k0";
+				label = "kernel";
 				reg = <0xb80000 0x500000>;
-				read-only;
 			};
 
 			partition@1080000 {
-				label = "r0";
-				reg = <0x1080000 0x1400000>;
-				read-only;
-			};
-
-			partition@2480000 {
-				label = "k1";
-				reg = <0x2480000 0x500000>;
-				read-only;
-			};
-
-			partition@2980000 {
-				label = "r1";
-				reg = <0x2980000 0x1400000>;
-				read-only;
-			};
-
-			partition@3d80000 {
-				label = "framework1";
-				reg = <0x3d80000 0x800000>;
-				read-only;
-			};
-
-			partition@4580000 {
-				label = "framework2";
-				reg = <0x4580000 0x800000>;
-				read-only;
-			};
-
-			partition@4d80000 {
-				label = "app";
-				reg = <0x4d80000 0x3000000>;
-				read-only;
+				label = "ubi";
+				reg = <0x1080000 0x6d00000>;
 			};
 		};
 	};
@@ -200,14 +164,4 @@
 		SWITCH_PORT(0, 1, internal)
 		SWITCH_PORT(1, 2, internal)
 	};
-};
-
-/* PCIe0: RTL8812FE (5 GHz, reset gpio1 8 = GPIO 40) - enumeration probe only */
-&pcie0 {
-	status = "okay";
-};
-
-/* PCIe1: RTL8192F (2.4 GHz, reset gpio1 7 = GPIO 39) - enumeration probe only */
-&pcie1 {
-	status = "okay";
 };

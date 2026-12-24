@@ -1,4 +1,4 @@
-name: Build Initramfs (HG323DAC v4.1)
+name: Build OpenWrt (HG323DAC v4.1)
 
 on:
   push:
@@ -12,7 +12,7 @@ on:
       config_file:
         description: 'Config fragment under openwrt-port/config/'
         required: false
-        default: 'hg323dac-initramfs.config'
+        default: 'hg323dac-router-base.config'
         type: string
       nuke_cache:
         description: 'Cold build: delete existing Actions caches before building'
@@ -25,12 +25,12 @@ permissions:
   actions: write
 
 concurrency:
-  group: hg323dac-initramfs-${{ github.ref }}-${{ github.event.inputs.config_file || 'hg323dac-initramfs.config' }}
+  group: hg323dac-initramfs-${{ github.ref }}-${{ github.event.inputs.config_file || 'hg323dac-router-base.config' }}
   cancel-in-progress: true
 
 env:
   OPENWRT_COMMIT: b4e9ce1383970bbc50b59e082eefb453ff5f34e3
-  CONFIG_FILE: ${{ github.event.inputs.config_file || 'hg323dac-initramfs.config' }}
+  CONFIG_FILE: ${{ github.event.inputs.config_file || 'hg323dac-router-base.config' }}
   CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
   CCACHE_MAXSIZE: 5G
@@ -186,8 +186,16 @@ jobs:
         run: |
           OUT="openwrt/bin/targets/realtek/rtl960x"
           ls -lh "${OUT}"
-          INITRAMFS=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-initramfs-kernel.bin' | head -n 1)
-          test -n "${INITRAMFS}"
+          if grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' openwrt/.config; then
+            INITRAMFS=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-initramfs-kernel.bin' | head -n 1)
+            test -n "${INITRAMFS}"
+          fi
+          if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' openwrt/.config; then
+            SYSUP=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-squashfs-sysupgrade.bin' | head -n 1)
+            test -n "${SYSUP}"
+            echo "Sysupgrade contents:"
+            tar -tf "${SYSUP}"
+          fi
           {
             echo "### Build Artifacts (\`realtek/rtl960x\`, OpenWrt \`${OPENWRT_COMMIT:0:12}\`, \`${CONFIG_FILE}\`, commit \`${GITHUB_SHA:0:7}\`)"
             echo "- Build duration: \`${BUILD_SECS:-?}s\` using \`${BUILD_THREADS}\` threads"

@@ -1,0 +1,249 @@
+#!/bin/sh
+# Opt-in maintenance helper for HG323DAC v4.1 (RTL9607C).
+# Inert by default: never auto-installed into cron, never enables laser=1.
+# Usage: hg323dac-maint {ntp-check|pon-health|reconnect}
+
+DBG_DIR="/sys/kernel/debug/rtl9603d-pon"
+LOCK_DIR="/var/lock/hg323dac-maint.lock"
+BACKOFF_FILE="/tmp/hg323dac-maint.backoff"
+MAX_TEMP_MC=85000
+MAX_BIAS_MA=80
+MAX_BACKOFF_S=300
+MIN_BACKOFF_S=15
+
+log_msg() {
+	logger -t hg323dac-maint "$*"
+	echo "hg323dac-maint: $*"
+}
+
+uci_get_def() {
+	val=$(uci -q get "$1" 2>/dev/null || true)
+	if [ -n "$val" ]; then
+		echo "$val"
+	else
+		echo "$2"
+	fi
+}
+
+find_gn25l95_hwmon() {
+	for h in /sys/class/hwmon/hwmon*; do
+		[ -r "$h/name" ] || continue
+		if [ "$(cat "$h/name" 2>/dev/null)" = "gn25l95" ]; then
+			echo "$h"
+			return 0
+		fi
+	done
+	return 1
+}
+
+tx_is_tripped() {
+	status_file="$DBG_DIR/status"
+	[ -r "$status_file" ] || return 1
+	grep -q 'tx_safety:.*tripped=1' "$status_file" 2>/dev/null
+}
+
+laser_authorized() {
+	val=$(uci_get_def "hg323dac.pon.laser" "0")
+	[ "$val" = "1" ]
+}
+
+have_default_route() {
+	ip -4 route show default 2>/dev/null | grep -q '^default'
+}
+
+cmd_ntp_check() {
+	if ! command -v chronyc >/dev/null 2>&1; then
+		log_msg "ntp-check: chronyc not installed; skipping"
+		return 0
+	fi
+	if ! tracking=$(chronyc tracking 2>/dev/null); then
+		log_msg "ntp-check: chronyd unreachable; skipping"
+		return 0
+	fi
+
+	leap=$(echo "$tracking" | awk -F': ' '/^Leap status/ {print $2; exit}')
+	stratum=$(echo "$tracking" | awk -F': ' '/^Stratum/ {print $2; exit}')
+	offset_abs=$(echo "$tracking" | awk '/^System time/ {v=$4; if (v<0) v=-v; print v; exit}')
+
+	if [ "$leap" != "Not synchronised" ] && [ "${stratum:-0}" != "0" ]; then
+		out_of_tol=$(awk -v o="${offset_abs:-0}" 'BEGIN {print (o > 0.5) ? 1 : 0}')
+		if [ "$out_of_tol" = "0" ]; then
+			log_msg "ntp-check: synced (stratum=${stratum}, offset=${offset_abs}s)"
+			return 0
+		fi
+	fi
+
+	if ! have_default_route; then
+		log_msg "ntp-check: unsynced (leap=${leap:-unknown}, stratum=${stratum:-0}); no default route, skipping burst"
+		return 0
+	fi
+
+	log_msg "ntp-check: out of sync (leap=${leap:-unknown}, stratum=${stratum:-0}, offset=${offset_abs:-na}s); triggering burst/makestep"
+	chronyc burst 4/4 >/dev/null 2>&1 || true
+	chronyc makestep >/dev/null 2>&1 || true
+	return 0
+}
+
+cmd_pon_health() {
+	laser_uci=$(uci_get_def "hg323dac.pon.laser" "0")
+	epon_mac=$(uci_get_def "hg323dac.pon.epon_mac" "")
+	echo "laser_uci=$laser_uci epon_mac_set=$([ -n "$epon_mac" ] && echo 1 || echo 0)"
+
+	if [ -r "$DBG_DIR/epon_status" ]; then
+		grep -E '^(mode|sds_cfg|laser|signal_detect|rx_sync|oam_up|ben_cfg:|tx_safety:) ' "$DBG_DIR/epon_status" 2>/dev/null || true
+	elif [ -r "$DBG_DIR/status" ]; then
+		grep -E '^(mode:|ben_cfg:|tx_safety:)' "$DBG_DIR/status" 2>/dev/null || true
+	else
+		echo "debugfs_missing=1"
+	fi
+
+	if hw=$(find_gn25l95_hwmon); then
+		temp_mc=$(cat "$hw/temp1_input" 2>/dev/null || echo "")
+		bias_ma=$(cat "$hw/curr1_input" 2>/dev/null || echo "")
+		tx_uw=$(cat "$hw/power1_input" 2>/dev/null || echo "")
+		rx_uw=$(cat "$hw/power2_input" 2>/dev/null || echo "")
+		echo "ddm temp_mc=${temp_mc:-na} bias_ma=${bias_ma:-na} tx_power_uw=${tx_uw:-na} rx_power_uw=${rx_uw:-na}"
+		if [ -n "$temp_mc" ] && [ "$temp_mc" -ge "$MAX_TEMP_MC" ] 2>/dev/null; then
+			log_msg "pon-health: WARNING temp_mc=${temp_mc} >= ${MAX_TEMP_MC}"
+		fi
+		if [ -n "$bias_ma" ] && [ "$bias_ma" -ge "$MAX_BIAS_MA" ] 2>/dev/null; then
+			log_msg "pon-health: WARNING bias_ma=${bias_ma} >= ${MAX_BIAS_MA}"
+		fi
+	else
+		echo "ddm=absent"
+	fi
+
+	if tx_is_tripped; then
+		log_msg "pon-health: WARNING tx_safety tripped; leaving laser OFF"
+	fi
+
+	if [ -x /usr/sbin/oamd ]; then
+		if ! oamd_out=$(/usr/sbin/oamd -s 2>/dev/null); then
+			if [ "$laser_uci" = "1" ] && [ -n "$epon_mac" ]; then
+				log_msg "pon-health: WARNING oamd not running while laser=1 and epon_mac set"
+			else
+				echo "oamd=stopped"
+			fi
+		else
+			echo "$oamd_out" | grep -E '^(state|auth|registered|deregistered|los) ' || true
+		fi
+	fi
+
+	if [ -x /usr/sbin/pon-track ]; then
+		/usr/sbin/pon-track -c 2>/dev/null || true
+	fi
+	return 0
+}
+
+acquire_lock() {
+	mkdir -p /var/lock 2>/dev/null || true
+	if mkdir "$LOCK_DIR" 2>/dev/null; then
+		trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+		return 0
+	fi
+	log_msg "reconnect: lock busy ($LOCK_DIR); skipping"
+	return 1
+}
+
+check_backoff() {
+	now=$(date +%s 2>/dev/null || echo 0)
+	if [ ! -r "$BACKOFF_FILE" ]; then
+		next_wait=$MIN_BACKOFF_S
+		echo "0 $next_wait" > "$BACKOFF_FILE"
+		return 0
+	fi
+	read -r allow_at cur_wait < "$BACKOFF_FILE" 2>/dev/null || {
+		allow_at=0
+		cur_wait=$MIN_BACKOFF_S
+	}
+	if [ "$now" -lt "${allow_at:-0}" ] 2>/dev/null; then
+		rem=$((allow_at - now))
+		log_msg "reconnect: backing off (${rem}s remaining)"
+		return 1
+	fi
+	return 0
+}
+
+update_backoff() {
+	now=$(date +%s 2>/dev/null || echo 0)
+	if [ "$1" = "reset" ]; then
+		rm -f "$BACKOFF_FILE"
+		return 0
+	fi
+	cur_wait=$MIN_BACKOFF_S
+	if [ -r "$BACKOFF_FILE" ]; then
+		read -r _ prev_wait < "$BACKOFF_FILE" 2>/dev/null || prev_wait=$MIN_BACKOFF_S
+		cur_wait=$((prev_wait * 2))
+		[ "$cur_wait" -gt "$MAX_BACKOFF_S" ] && cur_wait=$MAX_BACKOFF_S
+	fi
+	allow_at=$((now + cur_wait))
+	echo "$allow_at $cur_wait" > "$BACKOFF_FILE"
+}
+
+wan_is_up() {
+	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		up=$(ubus call network.interface.wan status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null || echo false)
+		[ "$up" = "true" ]
+		return $?
+	fi
+	return 1
+}
+
+cmd_reconnect() {
+	if ! laser_authorized; then
+		log_msg "reconnect: hg323dac.pon.laser!=1; safe no-op"
+		return 0
+	fi
+	if tx_is_tripped; then
+		log_msg "reconnect: tx_safety tripped; refusing reconnect"
+		return 0
+	fi
+	epon_mac=$(uci_get_def "hg323dac.pon.epon_mac" "")
+	if [ -z "$epon_mac" ]; then
+		log_msg "reconnect: epon_mac unset; safe no-op"
+		return 0
+	fi
+
+	acquire_lock || return 0
+	oam_ok=0
+	if [ -x /usr/sbin/oamd ] && /usr/sbin/oamd -s 2>/dev/null | grep -q '^state OPERATIONAL'; then
+		oam_ok=1
+	fi
+	wan_ok=0
+	wan_is_up && wan_ok=1
+
+	if [ "$oam_ok" = "1" ] && [ "$wan_ok" = "1" ]; then
+		update_backoff reset
+		log_msg "reconnect: OAM OPERATIONAL and wan UP; nothing to do"
+		return 0
+	fi
+
+	check_backoff || return 0
+	update_backoff bump
+
+	if [ "$oam_ok" = "0" ] && [ -x /etc/init.d/oamd ]; then
+		log_msg "reconnect: restarting oamd (backoff active)"
+		/etc/init.d/oamd restart >/dev/null 2>&1 || true
+	fi
+	if [ "$wan_ok" = "0" ] && [ -x /sbin/ifup ]; then
+		log_msg "reconnect: bringing up wan interface"
+		/sbin/ifup wan >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+case "${1:-}" in
+ntp-check)
+	cmd_ntp_check
+	;;
+pon-health)
+	cmd_pon_health
+	;;
+reconnect)
+	cmd_reconnect
+	;;
+*)
+	echo "Usage: $0 {ntp-check|pon-health|reconnect}" >&2
+	exit 1
+	;;
+esac

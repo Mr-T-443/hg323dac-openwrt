@@ -18,11 +18,13 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
+#include <linux/fs.h>
 #include <linux/gpio/consumer.h>
 #include <linux/if_ether.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
+#include <linux/kstrtox.h>
 #include <linux/ktime.h>
 #include <linux/log2.h>
 #include <linux/mfd/syscon.h>
@@ -42,6 +44,7 @@
 #include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -54,6 +57,10 @@
 #define EPON_WATCH_FAST_MS	200U
 #define EPON_WATCH_IDLE_MS	1000U
 #define EPON_CDR_PERIOD_MS	2000U
+#define EPON_TX_SAFETY_MS	1000U
+#define EPON_TX_MAX_TEMP_C_DEF	85
+#define EPON_TX_MAX_BIAS_MA_DEF	80U
+#define EPON_DDM_HWMON_MAX	8
 #define EPON_PEND_DEREG		0
 #define EPON_PEND_NACK		1
 #define OAM_DUMP_SLOTS		8U
@@ -69,6 +76,18 @@ MODULE_PARM_DESC(pon_mode, "Initial PON mode: epon (default) or gpon");
 static char *conduit_name = "eth0";
 module_param(conduit_name, charp, 0444);
 MODULE_PARM_DESC(conduit_name, "DSA conduit netdev for EPON OAM TX (default: eth0)");
+
+static int tx_max_temp_c = EPON_TX_MAX_TEMP_C_DEF;
+module_param(tx_max_temp_c, int, 0644);
+MODULE_PARM_DESC(tx_max_temp_c, "TX cutoff temperature threshold in degC (default: 85, 0=disabled)");
+
+static unsigned int tx_max_bias_ma = EPON_TX_MAX_BIAS_MA_DEF;
+module_param(tx_max_bias_ma, uint, 0644);
+MODULE_PARM_DESC(tx_max_bias_ma, "TX cutoff laser bias threshold in mA (default: 80, 0=disabled)");
+
+static unsigned int tx_pulse_timeout_ms;
+module_param(tx_pulse_timeout_ms, uint, 0644);
+MODULE_PARM_DESC(tx_pulse_timeout_ms, "Optional max continuous TX-ON time in ms before cutoff (default: 0=disabled)");
 
 struct rtl9603d_oam_log_entry {
 	u32 seq;
@@ -126,9 +145,21 @@ struct rtl9603d_pon {
 	/* Async flags set by NAPI RX hook */
 	unsigned long pending;
 
-	/* Watch and OLT TX-power timer works */
+	/* Watch, OLT TX-power timer, and TX safety monitor works */
 	struct delayed_work epon_work;
 	struct delayed_work tx_power_work;
+	struct delayed_work tx_safety_work;
+
+	/* Automatic TX-disable safety state */
+	bool tx_tripped;
+	const char *tx_trip_reason;
+	u32 tx_trip_count;
+	unsigned long laser_on_since;
+	int ddm_hwmon_idx;
+	long last_temp_mc;
+	long last_bias_ma;
+	bool last_temp_valid;
+	bool last_bias_valid;
 
 	/* Diagnostics counters */
 	atomic_t cnt_oam_rx;
@@ -208,13 +239,22 @@ static inline void sds_keep_laser_off(struct rtl9603d_pon *p)
 	v = readl(p->serdes + RTL9603D_WSDS_DIG_18);
 	v &= ~(RTL9603D_WSDS_DIG_18_BURST_OE |
 	       RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE |
-	       BIT(8));
+	       RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV |
+	       RTL9603D_WSDS_DIG_18_FRC_TX_DIS_MASK);
 	/* Force TX_DISABLE_OPTIC = 1 (CFG_FRC_TX_DISABLE_OPTIC = 2'b11). */
-	v |= BIT(7) | BIT(6);
+	v |= RTL9603D_WSDS_DIG_18_FRC_TX_DIS_OFF;
 	writel(v, p->serdes + RTL9603D_WSDS_DIG_18);
 
 	writel(RTL9603D_WSDS_FORCE_BEN_MODE, p->serdes + RTL9603D_WSDS_FORCE_BEN);
 	p->laser_on = false;
+}
+
+static unsigned int rtl9603d_tx_safety_delay_ms(void)
+{
+	if (tx_pulse_timeout_ms > 0)
+		return clamp_t(unsigned int, tx_pulse_timeout_ms,
+			       50U, EPON_TX_SAFETY_MS);
+	return EPON_TX_SAFETY_MS;
 }
 
 static inline void sds_enable_laser(struct rtl9603d_pon *p)
@@ -225,16 +265,180 @@ static inline void sds_enable_laser(struct rtl9603d_pon *p)
 
 	v = readl(p->serdes + RTL9603D_WSDS_DIG_18);
 	/* TX_DISABLE_OPTIC_OE=1, BEN_OE=1, EPON LOS sel=1, force TX_DISABLE=0 (2'b10). */
-	v &= ~(BIT(8) | BIT(6));
-	v |= BIT(15) |
+	v &= ~(RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV |
+	       RTL9603D_WSDS_DIG_18_FRC_TX_DIS_MASK);
+	v |= RTL9603D_WSDS_DIG_18_OPTIC_LOS_SEL_EPON |
 	     RTL9603D_WSDS_DIG_18_BURST_OE |
 	     RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE |
-	     BIT(7);
+	     RTL9603D_WSDS_DIG_18_FRC_TX_DIS_ON;
 	writel(v, p->serdes + RTL9603D_WSDS_DIG_18);
 
 	/* Release hard TX_DISABLE (gpio0-2 LOW) last, only on explicit opt-in. */
 	rtl9603d_tx_disable_gpio_set(p, false);
 	p->laser_on = true;
+	p->laser_on_since = jiffies;
+	mod_delayed_work(system_wq, &p->tx_safety_work,
+			 msecs_to_jiffies(rtl9603d_tx_safety_delay_ms()));
+}
+
+static int rtl9603d_sysfs_read_str(const char *path, char *buf, size_t len)
+{
+	struct file *f;
+	loff_t pos = 0;
+	ssize_t n;
+
+	if (!len)
+		return -EINVAL;
+	f = filp_open(path, O_RDONLY, 0);
+	if (IS_ERR(f))
+		return PTR_ERR(f);
+	n = kernel_read(f, buf, len - 1, &pos);
+	filp_close(f, NULL);
+	if (n < 0)
+		return (int)n;
+	buf[n] = '\0';
+	return 0;
+}
+
+static int rtl9603d_sysfs_read_long(const char *path, long *out)
+{
+	char buf[32];
+	int err;
+
+	err = rtl9603d_sysfs_read_str(path, buf, sizeof(buf));
+	if (err)
+		return err;
+	return kstrtol(strim(buf), 10, out);
+}
+
+static int rtl9603d_find_gn25l95_hwmon(struct rtl9603d_pon *p)
+{
+	char path[48], name[32];
+	int i, cached = READ_ONCE(p->ddm_hwmon_idx);
+
+	if (cached >= 0) {
+		scnprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/name", cached);
+		if (!rtl9603d_sysfs_read_str(path, name, sizeof(name)) &&
+		    sysfs_streq(name, "gn25l95"))
+			return cached;
+	}
+	for (i = 0; i < EPON_DDM_HWMON_MAX; i++) {
+		scnprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/name", i);
+		if (!rtl9603d_sysfs_read_str(path, name, sizeof(name)) &&
+		    sysfs_streq(name, "gn25l95")) {
+			WRITE_ONCE(p->ddm_hwmon_idx, i);
+			return i;
+		}
+	}
+	WRITE_ONCE(p->ddm_hwmon_idx, -1);
+	return -ENODEV;
+}
+
+static void rtl9603d_sample_ddm(struct rtl9603d_pon *p,
+				long *temp_mc, bool *t_ok,
+				long *bias_ma, bool *b_ok)
+{
+	char path[64];
+	int idx = rtl9603d_find_gn25l95_hwmon(p);
+
+	*t_ok = false;
+	*b_ok = false;
+	if (idx < 0)
+		return;
+	scnprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/temp1_input", idx);
+	if (!rtl9603d_sysfs_read_long(path, temp_mc))
+		*t_ok = true;
+	scnprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/curr1_input", idx);
+	if (!rtl9603d_sysfs_read_long(path, bias_ma))
+		*b_ok = true;
+}
+
+static const char *rtl9603d_ddm_fault_reason(long temp_mc, bool t_ok,
+					     long bias_ma, bool b_ok)
+{
+	if (t_ok && tx_max_temp_c > 0 && temp_mc >= (long)tx_max_temp_c * 1000L)
+		return "thermal_alarm";
+	if (b_ok && tx_max_bias_ma > 0 && bias_ma >= (long)tx_max_bias_ma)
+		return "bias_overcurrent";
+	return NULL;
+}
+
+static const char *rtl9603d_check_ddm_before_enable(struct rtl9603d_pon *p)
+{
+	long temp_mc = 0, bias_ma = 0;
+	bool t_ok = false, b_ok = false;
+
+	rtl9603d_sample_ddm(p, &temp_mc, &t_ok, &bias_ma, &b_ok);
+	mutex_lock(&p->lock);
+	p->last_temp_mc = temp_mc;
+	p->last_temp_valid = t_ok;
+	p->last_bias_ma = bias_ma;
+	p->last_bias_valid = b_ok;
+	mutex_unlock(&p->lock);
+	return rtl9603d_ddm_fault_reason(temp_mc, t_ok, bias_ma, b_ok);
+}
+
+static void rtl9603d_tx_safety_cutoff(struct rtl9603d_pon *p, const char *reason)
+{
+	cancel_delayed_work(&p->tx_power_work);
+	cancel_delayed_work(&p->tx_safety_work);
+	sds_keep_laser_off(p);
+	p->laser_auth = false;
+	p->laser_tx_held = false;
+	p->tx_tripped = true;
+	p->tx_trip_reason = reason;
+	p->tx_trip_count++;
+	dev_err(p->dev, "TX safety cutoff (%s): laser forced OFF (trips=%u)\n",
+		reason, p->tx_trip_count);
+}
+
+static void rtl9603d_tx_safety_clear(struct rtl9603d_pon *p)
+{
+	p->tx_tripped = false;
+	p->tx_trip_reason = "none";
+}
+
+static bool rtl9603d_tx_pulse_expired(const struct rtl9603d_pon *p)
+{
+	if (!tx_pulse_timeout_ms || !p->laser_on)
+		return false;
+	return time_after_eq(jiffies,
+			     p->laser_on_since + msecs_to_jiffies(tx_pulse_timeout_ms));
+}
+
+static void rtl9603d_tx_safety_work_fn(struct work_struct *work)
+{
+	struct rtl9603d_pon *p = container_of(to_delayed_work(work),
+					      struct rtl9603d_pon, tx_safety_work);
+	long temp_mc = 0, bias_ma = 0;
+	bool t_ok = false, b_ok = false;
+	const char *fault;
+
+	rtl9603d_sample_ddm(p, &temp_mc, &t_ok, &bias_ma, &b_ok);
+	fault = rtl9603d_ddm_fault_reason(temp_mc, t_ok, bias_ma, b_ok);
+
+	mutex_lock(&p->lock);
+	p->last_temp_mc = temp_mc;
+	p->last_temp_valid = t_ok;
+	p->last_bias_ma = bias_ma;
+	p->last_bias_valid = b_ok;
+	if (p->removing || !p->laser_on) {
+		mutex_unlock(&p->lock);
+		return;
+	}
+	if (fault) {
+		rtl9603d_tx_safety_cutoff(p, fault);
+		mutex_unlock(&p->lock);
+		return;
+	}
+	if (rtl9603d_tx_pulse_expired(p)) {
+		rtl9603d_tx_safety_cutoff(p, "pulse_timeout");
+		mutex_unlock(&p->lock);
+		return;
+	}
+	schedule_delayed_work(&p->tx_safety_work,
+			      msecs_to_jiffies(rtl9603d_tx_safety_delay_ms()));
+	mutex_unlock(&p->lock);
 }
 
 static void rtl9603d_sw_rmw(struct rtl9603d_pon *p, u32 off, u32 mask, u32 val)
@@ -1081,12 +1285,17 @@ static void rtl9603d_tx_power_fn(struct work_struct *work)
 {
 	struct rtl9603d_pon *p = container_of(to_delayed_work(work),
 					      struct rtl9603d_pon, tx_power_work);
+	const char *fault = rtl9603d_check_ddm_before_enable(p);
 
 	mutex_lock(&p->lock);
 	if (!p->removing && p->laser_tx_held && p->laser_auth) {
 		p->laser_tx_held = false;
-		sds_enable_laser(p);
-		dev_info(p->dev, "optical laser re-enabled after OLT timer\n");
+		if (fault || p->tx_tripped) {
+			rtl9603d_tx_safety_cutoff(p, fault ?: p->tx_trip_reason);
+		} else {
+			sds_enable_laser(p);
+			dev_info(p->dev, "optical laser re-enabled after OLT timer\n");
+		}
 	}
 	mutex_unlock(&p->lock);
 }
@@ -1150,9 +1359,9 @@ static const struct rtl9603d_reg_patch rtl9603d_epon_sds_post[] = {
 	{ 0x808, 0x00003000, 0x00001000 }, /* SDS_REG2: SP_FRC_IPG=1 */
 	{ 0xa30, 0x00000007, 0x00000003 }, /* SDS_EXT_REG12: SEP_CFG_IPG_CNT=3 */
 	{ 0xa18, 0x0000ffff, 0x00000043 }, /* SDS_EXT_REG6: SEP_CFG_FEC_MK_OPT */
-	{ 0xa34, 0xffffffff, 0x00004e6a }, /* SDS_EXT_REG13 */
-	{ 0xa3c, 0xffffffff, 0x00001562 }, /* SDS_EXT_REG15 (RTL9603CVD!) */
-	{ 0xa40, 0xffffffff, 0x0000bd2a }, /* SDS_EXT_REG16 */
+	{ 0xa34, 0xffffffff, 0x00004e6a }, /* SDS_EXT_REG13 (RTL9607C rev C V3) */
+	{ 0xa3c, 0xffffffff, 0x00001562 }, /* SDS_EXT_REG15 (RTL9607C rev C V3) */
+	{ 0xa40, 0xffffffff, 0x0000bd2a }, /* SDS_EXT_REG16 (RTL9607C rev C V3) */
 	{ 0x81c, 0xffffffff, 0x00000059 }, /* SDS_REG7 (RTL9607C rev C V3) */
 	{ 0x034, 0xffffffff, 0x0000000c }, /* WSDS_DIG_01 = EPON */
 };
@@ -1205,9 +1414,11 @@ static void rtl9603d_pbo_mode_apply(struct rtl9603d_pon *p)
 	}
 }
 
-static void rtl9603d_epon_hw_init(struct rtl9603d_pon *p)
+static int rtl9603d_epon_hw_init(struct rtl9603d_pon *p)
 {
 	unsigned int i;
+	u32 pon_ctrl = 0;
+	int err;
 
 	for (i = 0; i < ARRAY_SIZE(rtl9603d_epon_sds_init); i++)
 		rtl9603d_sds_rmw(p, rtl9603d_epon_sds_init[i].off,
@@ -1224,9 +1435,17 @@ static void rtl9603d_epon_hw_init(struct rtl9603d_pon *p)
 				 rtl9603d_epon_sds_com[i].mask,
 				 rtl9603d_epon_sds_com[i].val);
 
-	rtl9603d_sw_rmw(p, RTL9603D_SERDES_PON_CTRL,
-			RTL9603D_SERDES_PON_CTRL_MODE,
-			RTL9603D_SERDES_PON_CTRL_MODE_EPON);
+	err = regmap_update_bits(p->switch_regmap, RTL9603D_SERDES_PON_CTRL,
+				 RTL9603D_SERDES_PON_CTRL_MODE,
+				 RTL9603D_SERDES_PON_CTRL_MODE_EPON);
+	if (!err)
+		err = regmap_read(p->switch_regmap, RTL9603D_SERDES_PON_CTRL,
+				  &pon_ctrl);
+	if (err || (pon_ctrl & RTL9603D_SERDES_PON_CTRL_MODE) !=
+		   RTL9603D_SERDES_PON_CTRL_MODE_EPON) {
+		rtl9603d_tx_safety_cutoff(p, "init_error");
+		return err ?: -EIO;
+	}
 	/* RTL9607C: do NOT touch 0x0000e0 (SFP_REG_CTRL3 bits 23:8 are RESERVED). */
 	usleep_range(100, 200);
 
@@ -1268,6 +1487,7 @@ static void rtl9603d_epon_hw_init(struct rtl9603d_pon *p)
 	p->cdr_waiting = false;
 	rtl9603d_pbo_mode_apply(p);
 	dev_info(p->dev, "RTL960x EPON SerDes+MAC init applied (laser OFF)\n");
+	return 0;
 }
 
 static int rtl9603d_apply_mode(struct rtl9603d_pon *p, bool epon, bool start_work)
@@ -1293,7 +1513,9 @@ static int rtl9603d_apply_mode(struct rtl9603d_pon *p, bool epon, bool start_wor
 	p->epon_mode = epon;
 	if (epon) {
 		p->gpon_awake = false;
-		rtl9603d_epon_hw_init(p);
+		err = rtl9603d_epon_hw_init(p);
+		if (err)
+			return err;
 		if (start_work)
 			schedule_delayed_work(&p->epon_work,
 					      msecs_to_jiffies(EPON_WATCH_FAST_MS));
@@ -1311,8 +1533,10 @@ static int rtl9603d_apply_mode(struct rtl9603d_pon *p, bool epon, bool start_wor
 	err = readl_poll_timeout(p->gpon + RTL9603D_GPON_RESET_CTRL, v,
 				 v & RTL9603D_GPON_RESET_CTRL_DONE,
 				 100, 20000);
-	if (err)
+	if (err) {
 		dev_warn(p->dev, "GPON reset did not complete (ctrl=0x%08x)\n", v);
+		rtl9603d_tx_safety_cutoff(p, "init_error");
+	}
 
 	p->gpon_rev = readl(p->gpon + RTL9603D_GPON_REVISION);
 	p->gpon_selftest = readl(p->gpon + RTL9603D_GPON_MEM_SELFTEST);
@@ -1489,6 +1713,58 @@ static long rtl9603d_epon_ioc_mib(struct rtl9603d_pon *p, void __user *uarg)
 	return copy_to_user(uarg, &a, sizeof(a)) ? -EFAULT : 0;
 }
 
+static void rtl9603d_laser_force_off(struct rtl9603d_pon *p)
+{
+	cancel_delayed_work(&p->tx_power_work);
+	cancel_delayed_work(&p->tx_safety_work);
+	p->laser_auth = false;
+	p->laser_tx_held = false;
+	rtl9603d_tx_safety_clear(p);
+	sds_keep_laser_off(p);
+	dev_info(p->dev, "optical laser OFF\n");
+}
+
+static int rtl9603d_laser_try_enable(struct rtl9603d_pon *p, const char *fault,
+				     bool require_epon, const char *src)
+{
+	if ((require_epon && !p->epon_mode) || p->tx_tripped)
+		return -EPERM;
+	if (fault) {
+		rtl9603d_tx_safety_cutoff(p, fault);
+		return -EIO;
+	}
+	p->laser_auth = true;
+	p->laser_tx_held = false;
+	sds_enable_laser(p);
+	dev_warn(p->dev, "optical laser ENABLED (%s)\n", src);
+	return 0;
+}
+
+static long rtl9603d_epon_ioc_laser_set(struct rtl9603d_pon *p,
+					 void __user *uarg)
+{
+	struct rtl9603d_epon_laser_arg a;
+	const char *fault = NULL;
+	long ret = 0;
+
+	if (copy_from_user(&a, uarg, sizeof(a)))
+		return -EFAULT;
+	if (a.enable) {
+		if (a.confirm_magic != RTL9603D_EPON_LASER_MAGIC)
+			return -EPERM;
+		fault = rtl9603d_check_ddm_before_enable(p);
+	}
+
+	mutex_lock(&p->lock);
+	if (!a.enable)
+		rtl9603d_laser_force_off(p);
+	else
+		ret = rtl9603d_laser_try_enable(p, fault, true,
+						"explicit UCI opt-in");
+	mutex_unlock(&p->lock);
+	return ret;
+}
+
 static long rtl9603d_epon_dev_ioctl(struct file *file, unsigned int cmd,
 				    unsigned long arg)
 {
@@ -1498,6 +1774,8 @@ static long rtl9603d_epon_dev_ioctl(struct file *file, unsigned int cmd,
 
 	if (cmd == RTL9603D_EPON_IOC_PORT_MIB)
 		return rtl9603d_epon_ioc_mib(p, uarg);
+	if (cmd == RTL9603D_EPON_IOC_LASER_SET)
+		return rtl9603d_epon_ioc_laser_set(p, uarg);
 
 	mutex_lock(&p->lock);
 	switch (cmd) {
@@ -1699,7 +1977,7 @@ static long rtl9603d_epon_dev_ioctl(struct file *file, unsigned int cmd,
 		cancel_delayed_work(&p->tx_power_work);
 		if (a.seconds == 0) {
 			p->laser_tx_held = false;
-			if (p->laser_auth)
+			if (p->laser_auth && !p->tx_tripped)
 				sds_enable_laser(p);
 		} else {
 			p->laser_tx_held = true;
@@ -1707,30 +1985,6 @@ static long rtl9603d_epon_dev_ioctl(struct file *file, unsigned int cmd,
 			if (a.seconds != 0xffffU)
 				schedule_delayed_work(&p->tx_power_work,
 						      (unsigned long)a.seconds * HZ);
-		}
-		break;
-	}
-	case RTL9603D_EPON_IOC_LASER_SET: {
-		struct rtl9603d_epon_laser_arg a;
-
-		if (copy_from_user(&a, uarg, sizeof(a))) {
-			ret = -EFAULT;
-			break;
-		}
-		if (!a.enable) {
-			cancel_delayed_work(&p->tx_power_work);
-			p->laser_auth = false;
-			p->laser_tx_held = false;
-			sds_keep_laser_off(p);
-			dev_info(p->dev, "optical laser OFF\n");
-		} else if (a.confirm_magic == RTL9603D_EPON_LASER_MAGIC &&
-			   p->epon_mode) {
-			p->laser_auth = true;
-			p->laser_tx_held = false;
-			sds_enable_laser(p);
-			dev_warn(p->dev, "optical laser ENABLED via explicit UCI opt-in\n");
-		} else {
-			ret = -EPERM;
 		}
 		break;
 	}
@@ -1872,6 +2126,38 @@ static void rtl9603d_seq_gpio_regs(struct seq_file *s, struct rtl9603d_pon *p)
 		   cnr, r04, dir, dat, gpio_en0, r38, io_mode, gval);
 }
 
+static void rtl9603d_seq_ben_cfg(struct seq_file *s, struct rtl9603d_pon *p)
+{
+	u32 ana17 = readl(p->serdes + RTL9603D_SDS_ANA_COM_REG17);
+	u32 dig03 = readl(p->serdes + RTL9603D_WSDS_DIG_03);
+	int gval = p->tx_disable_gpio ? gpiod_get_value(p->tx_disable_gpio) : -1;
+	int pwr_dir = -1, pwr_dat = -1;
+
+	if (p->gpio0) {
+		const u32 pbit = BIT(RTL9603D_TX_PWR_GPIO_PIN);
+
+		pwr_dir = !!(readl(p->gpio0 + RTL9603D_GPIO_DIR) & pbit);
+		pwr_dat = !!(readl(p->gpio0 + RTL9603D_GPIO_DAT) & pbit);
+	}
+	seq_printf(s,
+		   "ben_cfg: reg17=0x%08x cml=%u ttl=%u swing=%u dig03=0x%08x txdis_dly=%u tx_dis_gpio=%d gpio0_4_dir=%d gpio0_4_dat=%d\n",
+		   ana17,
+		   !!(ana17 & RTL9603D_SDS_REG17_BEN_SEL_CML),
+		   !!(ana17 & RTL9603D_SDS_REG17_BEN_TTL_OUT),
+		   (ana17 & (u32)RTL9603D_SDS_REG17_BEN_SWING_MASK) >>
+			RTL9603D_SDS_REG17_BEN_SWING_SHIFT,
+		   dig03,
+		   (dig03 & (u32)RTL9603D_WSDS_DIG_03_TXDIS_SEL_DLY_MASK) >>
+			RTL9603D_WSDS_DIG_03_TXDIS_SEL_DLY_SHIFT,
+		   gval, pwr_dir, pwr_dat);
+	seq_printf(s,
+		   "tx_safety: tripped=%u reason=%s trips=%u max_temp_c=%d max_bias_ma=%u pulse_timeout_ms=%u temp_ok=%u temp_mc=%ld bias_ok=%u bias_ma=%ld\n",
+		   p->tx_tripped, p->tx_trip_reason ?: "none", p->tx_trip_count,
+		   tx_max_temp_c, tx_max_bias_ma, tx_pulse_timeout_ms,
+		   p->last_temp_valid, p->last_temp_mc,
+		   p->last_bias_valid, p->last_bias_ma);
+}
+
 static int rtl9603d_epon_status_show(struct seq_file *s, void *unused)
 {
 	struct rtl9603d_pon *p = s->private;
@@ -1982,6 +2268,7 @@ static int rtl9603d_epon_status_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_US_WFQ_TYPE(0)));
 	}
 	rtl9603d_seq_gpio_regs(s, p);
+	rtl9603d_seq_ben_cfg(s, p);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(rtl9603d_epon_status);
@@ -2104,7 +2391,10 @@ static ssize_t rtl9603d_laser_write(struct file *file, const char __user *ubuf,
 				    size_t count, loff_t *ppos)
 {
 	struct rtl9603d_pon *p = file->private_data;
+	const char *fault = NULL;
 	char buf[16];
+	bool want_on, want_off;
+	int err = 0;
 
 	(void)ppos;
 	if (count >= sizeof(buf))
@@ -2113,24 +2403,21 @@ static ssize_t rtl9603d_laser_write(struct file *file, const char __user *ubuf,
 		return -EFAULT;
 	buf[count] = '\0';
 
-	mutex_lock(&p->lock);
-	if (sysfs_streq(buf, "0") || sysfs_streq(buf, "off")) {
-		cancel_delayed_work(&p->tx_power_work);
-		p->laser_auth = false;
-		p->laser_tx_held = false;
-		sds_keep_laser_off(p);
-		dev_info(p->dev, "optical laser OFF\n");
-	} else if (sysfs_streq(buf, "enable") || sysfs_streq(buf, "1")) {
-		p->laser_auth = true;
-		p->laser_tx_held = false;
-		sds_enable_laser(p);
-		dev_warn(p->dev, "optical laser ENABLED explicitly (ensure fiber attached!)\n");
-	} else {
-		mutex_unlock(&p->lock);
+	want_off = sysfs_streq(buf, "0") || sysfs_streq(buf, "off");
+	want_on = sysfs_streq(buf, "enable") || sysfs_streq(buf, "1");
+	if (!want_off && !want_on)
 		return -EINVAL;
-	}
+	if (want_on)
+		fault = rtl9603d_check_ddm_before_enable(p);
+
+	mutex_lock(&p->lock);
+	if (want_off)
+		rtl9603d_laser_force_off(p);
+	else
+		err = rtl9603d_laser_try_enable(p, fault, false,
+						"explicit debugfs; ensure fiber attached");
 	mutex_unlock(&p->lock);
-	return (ssize_t)count;
+	return err ?: (ssize_t)count;
 }
 
 static const struct file_operations rtl9603d_laser_fops = {
@@ -2232,15 +2519,16 @@ static ssize_t rtl9603d_epon_init_write(struct file *file,
 					size_t count, loff_t *ppos)
 {
 	struct rtl9603d_pon *p = file->private_data;
+	int err;
 
 	(void)ubuf; (void)ppos;
 	mutex_lock(&p->lock);
-	rtl9603d_epon_hw_init(p);
-	if (p->epon_mode && !p->removing)
+	err = rtl9603d_epon_hw_init(p);
+	if (!err && p->epon_mode && !p->removing)
 		schedule_delayed_work(&p->epon_work,
 				      msecs_to_jiffies(EPON_WATCH_FAST_MS));
 	mutex_unlock(&p->lock);
-	return (ssize_t)count;
+	return err ? err : (ssize_t)count;
 }
 
 static ssize_t rtl9603d_txdis_write(struct file *file, const char __user *ubuf,
@@ -2249,6 +2537,7 @@ static ssize_t rtl9603d_txdis_write(struct file *file, const char __user *ubuf,
 	struct rtl9603d_pon *p = file->private_data;
 	char buf[16];
 	u32 v;
+	bool is_force1;
 
 	(void)ppos;
 	if (count >= sizeof(buf))
@@ -2257,19 +2546,30 @@ static ssize_t rtl9603d_txdis_write(struct file *file, const char __user *ubuf,
 		return -EFAULT;
 	buf[count] = '\0';
 
+	is_force1 = sysfs_streq(buf, "force1");
 	mutex_lock(&p->lock);
+	if (!is_force1 && p->tx_tripped) {
+		mutex_unlock(&p->lock);
+		return -EPERM;
+	}
 	v = readl(p->serdes + RTL9603D_WSDS_DIG_18);
 	if (sysfs_streq(buf, "force0")) {
-		v = (v & ~(BIT(8) | BIT(6))) | BIT(7) |
+		v = (v & ~(RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV |
+			   RTL9603D_WSDS_DIG_18_FRC_TX_DIS_MASK)) |
+		    RTL9603D_WSDS_DIG_18_FRC_TX_DIS_ON |
 		    RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE;
 	} else if (sysfs_streq(buf, "force0_inv")) {
-		v = (v & ~BIT(6)) | BIT(8) | BIT(7) |
+		v = (v & ~RTL9603D_WSDS_DIG_18_FRC_TX_DIS_MASK) |
+		    RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV |
+		    RTL9603D_WSDS_DIG_18_FRC_TX_DIS_ON |
 		    RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE;
-	} else if (sysfs_streq(buf, "force1")) {
-		v = (v & ~BIT(8)) | BIT(7) | BIT(6) |
+	} else if (is_force1) {
+		v = (v & ~RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV) |
+		    RTL9603D_WSDS_DIG_18_FRC_TX_DIS_OFF |
 		    RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE;
 	} else if (sysfs_streq(buf, "auto")) {
-		v &= ~(BIT(8) | BIT(7) | BIT(6) |
+		v &= ~(RTL9603D_WSDS_DIG_18_FRC_TX_DIS_INV |
+		       RTL9603D_WSDS_DIG_18_FRC_TX_DIS_MASK |
 		       RTL9603D_WSDS_DIG_18_TX_DIS_OPTIC_OE);
 	} else {
 		mutex_unlock(&p->lock);
@@ -2368,6 +2668,7 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 	if (err_us || err_ds) {
 		dev_warn(p->dev, "PBO init timeout: us=0x%08x ds=0x%08x\n",
 			 us_stat, ds_stat);
+		rtl9603d_tx_safety_cutoff(p, "pbo_init_timeout");
 		return err_us ?: err_ds;
 	}
 
@@ -2659,10 +2960,31 @@ static int rtl9603d_pon_status_show(struct seq_file *s, void *unused)
 		seq_puts(s, "pbo:               gated off (skipped safely)\n");
 	}
 	rtl9603d_seq_gpio_regs(s, p);
+	rtl9603d_seq_ben_cfg(s, p);
 
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(rtl9603d_pon_status);
+
+static void rtl9603d_probe_hw_init(struct rtl9603d_pon *p, bool want_epon)
+{
+	int err;
+
+	mutex_lock(&p->lock);
+	if (epon_auto_init) {
+		p->pre_onu_ctrl = readl(p->gpon + RTL9603D_ONU_CTRL);
+		p->pre_ds_los = readl(p->gpon + RTL9603D_GTC_DS_LOS);
+		err = rtl9603d_apply_mode(p, want_epon, false);
+		if (!err)
+			err = rtl9603d_pbo_enable_clk_and_init(p);
+		if (err)
+			rtl9603d_tx_safety_cutoff(p, "init_error");
+	} else {
+		sds_keep_laser_off(p);
+		dev_info(p->dev, "RTL9607C PON safe bench probe: SerDes/MAC/PBO init deferred (epon_auto_init=0, laser OFF)\n");
+	}
+	mutex_unlock(&p->lock);
+}
 
 static int rtl9603d_pon_probe(struct platform_device *pdev)
 {
@@ -2679,6 +3001,8 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	p->dev = dev;
 	p->last_los = -1;
+	p->ddm_hwmon_idx = -1;
+	p->tx_trip_reason = "none";
 	mutex_init(&p->lock);
 	spin_lock_init(&p->rx_lock);
 	spin_lock_init(&p->oam_log_lock);
@@ -2687,6 +3011,7 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 	init_waitqueue_head(&p->rx_wq);
 	INIT_DELAYED_WORK(&p->epon_work, rtl9603d_epon_work_fn);
 	INIT_DELAYED_WORK(&p->tx_power_work, rtl9603d_tx_power_fn);
+	INIT_DELAYED_WORK(&p->tx_safety_work, rtl9603d_tx_safety_work_fn);
 
 	p->switch_regmap = syscon_regmap_lookup_by_phandle(np, "realtek,switch");
 	if (IS_ERR(p->switch_regmap))
@@ -2732,17 +3057,7 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 	p->pktbuf_on = (block_en & RTL9603D_SYSCTL_BLOCK_EN_PKTBUF) == RTL9603D_SYSCTL_BLOCK_EN_PKTBUF;
 	p->epon_mode = want_epon;
 
-	mutex_lock(&p->lock);
-	if (epon_auto_init) {
-		p->pre_onu_ctrl = readl(p->gpon + RTL9603D_ONU_CTRL);
-		p->pre_ds_los = readl(p->gpon + RTL9603D_GTC_DS_LOS);
-		rtl9603d_apply_mode(p, want_epon, false);
-		(void)rtl9603d_pbo_enable_clk_and_init(p);
-	} else {
-		sds_keep_laser_off(p);
-		dev_info(dev, "RTL9607C PON safe bench probe: SerDes/MAC/PBO init deferred (epon_auto_init=0, laser OFF)\n");
-	}
-	mutex_unlock(&p->lock);
+	rtl9603d_probe_hw_init(p, want_epon);
 
 	p->omci = pon_omci_port_create(dev, &rtl9603d_omci_ops, p);
 	if (IS_ERR(p->omci)) {
@@ -2830,6 +3145,7 @@ static void rtl9603d_pon_remove(struct platform_device *pdev)
 	rtl960x_pon_rx_unregister(rtl9603d_epon_rx_cb);
 	cancel_delayed_work_sync(&p->epon_work);
 	cancel_delayed_work_sync(&p->tx_power_work);
+	cancel_delayed_work_sync(&p->tx_safety_work);
 
 	if (p->misc_registered)
 		misc_deregister(&p->miscdev);

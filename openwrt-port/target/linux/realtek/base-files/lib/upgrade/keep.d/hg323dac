@@ -1,1 +1,4 @@
 /etc/hg323dac/rtkbosa_k.bin
+/lib/firmware/rtlwifi/r15-8192fe-cal.bin
+/lib/firmware/rtlwifi/rtl8812Ffw.bin
+/lib/firmware/rtlwifi/hg323-8812fe-cal.bin

@@ -100,7 +100,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles(format('openwrt-port/config/{0}', matrix.config_file)) }}
+          key: hg323-dl-v3-${{ env.OPENWRT_COMMIT }}
           restore-keys: |
             hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-
             hg323-dl-v1-${{ env.OPENWRT_COMMIT }}-
@@ -319,7 +319,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: openwrt/dl
-          key: hg323-dl-v2-${{ env.OPENWRT_COMMIT }}-${{ hashFiles(format('openwrt-port/config/{0}', matrix.config_file)) }}
+          key: hg323-dl-v3-${{ env.OPENWRT_COMMIT }}
 
       - name: Save OpenWrt packages & luci feed cache
         if: always() && steps.restore_feeds.outputs.cache-hit != 'true'
@@ -423,7 +423,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for prefix in hg323-dl-v2- hg323-feeds-v2- hg323-tc-v1-; do
+          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v1-; do
             gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do

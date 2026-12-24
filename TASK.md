@@ -1,0 +1,98 @@
+# HG323DAC (RTL9607C) OpenWrt Port — Live Task Tracker
+
+Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active work is marked with `-`.
+
+**Board:** Netlink / V-SOL HG323DAC HW V4.1 (`RTL9607C rev C`, `0x96071801`, 128 MiB DDR2, 128 MiB SPI-NAND, `GN25L95` BOSA, `RTL8192FR` 2.4 GHz, `RTL8812FR` 5 GHz, MaxLinear `SLLU4` FXS SLIC)  
+**Hardware note:** No physical USB connector populated (silkscreen/footprint only) — USB drivers intentionally omitted.  
+**Safety rule:** Keep optical TX strictly OFF (`laser=0`, `gpio0-2=hi`, `gpio0-4=hi`) when disconnected from fiber. Never erase/write `mtd0`–`mtd3` or run `saveenv`.
+
+---
+
+## Phase 1 — SoC Boot, Dual-VPE SMP, RAM, Flash & GbE
+- [x] Boot OpenWrt `Linux 6.18.68` (`mips_24kc_musl` BE, pinned `b4e9ce138397`)
+- [x] Persistent SPI-NAND cold boot (`109 MB` UBI, `~83.9 MB` free `/overlay`, all 6 MTDs `bad=0 corr=0`)
+- [x] Dual-VPE SMP + `eth0` IRQ pinned to `CPU1`
+- [x] `br-lan` (`192.168.5.1/24`), `lan1`/`lan2` routing, `ethtool`, `iperf3`, `uboot-envtools`
+
+## Phase 2 — Optical BOSA (`GN25L95`) & Downstream EPON / PBO
+- [x] `i2c_mst1` + `gn25l95` DDM telemetry (`hwmon0`, `0x50`/`0x51`)
+- [x] Downstream EPON RX lock verified on BSNL FTTH (`-24 dBm`, `rx_state=0x00000111`, `51M+` frames)
+- [x] `PBO` initialized (`init_done=1`), `LLID_TABLE[0]` staged
+
+## Phase 3 — EPON OAM & Control Plane
+- [x] `oamd` + `pon-track` packaged in all editions
+- [x] `EPON_INTR` parity verified against working `DG-GR6011` reference
+
+## Phase 4 — Base Router Stack
+- [x] `firewall4` (zero legacy `fw3`), `dnsmasq`, `odhcp6c`, `odhcpd-ipv6only`, `ppp`, `ppp-mod-pppoe`
+- [x] Zero OpenSSL, zero Python, zero USB drivers across all editions
+
+## Phase 5 — GUI Router Edition (`hg323dac-gui-router.config`)
+- [x] Lean LuCI + `luci-app-onu` dashboard
+- [x] `sqm-scripts` + `kmod-sched-cake` + `luci-app-sqm`
+- [x] `https-dns-proxy` (DoH) + `chrony` (non-NTS)
+- [x] `mosquitto-nossl` + `libwebsockets-mbedtls` (LAN MQTT/WS)
+- [x] Inert maintenance script `usr/sbin/hg323dac-maint` (`ntp-check`, `pon-health`, `reconnect`)
+- [x] Disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
+
+## Phase 5.5 — Optical TX Root Cause, `PW2` Unlock & Safety Cutoffs
+- [x] Diagnose `GN25L95` locked reads (`PW2` unlock from `buf[0x24d..0x250]`, `PERSIST_OFF` `0x03`-first guard)
+- [x] Merge `fix/gn25l95-pw2-unlock` (`92ef493`) + host ASan/UBSan test `tools/test_gn25l95_init.c`
+- [x] Discover active-low `tx-power-gpios` (`gpio0-4`) + `REG_BEN_TTL_OUT` requirement (`0x5c4=0x2a99/0x2a89`)
+- [x] Merge `fix/pon-tx-ben-safety` (`5146833`) + DT `tx-power-gpios` (`ffd2fcd`)
+- [x] Verify CI build `51673339749` (7/7 SHA-256 OK, `7.9 MiB`)
+- [x] Live isolated proof on `192.168.5.1`: cold-boot `T2` readback clean, `bias=9994 uA`, `TX=1740.8–1749 uW (+2.41–2.43 dBm)`, `A2[0x6e]=0x00`
+- [x] Live auto-cutoff proof: `pulse_timeout` tripped at `1.06 s`, forced `gpio0-2=hi` & `gpio0-4=hi`, `bias=0`, `tx=0`
+
+## Phase 6a — 2.4 GHz Wi-Fi (`RTL8192FR`, `10ec:818c`, `pcie1`)
+- [x] Identify `IC11` (`RTL8192FR`, `10ec:818c`) & vendor `rtl8192cd` baseline
+- [x] Integrate GPL-2.0-only native `mac80211` `rtl8192fe` driver (`241472c`) + `rtl8192fu-firmware` + `wpad-basic-mbedtls`
+- [x] Add dual-root `tools/gen_8192fe_cal.py` + 8/8 unit tests + `docs/PHASE6_RTL8192FR_BRINGUP.md` (`31b4b3b`)
+- [x] CI build `51678399506` succeeded first try (`14m01s` compile)
+- [x] Live proof on `192.168.5.1`: `pcie1` `2.5 GT/s`, FW `v7.3` (`31136 B`, `boot=20 ms`), `RFE=3 ther=35 xcap=32`, `LCK=1`, `IQK=1`, `GIC 57`, passive scan OK
+- [x] Live `hostapd` WPA2-CCMP AP test (`CH 6`, `HT20`, `20.00 dBm`): `AP-ENABLED`, `bcn_ok=38` (4 s), `tx_dma_reclaimed=2`, `rx_ok=30`, `tag_err=0`, `46.0 °C`, `63.1 MiB` `MemAvailable`
+- [x] Bake `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, `wireless-regdb=y` & disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
+- [x] Document live proof, no-USB note & deferred items in `docs/PHASE6_RTL8192FR_BRINGUP.md` and `README.md` (`db0b2d0`)
+- [x] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
+  - CI run `51683298213` PASSED (`25m54s` total, `23m13s` compile, `8.5 MiB`, 7/7 SHA-256 OK, `dl` 4s / `feeds` 1s / `ccache` 3s restores)
+  - Flashed via `sysupgrade -v` (`r15-8192fe-cal.bin` & `rtkbosa_k.bin` preserved); cold boot auto-loaded `rtl8192fe`/`phy0` at `13.93 s`, `gpio-2`/`gpio-4` hi, `gn25l95` `T2` OK, `45.0 °C`, `64.9 MiB` `MemAvailable`, `83.3 MiB` `/overlay` free
+- [ ] Live phone/client connect test (`CH 6 HT20`, then `HT40+` coex `HT_SCAN` completion, `tx_bd_err=0`, `tx_stall=0`, throughput & RAM/temp)
+- [x] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile (`hg323dac-wifi24-router.config` + `docs/WIFI24_SETUP.md`, zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`58eadbb`)
+
+## Phase 6b — 5 GHz Wi-Fi (`RTL8812FR`, `10ec:f812`, `pcie0`, Option B)
+- [x] Audit `GP3000` (`5.10`) & `HH71VM` (`4.14`) sources; confirm **Option B** (separate native `mac80211` `rtl8812fe` module)
+- [x] Confirm stock `v3.6` vs `GP3000` `v4.3` vs `HH71VM` `v3.3` FW headers & `RFE Type 0` hypothesis
+- [x] Add `docs/PHASE6_RTL8812FR_PLAN.md` + `tools/gen_8812fe_cal_check.py` (`661d89e`)
+- [x] Add `tools/test_gen_8812fe_cal_check.py` (10/10 unit tests) + `docs/PHASE6_RTL8812FR_BRINGUP.md` (`4194581`)
+- [x] **M1** — Safe probe-only `10ec:f812` module + pure `48 B` TXDESC / `24 B` RXDESC / `128 B` TX page / `0x1fff` tag / `64 B` HALMAC FW header / `798 B` `F12C` cal record + 1M-iter ASan/UBSan fuzz tests + MIPS32r2 BE `.ko` compile (`2366d5b`)
+- [x] **M1.5** — `rtl8812fe` conditional staging in `scripts/apply-port.sh`, 5 GHz `keep.d` paths, opt-in `hg323dac-wifi5-test.config` (`c4214d9`)
+- [x] **M1.6** — Unit-local `798 B` `F12C` cal builder `tools/gen_8812fe_cal.py` + 8/8 unittest suite incl. ASan/UBSan C parser cross-check (`c7c5706`)
+- [x] **M2 (offline logic)** — Pure `InitPON88XX` power-seq + MIPS 3081 FW loader (`rtl8812fe_hw.h/.c`, DMEM/IMEM/EMEM, DDMA ch0, `0xc078`, fail-closed rollback) + 50k-iter ASan/UBSan mock-MMIO tests + MIPS32r2 BE `.ko` link (`ec525c9`)
+- [x] **M2b-dts** — Opt-in `&pcie0` test DTS `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` (`45bc706`)
+- [x] **M2b-txpage** — Pure 48 B V1 TXDESC + TXBD reserved-page DMA framing helper (`rtl8812fe_txpage.h/.c`) + 50k ASan/UBSan fuzz tests (`d0da8cf`)
+- [x] **M2b-fwverify** — Local firmware validator `tools/verify_rtl8812f_fw.py` + 9/9 unittests (`d338aec`)
+- [x] **M2b (live transport wired)** — Wired `rtl8812fe_hw` + `rtl8812fe_txpage` into `rtl8812fe_main.c` (`Kbuild`) behind safe default `probe_fw=0` (`probe_fw=1` enables `request_firmware` -> `pwr_on` -> `fw_load` -> fail-closed unwind, zero RF/TX); compiled cleanly to MIPS32r2 BE `rtl8812fe.ko` (`106,896 B`) (`327c815`)
+- [x] **M3 (offline RX parser)** — Pure V1 RXBD (`8 B`, `0x1fff` tag) + `24 B` RXDESC completion parser (`rtl8812fe_rx.h/.c`) + 50k ASan/UBSan fuzz tests (`f3d3d1c`)
+- [x] Operator bench runbook `docs/PHASE6_RTL8812FR_TESTING.md` + `README.md` status sync (`318f5cf`)
+- [ ] **M2b CI compile & live probe** — Build `hg323dac-wifi5-test.config` in CI, stage `rtl8812Ffw.bin` (verified via `verify_rtl8812f_fw.py`), test `probe_fw=0` -> `probe_fw=1` on opt-in `&pcie0` DTS
+- [ ] **M3 (live RX-only)** — Wire `rtl8812fe_rx` DMA ring + measure `&pcie0` thermal delta (`pcie0` on vs off)
+- [ ] **M4** — Non-DFS 20 MHz controlled TX/AP test with `RFE Type 0` verification
+- [ ] **M5** — `VHT40`/`VHT80` + regulatory/no-IR/DFS compliance
+- [ ] **M6** — Release packaging + flash/RAM budget verification (dual-radio sustained load)
+
+## Phase 7 — Release Editions & CI Build Speed
+- [x] `hg323dac-wired-router.config` + `hg323dac-minimal-onu.config` (zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`a1de69e`)
+- [x] `.github/workflows/weekly-release.yml` (Monday `03:00 UTC` + `workflow_dispatch`, `actionlint` 0 errors) (`a1de69e`)
+- [x] `docs/INSTALLATION.md` (`a1de69e`)
+- [x] Decouple `dl` cache key to `hg323-dl-v3-${OPENWRT_COMMIT}` across both workflows + add `docs/CI_BUILD_SPEED.md` (`e70d41e`)
+- [x] Measure CI build speedup after `CONFIG_KERNEL_DEBUG_INFO=n` + `hg323-dl-v3`
+  - Run `51683298213`: cache restores `dl` 4s / `feeds` 1s / `tc` 41s / `ccache` 3s; `23m13s` compile (`25m54s` total) because baking `=y` Wi-Fi + `wireless-regdb` + `CONFIG_KERNEL_DEBUG_INFO=n` changed kernel config (next warm run will show steady-state)
+- [x] Dry-run `workflow_dispatch` on `weekly-release.yml` (`publish_release=false`) to confirm `wired-router` and `minimal-onu` compile green
+  - Run `51683353432`: `minimal-onu` = SUCCESS, `wired-router` = SUCCESS, `prune-caches` = SUCCESS, `release` = skipped (`22m42s`)
+- [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` (check `du -sh` in next CI run)
+- [x] Merge `feat/p6-wifi-8192fr` -> `main` (retiring the 2.4 GHz branch name; `[skip ci]` before dispatching `hg323dac-wifi5-test.config`)
+
+## Deferred — Last Priority
+- [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)
+- [ ] **Live 2nd-floor BSNL FTTH test:** reconnect fiber, verify `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack IPv4/IPv6 PPPoE + raw vs SQM/CAKE throughput + daily/weekly NTP/reconnect checks
+- [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** SLIC bring-up + `rtkfxs` + `baresip` (only after Phases 6–7 & live PPPoE are finalized)

@@ -1,0 +1,27 @@
+From: DIGISOL DG-GR6011 OpenWrt Port <openwrt@local>
+Subject: [PATCH] net: wire up drivers/net/pon (GN25L95 optics hwmon)
+
+Hook the minimal PON optics framework and Semtech GN25L95 driver into
+drivers/net/Kconfig and drivers/net/Makefile.
+
+--- a/drivers/net/Kconfig
++++ b/drivers/net/Kconfig
+@@ -549,6 +549,8 @@ source "drivers/net/ieee802154/Kconfig"
+ 
+ source "drivers/net/wwan/Kconfig"
+ 
++source "drivers/net/pon/Kconfig"
++
+ config XEN_NETDEV_FRONTEND
+ 	tristate "Xen network device frontend driver"
+ 	depends on XEN
+--- a/drivers/net/Makefile
++++ b/drivers/net/Makefile
+@@ -75,6 +75,7 @@ obj-$(CONFIG_WAN) += wan/
+ obj-$(CONFIG_WLAN) += wireless/
+ obj-$(CONFIG_IEEE802154) += ieee802154/
+ obj-$(CONFIG_WWAN) += wwan/
++obj-$(CONFIG_PON) += pon/
+ obj-$(CONFIG_MCTP) += mctp/
+ 
+ obj-$(CONFIG_VMXNET3) += vmxnet3/

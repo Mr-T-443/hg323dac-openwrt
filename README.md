@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 3 complete & persistent on SPI-NAND!** OpenWrt `6.18.68` (`fw4`, PPPoE, IPv6, `br-lan`) boots hands-free via `Phoebus#` `b0` (`5 MiB` raw `kernel` + `109 MiB` `ubi` with `90.4 MiB` UBIFS overlay / `85.7 MiB` avail), **4/4 VPEs**, **256 KiB L2**, `0` bad blocks, `boot`/`config`/BBT untouched. Next: **Phase 4 — XPON (`GN25L95` + `oamd` + `pon-track`, EPON first)**.
+> **Status:** **Phase 3 persistent on SPI-NAND; Phase 4 (XPON/EPON-first) staged & building!** OpenWrt `6.18.68` boots hands-free (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `90.4M` / `85.7M` free UBIFS `/overlay`, `4/4` VPEs, `fw4`, `0` bad blocks). Phase 4 adds `GN25L95` hwmon, `pon0` (port 5), `rtl9607c-pon` (`epon_auto_init=0`, laser strictly OFF), `oamd`, `pon-track`, and `hg323dac-bosa`.
 
 ## Hardware Snapshot
 
@@ -50,7 +50,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 2. **Phase 1 (Done)** — RAM-only `initramfs` boot verified (4 VPEs, 256 KiB L2, 117.9 MiB RAM, byte-exact BCH-6/512B NAND reads, `GN25L95` I2C DDM, `lan2` 1G + `iperf3`).
 3. **Phase 2 (Done)** — Auto `fw_env.config`, 3 LEDs + 2 IRQ keys, both PCIe Wi-Fi radios enumerated (`10ec:f812`, `10ec:818c`), PHY IDs `0x001cc981` verified (keep `pcie0`/`pcie1` off in wired builds to save ~10 °C).
 4. **Phase 3 (Done)** — Persistent single-slot SPI-NAND OpenWrt verified (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `boot`/`config`/BBT protected, reboot persistence OK) (dual-bank safe staging or single-slot `5 MiB` raw `kernel` + `109 MiB` `ubi` reclaiming stock slots once verified, keeping `boot`/`env`/`env2`/`config`/BBT intact).
-5. **Phase 4 (Next)** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
+5. **Phase 4 (In Progress)** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
 6. **Phase 5** — Optional FXS (`DUSLIC XS` / `rtkfxs`) and `siproxd` parity.
 7. **Phase 6** — Optional Wi-Fi research (`RTL8812FE` / `RTL8192F`).
 8. **Phase 7** — Packaging, release workflow, `INSTALLATION.md`, and privacy audit.
@@ -66,4 +66,6 @@ If you fork, redistribute, publish firmware images based on this port, or reuse 
 - **[imathanasia](https://github.com/imathanasia)** ([GitLab](https://gitlab.com/imathanasia)) — RTL9607C install architecture notes and hardware findings exchanged on [digisol-gr6011-openwrt#1](https://github.com/Mr-T-443/digisol-gr6011-openwrt/issues/1) (D-Link G416, `RTL9607C rev A`): dual-bank `sw_active`/`sw_commit`/`sw_tryactive` watchdog-armed trial boot flow, Bank-0 / single-bank reclaim install approach, RAM-boot write guard, offline `nandsim` validation harness design, and USB/DWC xHCI PHY register notes (`0x1814xxxx`).
 - **[OpenWrt `realtek/rtl960x`](https://github.com/openwrt/openwrt)** (`b4e9ce138397`) — Upstream Linux 6.18 target, `rtl9607c-vb.dtsi`, GMAC/DSA switch, SPI-NAND, and Realtek BCH ECC drivers.
 - **[DIGISOL DG-GR6011 OpenWrt Port](https://github.com/Mr-T-443/digisol-gr6011-openwrt)** — Shared `i2c-tools-min` helper and upcoming `GN25L95` BOSA, `oamd`, and `pon-track` baseline.
+- **[`AndreZiviani/odi-oss`](https://github.com/AndreZiviani/odi-oss)** (`GPL-2.0`, PR #578 `d37abe14e955`) — Copyright © 2026 The `odi-oss` contributors; 12 freestanding C11 EPON OAM protocol files in `openwrt-port/package/oamd/src/` (`GPL-2.0-or-later`).
+- **[`jameywine/realtek-registers`](https://github.com/jameywine/realtek-registers)** — RTL9607C register map reference (`PORT_PON=5`, PBO/OAM/RMA/SerDes deltas).
 - **OpenWrt Forum RTL9607C Thread (#240741)** — `jameywine`, `ProMix0`, `plappermaul`, and `dheerajreddy_j` for upstream RTL9607C target/DTS reference work (`alphion_asee-1447`, `bt-g711ax`).

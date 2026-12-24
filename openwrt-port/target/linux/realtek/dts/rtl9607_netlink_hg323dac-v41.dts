@@ -19,9 +19,13 @@
  * - kernel (0xb80000..0x1080000, 5 MiB): raw legacy LZMA uImage at stock k0 (fl_kernel1).
  * - ubi (0x1080000..0x7d80000, 109 MiB): auto-attached ubi0 (vol 0 = rootfs, vol 1 = rootfs_data).
  * - Top 2.5 MiB (0x7d80000..0x8000000, 20 blocks) stays unallocated for flash BBT.
- * - Optical TX GPIOs (gpio0 2/4, gpio1 30) and SLIC reset (gpio0 28) stay untouched.
- * - PCIe0/1 verified in Phase 2 (10ec:f812, 10ec:818c) stay disabled here to save ~10 C
- *   until wireless drivers are integrated (Phase 6).
+ *
+ * Phase 4 XPON (EPON-first, optical laser TX strictly OFF by default):
+ * - switch0 port@5 ("pon0") + CPU port@9, matching /proc/rtl8686gmac/dev_port_mapping.
+ * - Semtech GN25L95 BOSA on i2c_mst1 (0x50/0x51): read-only hwmon DDM at probe.
+ * - Hard TX_DISABLE (gpio0 2, active-high) owned exclusively by &pon (asserted HIGH at boot).
+ * - epon_auto_init=0 by default: SerDes/MAC/PBO init is deferred until explicit opt-in.
+ * - PCIe0/1 stay disabled to save ~8-10 C until Phase 6 Wi-Fi drivers are integrated.
  */
 
 / {
@@ -45,6 +49,37 @@
 	memory@0 {
 		device_type = "memory";
 		reg = <0x0 0x8000000>;
+	};
+
+	/* 1 MiB-aligned PBO DMA DRAM windows (no-map) */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		pbo_us: pbo-us@6f00000 {
+			reg = <0x6f00000 0x100000>;
+			no-map;
+		};
+
+		pbo_ds: pbo-ds@7f00000 {
+			reg = <0x7f00000 0x100000>;
+			no-map;
+		};
+	};
+
+	/* Phase 4 safe laser-OFF PON probe (EPON-first; epon_auto_init=0 default) */
+	pon: pon@1b700000 {
+		compatible = "realtek,rtl9607c-pon";
+		realtek,switch = <&switch0>;
+		reg = <0x1b040000 0x1000>,
+		      <0x1b700000 0x7000>,
+		      <0x1bf02000 0xc000>;
+		reg-names = "serdes", "gpon", "pbo";
+		memory-region = <&pbo_us>, <&pbo_ds>;
+		memory-region-names = "pbo-us", "pbo-ds";
+		tx-disable-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		status = "okay";
 	};
 
 	keys {
@@ -89,9 +124,17 @@
 &i2c_mst1 {
 	status = "okay";
 
-	/* BOSA I2C bus (Semtech GN25L95 @ 0x50/0x51, read-only probing) */
+	/* BOSA I2C bus (Semtech GN25L95 @ 0x50/0x51, read-only hwmon DDM at probe).
+	 * Hard TX_DISABLE (gpio0 2) is owned exclusively by &pon. */
 	i2c0: i2c@0 {
 		reg = <0>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		bosa@50 {
+			compatible = "semtech,gn25l95";
+			reg = <0x50>;
+		};
 	};
 };
 
@@ -163,5 +206,17 @@
 	ethernet-ports {
 		SWITCH_PORT(0, 1, internal)
 		SWITCH_PORT(1, 2, internal)
+
+		/* Optical WAN port 5 (RTL9607C); stays standalone (not in br-lan) */
+		port@5 {
+			reg = <5>;
+			label = "pon0";
+			phy-mode = "internal";
+
+			fixed-link {
+				speed = <1000>;
+				full-duplex;
+			};
+		};
 	};
 };

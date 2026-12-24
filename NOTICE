@@ -33,3 +33,13 @@ Upstream & Contributor Credits:
   pon-track baseline.
 - OpenWrt Forum RTL9607C/RTL8198D Thread #240741 contributors (jameywine,
   ProMix0, plappermaul, dheerajreddy_j) for upstream RTL9607C reference DTS/drivers.
+- AndreZiviani/odi-oss (https://github.com/AndreZiviani/odi-oss, GPL-2.0)
+  Copyright (c) 2026 The odi-oss contributors.
+  12 freestanding C11 EPON OAM protocol files reused verbatim in
+  openwrt-port/package/oamd/src/ (oam.h, pdu.c, disc.{h,c}, link.{h,c},
+  status.{h,c}, oui/{util,util_in,ctc,tk,kt,pmc,dasan,gcom,cortina}.{h,c})
+  from PR #578 (commit d37abe14e9552c0c5cc342cc0b50edb5156bda0c,
+  SPDX-License-Identifier: GPL-2.0-or-later).
+- jameywine/realtek-registers (https://github.com/jameywine/realtek-registers)
+  RTL9607C register offset reference (reglist-rtl9607c.csv) used to adapt
+  drivers/net/pon/rtl9603d-pon-regs.h for RTL9607C (PORT_PON=5, PBO/OAM/RMA).

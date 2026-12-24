@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Register netlink,hg323dac-v41 in realtek 02_network and platform.sh idempotently."""
+"""Patch OpenWrt realtek/rtl960x for Netlink HG323DAC v4.1 (idempotent)."""
 import pathlib, sys
 
 if len(sys.argv) != 2:
@@ -7,7 +7,7 @@ if len(sys.argv) != 2:
 
 ow = pathlib.Path(sys.argv[1])
 
-# 1. Patch 02_network so br-lan gets standard lan1 + lan2 (instead of default switch VLAN bridge).
+# 1. 02_network: br-lan gets lan1 + lan2 (pon0 stays standalone).
 net_f = ow / "target/linux/realtek/base-files/etc/board.d/02_network"
 ns = net_f.read_text()
 if "netlink,hg323dac-v41" not in ns:
@@ -19,10 +19,7 @@ if "netlink,hg323dac-v41" not in ns:
 else:
     print(f"Already patched {net_f}")
 
-# 2. Patch platform.sh:
-#    - RAM-boot write guard in platform_check_image (refuse sysupgrade from tmpfs without -F;
-#      credits imathanasia's guard pattern from digisol-gr6011-openwrt#1)
-#    - platform_do_upgrade routes netlink,hg323dac-v41 to raw MTD 'kernel' + 'ubi' ('rootfs') via nand_do_upgrade
+# 2. platform.sh: RAM-boot write guard + single-slot raw kernel / UBI upgrade.
 plat_f = ow / "target/linux/realtek/base-files/lib/upgrade/platform.sh"
 ps = plat_f.read_text()
 if "netlink,hg323dac-v41" not in ps:
@@ -50,3 +47,136 @@ if "netlink,hg323dac-v41" not in ps:
     print(f"Patched {plat_f}")
 else:
     print(f"Already patched {plat_f}")
+
+# 3. rtl960x_dsa.c: allow port 5 (PON SerDes) internal 1000FD + enable RTL9607C OAM trap on port 5.
+dsa_f = ow / "target/linux/realtek/files-6.18/drivers/net/dsa/rtl960x/rtl960x_dsa.c"
+if dsa_f.is_file():
+    ds = dsa_f.read_text()
+    if "CONFIG_PON_RTL9603D" not in ds:
+        setup_anchor = "\tret = rtl960x_vlan_setup(ds);\n\tif (ret)\n\t\treturn ret;"
+        setup_add = """\t/* RTL9607C IEEE 802.3ah OAM (01:80:c2:00:00:02) trap to CPU on PON port 5. */
+\tif (IS_ENABLED(CONFIG_PON_RTL9603D)) {
+\t\tret = regmap_write(priv->map, 0x1c0cc, 0x1f); /* RMA_CTRL02 */
+\t\tif (ret)
+\t\t\tdev_warn(priv->dev, "PON RMA_CTRL02 write failed: %pe\\n", ERR_PTR(ret));
+\t\tregmap_set_bits(priv->map, 0x170f4, BIT(5)); /* OAM_P_EN */
+\t\tregmap_clear_bits(priv->map, 0x170ec, 0x3U << (2U * 5U)); /* OAM_P_CTRL_0 */
+\t\tregmap_clear_bits(priv->map, 0x170f0, BIT(5)); /* OAM_P_CTRL_1 */
+\t\tregmap_update_bits(priv->map, 0x1c2ec, GENMASK(2, 0), 7); /* OAM_CTRL_0 */
+\t}"""
+        assert setup_anchor in ds, f"setup anchor not found in {dsa_f}"
+        ds = ds.replace(setup_anchor, setup_anchor + "\n\n" + setup_add, 1)
+
+        caps_anchor = "\tcase 9:\n\tcase 10:"
+        caps_new = "\tcase 5:\n\t\tif (!IS_ENABLED(CONFIG_PON_RTL9603D))\n\t\t\tbreak;\n\t\t__set_bit(PHY_INTERFACE_MODE_INTERNAL,\n\t\t\t  config->supported_interfaces);\n\t\tconfig->mac_capabilities = MAC_1000FD;\n\t\tbreak;\n\n\tcase 9:\n\tcase 10:"
+        assert caps_anchor in ds, f"caps anchor not found in {dsa_f}"
+        ds = ds.replace(caps_anchor, caps_new, 1)
+        dsa_f.write_text(ds)
+        print(f"Patched {dsa_f}")
+    else:
+        print(f"Already patched {dsa_f}")
+
+# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX + RX dispatch to rtl960x_pon_rx_dispatch.
+tag_f = ow / "target/linux/realtek/files-6.18/net/dsa/tag_rtl8_4ap.c"
+if tag_f.is_file():
+    ts = tag_f.read_text()
+    if "rtl960x_pon_rx_dispatch" not in ts:
+        inc_anchor = "#include <linux/etherdevice.h>"
+        inc_add = inc_anchor + "\n#if IS_ENABLED(CONFIG_PON_RTL9603D)\n#include <linux/rtl960x_pon_rx.h>\n#endif"
+        assert inc_anchor in ts, f"inc anchor not found in {tag_f}"
+        ts = ts.replace(inc_anchor, inc_add, 1)
+
+        def_anchor = "#define RTL8_4AP_DIRTX\t\t\tBIT(1)"
+        def_add = def_anchor + "\n#define RTL8_4AP_PSEL\t\t\tBIT(4)\n#define RTL9607C_PON_PORT\t\t5"
+        assert def_anchor in ts, f"def anchor not found in {tag_f}"
+        ts = ts.replace(def_anchor, def_add, 1)
+
+        rx_def_anchor = "#define RTL8_4_RX_SOURCE_PORT\t\tGENMASK(3, 0)"
+        rx_def_add = rx_def_anchor + "\n#define RTL8_4AP_RX_STREAM_ID\t\tGENMASK(12, 6)"
+        assert rx_def_anchor in ts, f"rx def anchor not found in {tag_f}"
+        ts = ts.replace(rx_def_anchor, rx_def_add, 1)
+
+        tx_anchor = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"
+        tx_new = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
+        assert tx_anchor in ts, f"tx anchor not found in {tag_f}"
+        ts = ts.replace(tx_anchor, tx_new, 1)
+
+        sig_old = "static int rtl8_4ap_read_tag(struct sk_buff *skb, struct net_device *dev,\n\t\t\t     void *tag)"
+        sig_new = "static int rtl8_4ap_read_tag(struct sk_buff *skb, struct net_device *dev,\n\t\t\t     void *tag, u8 *out_port, u8 *out_sid, u8 *out_reason)"
+        assert sig_old in ts, f"read_tag sig not found in {tag_f}"
+        ts = ts.replace(sig_old, sig_new, 1)
+
+        port_old = "\tport = FIELD_GET(RTL8_4_RX_SOURCE_PORT, ntohs(tag16[2]));"
+        port_new = port_old + "\n\t*out_port = port;\n\t*out_sid = FIELD_GET(RTL8_4AP_RX_STREAM_ID, ntohs(tag16[2]));\n\t*out_reason = reason;"
+        assert port_old in ts, f"port anchor not found in {tag_f}"
+        ts = ts.replace(port_old, port_new, 1)
+
+        warn_old = '\t\tdev_warn_ratelimited(&dev->dev, "Unknown reason code: %d\\n", reason);'
+        warn_new = '\t\tif (!(IS_ENABLED(CONFIG_PON_RTL9603D) && port == RTL9607C_PON_PORT))\n\t\t\tdev_warn_ratelimited(&dev->dev, "Unknown reason code: %d\\n", reason);'
+        assert warn_old in ts, f"warn anchor not found in {tag_f}"
+        ts = ts.replace(warn_old, warn_new, 1)
+
+        rcv_old = """static struct sk_buff *rtl8_4ap_tag_rcv(struct sk_buff *skb,
+\t\t\t\t\tstruct net_device *dev)
+{
+\tif (unlikely(!pskb_may_pull(skb, RTL8_4_TAG_LEN)))
+\t\treturn NULL;
+
+\tif (unlikely(rtl8_4ap_read_tag(skb, dev, dsa_etype_header_pos_rx(skb))))
+\t\treturn NULL;
+
+\t/* Remove tag and recalculate checksum */
+\tskb_pull_rcsum(skb, RTL8_4_TAG_LEN);
+
+\tdsa_strip_etype_header(skb, RTL8_4_TAG_LEN);
+
+\treturn skb;
+}"""
+        rcv_new = """static struct sk_buff *rtl8_4ap_tag_rcv(struct sk_buff *skb,
+\t\t\t\t\tstruct net_device *dev)
+{
+\tu8 port = 0, stream_id = 0, reason = 0;
+
+\tif (unlikely(!pskb_may_pull(skb, RTL8_4_TAG_LEN)))
+\t\treturn NULL;
+
+\tif (unlikely(rtl8_4ap_read_tag(skb, dev, dsa_etype_header_pos_rx(skb),
+\t\t\t\t       &port, &stream_id, &reason)))
+\t\treturn NULL;
+
+\t/* Remove tag and recalculate checksum */
+\tskb_pull_rcsum(skb, RTL8_4_TAG_LEN);
+
+\tdsa_strip_etype_header(skb, RTL8_4_TAG_LEN);
+
+#if IS_ENABLED(CONFIG_PON_RTL9603D)
+\tif (port == RTL9607C_PON_PORT && rtl960x_pon_rx_dispatch(skb, port, stream_id, reason))
+\t\treturn NULL;
+#endif
+
+\treturn skb;
+}"""
+        assert rcv_old in ts, f"rcv block not found in {tag_f}"
+        ts = ts.replace(rcv_old, rcv_new, 1)
+        tag_f.write_text(ts)
+        print(f"Patched {tag_f}")
+    else:
+        print(f"Already patched {tag_f}")
+
+# 5. rtl960x/config-6.18: enable PON + GN25L95 + RTL9603D/9607C EPON driver (safe bench defaults).
+kcfg_f = ow / "target/linux/realtek/rtl960x/config-6.18"
+if kcfg_f.is_file():
+    ks = kcfg_f.read_text()
+    if "CONFIG_PON=y" not in ks:
+        ks = ks.rstrip() + """
+CONFIG_PON=y
+CONFIG_PON_GN25L95=y
+# CONFIG_PON_GN25L95_STORE is not set
+# CONFIG_PON_OMCI_INJECT is not set
+CONFIG_PON_RTL9603D=y
+# CONFIG_PON_SIM is not set
+"""
+        kcfg_f.write_text(ks)
+        print(f"Patched {kcfg_f}")
+    else:
+        print(f"Already patched {kcfg_f}")

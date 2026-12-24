@@ -1,0 +1,31 @@
+#!/bin/sh
+# One-command HG323DAC v4.1 optical / EPON / PON0 / LAN health summary (read-only).
+
+echo "=== NETWORK ==="
+ip -4 addr show br-lan 2>/dev/null | grep -E "br-lan|inet "
+for p in lan1 lan2 pon0; do
+	[ -d "/sys/class/net/$p" ] && echo "$p state=$(cat /sys/class/net/$p/operstate 2>/dev/null) carrier=$(cat /sys/class/net/$p/carrier 2>/dev/null) speed=$(cat /sys/class/net/$p/speed 2>/dev/null) mtu=$(cat /sys/class/net/$p/mtu 2>/dev/null)"
+done
+irq=$(awk -F: '/eth0$/ {gsub(/ /,"",$1); print $1; exit}' /proc/interrupts)
+[ -n "$irq" ] && echo "eth0 irq=$irq smp_affinity=$(cat /proc/irq/$irq/smp_affinity)"
+
+echo "=== GN25L95 DDM (hwmon) ==="
+for h in /sys/class/hwmon/hwmon*; do
+	[ -r "$h/name" ] && echo "--- $(basename "$h"): $(cat "$h/name") ---"
+	for f in temp1_input in0_input curr1_input power1_input power2_input; do
+		[ -r "$h/$f" ] && echo "  $f=$(cat "$h/$f")"
+	done
+done
+
+echo "=== EPON STATUS ==="
+cat /sys/kernel/debug/rtl9603d-pon/epon_status 2>/dev/null || echo "debugfs missing"
+
+echo "=== OAMD ==="
+if [ -x /usr/sbin/oamd ]; then
+	/usr/sbin/oamd -s 2>/dev/null || echo "oamd not running (epon_mac unset or bench mode)"
+else
+	echo "oamd not installed"
+fi
+
+echo "=== DMESG PON/BOSA ==="
+dmesg | grep -iE "rtl9603d-pon|rtl9607c-pon|gn25l95|bosa|hg323dac-bosa|pon0" | tail -n 20

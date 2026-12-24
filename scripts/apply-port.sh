@@ -10,7 +10,17 @@ test -d "${OW_DIR}/target/linux/realtek" || {
   exit 1
 }
 
+# Verify oamd UAPI header matches kernel header
+cmp -s \
+  "${REPO_ROOT}/openwrt-port/target/linux/realtek/files-6.18/include/uapi/linux/rtl9603d_epon.h" \
+  "${REPO_ROOT}/openwrt-port/package/oamd/src/rtl9603d_epon.h"
+
 cp -r "${REPO_ROOT}/openwrt-port/target/linux/realtek/"* "${OW_DIR}/target/linux/realtek/"
+rm -rf "${OW_DIR}/package/oamd" "${OW_DIR}/package/utils/pon-track"
+cp -r "${REPO_ROOT}/openwrt-port/package/oamd" "${OW_DIR}/package/oamd"
+mkdir -p "${OW_DIR}/package/utils"
+cp -r "${REPO_ROOT}/openwrt-port/package/utils/pon-track" "${OW_DIR}/package/utils/pon-track"
+
 python3 "${REPO_ROOT}/scripts/patch-openwrt-board.py" "${OW_DIR}"
 
 MK="${OW_DIR}/target/linux/realtek/image/rtl960x.mk"
@@ -74,4 +84,4 @@ if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' "${OW_DIR}/.config"; then
     exit 1
   }
 fi
-grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_DEVEL=|CONFIG_CCACHE=|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|libopenssl)=)' "${OW_DIR}/.config" || true
+grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_PON|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|oamd|pon-track|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|libopenssl)=)' "${OW_DIR}/.config" || true

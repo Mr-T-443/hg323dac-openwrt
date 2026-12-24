@@ -79,6 +79,8 @@
 		memory-region = <&pbo_us>, <&pbo_ds>;
 		memory-region-names = "pbo-us", "pbo-ds";
 		tx-disable-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH>;
+		/* Active-low BOSA TX power enable (CONFIG_TX_POWER_TURN_ON_FEATURE: LOW = ON). */
+		tx-power-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>;
 		status = "okay";
 	};
 

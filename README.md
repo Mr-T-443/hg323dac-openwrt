@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 5 (`95abe8e`) live on `192.168.5.1/24` — `PONPBO` (`BIT(5)|BIT(25)`), `GN25L95` RX (`4 uW`), EPON signal lock (`rx_state=0x111`, `fec/crc8=0`), `pon-track`, `eth0` IRQ `24` (`CPU1`), and `keep.d` all verified with laser strictly OFF.** Includes LuCI (`luci-app-onu`), `fw4`, SQM/CAKE (`90/90`), DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS (disabled until creds set), and `hg323dac-tidy` (`~83.9M` overlay free, `~69–70 MiB` RAM avail). Next: **Phase 5.5** (live OAM/PPPoE/speed).
+> **Status:** **Phase 5.5 TX root cause SOLVED live (`+2.42 dBm` / `1744.6 uW`, `10 mA` bias, `A2[0x6e]=0x00` with `epon_init` + `gpio0-4` active-low `TXPWR` + `REG_BEN_TTL_OUT=1`).** Merged `GN25L95` `PW2` unlock (`92ef493`), `rtl9603d_pon` `BEN`/safety cutoffs + `hg323dac-maint` (`5146833`), and optional DT `tx-power-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>`. Next: CI build, flash, cold-boot check, then live BSNL FTTH EPON registration + VLAN `202` PPPoE.
 
 ## Hardware Snapshot
 

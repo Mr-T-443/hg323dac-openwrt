@@ -65,8 +65,15 @@ Installed at `/usr/sbin/hg323dac-maint`; **not** registered in cron or init scri
 - `hg323dac-maint pon-health`: Read-only snapshot of UCI `laser`, `ben_cfg:` / `tx_safety:`, `gn25l95` DDM (`temp1_input`, `curr1_input`, TX/RX `uW`), `oamd -s`, and `pon-track -c`. Never enables `laser=1`.
 - `hg323dac-maint reconnect`: Atomic lockdir (`/var/lock/hg323dac-maint.lock`) with exponential backoff (`15..300 s`) to restart `oamd` or run `ifup wan` when down. **Strict safe no-op** if `hg323dac.pon.laser!=1`, `tx_safety` is tripped, or `epon_mac` is unset.
 
-## 6. Pending Verification Before Live TX Tests
+## 6. Live Silicon Root-Cause Verification (2026-12-25)
 
-1. Confirm from stock `vmlinux` disassembly whether stock firmware drives `gpio0-4` (`TXPWR_PIN=4`) LOW at TX bring-up and what `0x5c4` / `0x03c` values it writes for this BOSA.
-2. Verify `ben_cfg:` and `tx_safety:` output on hardware with `laser=0` and `epon_auto_init=0`.
-3. Never enable forced CW TX on live FTTH; any future bench TX pulse test must use a short `tx_pulse_timeout_ms` and confirmed optical attenuation/termination.
+1. **Stock `3.18.24` confirmation:** `CONFIG_TX_POWER_TURN_ON_FEATURE` is compiled into HG323DAC stock (`_ponmac_txPower_enable` drives `gpio0-4` OUTPUT LOW = ON, HIGH = OFF). Pin getters return `TXDIS=2`, `TXPWR=4`.
+2. **Isolated live proof on `192.168.5.1` (`rx=0`, `PW2` unlocked, `T2[0xc7]=0x03`, `pbo_init` + `epon_init`):**
+   - `gpio0-4` LOW + `epon_init` + `0x5c4=0x2a99` (current default): **`bias=9818..10042 uA`, `TX=1744.6 uW (+2.42 dBm)`, `A2[0x6e]=0x00` (zero fault).**
+   - `gpio0-4` LOW + `epon_init` + `0x5c4=0x2a89` (`CML=0, TTL=1`): **`bias=9770..10042 uA`, `TX=1740.8 uW (+2.41 dBm)`, `A2[0x6e]=0x00`.**
+   - `gpio0-4` LOW + `epon_init` + `0x5c4=0x2a88` (`TTL=0`): `bias=12 uA`, `TX=0.0 uW` — confirms `REG_BEN_TTL_OUT` (`BIT(0)`) is required.
+   - Restored cleanly to `laser=0`, `gpio0-2=hi`, `bias=0`, `TX=0`.
+3. **Fix wired into repo:**
+   - `gn25l95.c`: `PW2` unlock from `buf[0x24d..0x250]`, `PERSIST_OFF`-first guard, `0xc4` clear/restore, `T0`/`T2[0x80..0xf7]` cap, read-back checks.
+   - `rtl9607_netlink_hg323dac-v41.dts` + `rtl9603d_pon.c`: optional `tx-power-gpios = <&gpio0 4 GPIO_ACTIVE_LOW>` (boot default OFF = physical HIGH; enabled only inside `sds_enable_laser()` and disabled inside `sds_keep_laser_off()` / safety cutoffs).
+4. **Next:** Run CI build, flash, cold-boot verify `T2` read-back (`b1`/`b7`/`c7` non-`ff`) + `tx-power` OFF at boot, then reconnect to BSNL FTTH for `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack PPPoE.

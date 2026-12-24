@@ -119,6 +119,7 @@ struct rtl9603d_pon {
 	void __iomem *sysctl;
 	void __iomem *gpio0;
 	struct gpio_desc *tx_disable_gpio;
+	struct gpio_desc *tx_power_gpio;
 	phys_addr_t pbo_us_phys;
 	phys_addr_t pbo_ds_phys;
 
@@ -230,11 +231,24 @@ static void rtl9603d_tx_disable_gpio_set(struct rtl9603d_pon *p, bool disable)
 	}
 }
 
+static void rtl9603d_tx_pwr_gpio_set(struct rtl9603d_pon *p, bool enable)
+{
+	const u32 bit = BIT(RTL9603D_TX_PWR_GPIO_PIN);
+
+	if (!p->tx_power_gpio)
+		return;
+
+	regmap_update_bits(p->switch_regmap, RTL9603D_IO_GPIO_EN, bit, bit);
+	/* Active-low DT binding: logical 1 = physical LOW (TX power ON). */
+	gpiod_set_value(p->tx_power_gpio, enable ? 1 : 0);
+}
+
 static inline void sds_keep_laser_off(struct rtl9603d_pon *p)
 {
 	u32 v;
 
 	rtl9603d_tx_disable_gpio_set(p, true);
+	rtl9603d_tx_pwr_gpio_set(p, false);
 
 	v = readl(p->serdes + RTL9603D_WSDS_DIG_18);
 	v &= ~(RTL9603D_WSDS_DIG_18_BURST_OE |
@@ -260,6 +274,9 @@ static unsigned int rtl9603d_tx_safety_delay_ms(void)
 static inline void sds_enable_laser(struct rtl9603d_pon *p)
 {
 	u32 v;
+
+	/* Enable optional active-low TX power rail while TX_DISABLE is still HIGH. */
+	rtl9603d_tx_pwr_gpio_set(p, true);
 
 	writel(0, p->serdes + RTL9603D_WSDS_FORCE_BEN);
 
@@ -3044,6 +3061,13 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 	if (IS_ERR(p->tx_disable_gpio))
 		return dev_err_probe(dev, PTR_ERR(p->tx_disable_gpio),
 				     "failed to get tx-disable gpio\n");
+
+	/* Optional active-low TX power rail (logical 0 = physical HIGH = OFF). */
+	p->tx_power_gpio = devm_gpiod_get_optional(dev, "tx-power",
+						   GPIOD_OUT_LOW);
+	if (IS_ERR(p->tx_power_gpio))
+		return dev_err_probe(dev, PTR_ERR(p->tx_power_gpio),
+				     "failed to get tx-power gpio\n");
 
 	if (!of_reserved_mem_region_to_resource_byname(np, "pbo-us", &res))
 		p->pbo_us_phys = res.start;

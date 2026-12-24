@@ -53,8 +53,9 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Live `hostapd` WPA2-CCMP AP test (`CH 6`, `HT20`, `20.00 dBm`): `AP-ENABLED`, `bcn_ok=38` (4 s), `tx_dma_reclaimed=2`, `rx_ok=30`, `tag_err=0`, `46.0 °C`, `63.1 MiB` `MemAvailable`
 - [x] Bake `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, `wireless-regdb=y` & disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
 - [x] Document live proof, no-USB note & deferred items in `docs/PHASE6_RTL8192FR_BRINGUP.md` and `README.md` (`db0b2d0`)
-- [ ] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
-  - CI run `51683298213` in progress (~23m elapsed; auto-flash monitor armed)
+- [x] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
+  - CI run `51683298213` PASSED (`25m54s` total, `23m13s` compile, `8.5 MiB`, 7/7 SHA-256 OK, `dl` 4s / `feeds` 1s / `ccache` 3s restores)
+  - Flashed via `sysupgrade -v` (`r15-8192fe-cal.bin` & `rtkbosa_k.bin` preserved); cold boot auto-loaded `rtl8192fe`/`phy0` at `13.93 s`, `gpio-2`/`gpio-4` hi, `gn25l95` `T2` OK, `45.0 °C`, `64.9 MiB` `MemAvailable`, `83.3 MiB` `/overlay` free
 - [ ] Live phone/client connect test (`CH 6 HT20`, then `HT40+` coex `HT_SCAN` completion, `tx_bd_err=0`, `tx_stall=0`, throughput & RAM/temp)
 - [ ] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile once client test passes
 
@@ -82,8 +83,8 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] `.github/workflows/weekly-release.yml` (Monday `03:00 UTC` + `workflow_dispatch`, `actionlint` 0 errors) (`a1de69e`)
 - [x] `docs/INSTALLATION.md` (`a1de69e`)
 - [x] Decouple `dl` cache key to `hg323-dl-v3-${OPENWRT_COMMIT}` across both workflows + add `docs/CI_BUILD_SPEED.md` (`e70d41e`)
-- [ ] Measure CI build speedup after `CONFIG_KERNEL_DEBUG_INFO=n` + `hg323-dl-v3`
-  - CI run `51683298213` in progress (~9m elapsed)
+- [x] Measure CI build speedup after `CONFIG_KERNEL_DEBUG_INFO=n` + `hg323-dl-v3`
+  - Run `51683298213`: cache restores `dl` 4s / `feeds` 1s / `tc` 41s / `ccache` 3s; `23m13s` compile (`25m54s` total) because baking `=y` Wi-Fi + `wireless-regdb` + `CONFIG_KERNEL_DEBUG_INFO=n` changed kernel config (next warm run will show steady-state)
 - [x] Dry-run `workflow_dispatch` on `weekly-release.yml` (`publish_release=false`) to confirm `wired-router` and `minimal-onu` compile green
   - Run `51683353432`: `minimal-onu` = SUCCESS, `wired-router` = SUCCESS, `prune-caches` = SUCCESS, `release` = skipped (`22m42s`)
 - [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` (check `du -sh` in next CI run)

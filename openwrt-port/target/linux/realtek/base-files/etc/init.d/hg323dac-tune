@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
-# Bring standalone pon0 UP with a non-colliding locally-administered MAC (isolated from br-lan).
-# Keeps optical laser strictly OFF; never starts oamd unless epon_mac is explicitly configured.
+# Pin eth0 GMAC IRQ to CPU1, disable RPS, apply saved PON mode/epon_mac (without
+# logging MACs or enabling TX laser), and bring standalone pon0 UP isolated from br-lan.
 
 START=99
 
@@ -17,12 +17,37 @@ _valid_unicast_mac() {
 }
 
 start() {
-	local lan_mac cur_mac target_mac epon_mac wan_mac pon_mtu
-	[ -d /sys/class/net/pon0 ] || return 0
+	local irq lan_mac cur_mac target_mac epon_mac wan_mac pon_mtu pon_mode dbg="/sys/kernel/debug/rtl9603d-pon"
 
+	# Pin eth0 GMAC IRQ to CPU1 (verified live on RTL9607C: C1 increments, ERR=0).
+	irq=$(awk -F: '/eth0$/ {gsub(/ /,"",$1); print $1; exit}' /proc/interrupts)
+	if [ -n "$irq" ] && [ -w "/proc/irq/${irq}/smp_affinity" ]; then
+		echo 2 > "/proc/irq/${irq}/smp_affinity" 2>/dev/null && \
+			logger -t hg323dac-tune "pinned eth0 IRQ ${irq} to CPU1"
+	fi
+	if [ -w /sys/class/net/eth0/queues/rx-0/rps_cpus ]; then
+		echo 0 > /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null || true
+	fi
+
+	pon_mode=$(uci -q get hg323dac.pon.mode 2>/dev/null || echo epon)
 	epon_mac=$(uci -q get hg323dac.pon.epon_mac 2>/dev/null | tr 'A-F' 'a-f')
 	wan_mac=$(uci -q get hg323dac.pon.wan_mac 2>/dev/null | tr 'A-F' 'a-f')
 	pon_mtu=$(uci -q get hg323dac.pon.mtu 2>/dev/null)
+
+	# Apply saved PON mode and EPON LLID0 MAC if present (never enables laser).
+	if [ -d "$dbg" ] && [ -f /etc/config/hg323dac ]; then
+		[ -w "$dbg/mode" ] && [ "$(cat "$dbg/mode" 2>/dev/null)" != "$pon_mode" ] && \
+			echo "$pon_mode" > "$dbg/mode" 2>/dev/null || true
+		if _valid_unicast_mac "$epon_mac" && [ -w "$dbg/epon_mac" ]; then
+			cur_mac=$(cat "$dbg/epon_mac" 2>/dev/null | tr 'A-F' 'a-f')
+			if [ "$cur_mac" != "$epon_mac" ]; then
+				echo "$epon_mac" > "$dbg/epon_mac" 2>/dev/null && \
+					logger -t hg323dac-tune "EPON LLID0 MAC applied"
+			fi
+		fi
+	fi
+
+	[ -d /sys/class/net/pon0 ] || return 0
 	lan_mac=$(cat /sys/class/net/lan1/address /sys/class/net/br-lan/address 2>/dev/null | head -n1 | tr 'A-F' 'a-f')
 	cur_mac=$(cat /sys/class/net/pon0/address 2>/dev/null | tr 'A-F' 'a-f')
 	target_mac=""

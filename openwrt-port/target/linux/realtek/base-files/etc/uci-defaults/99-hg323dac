@@ -316,4 +316,12 @@ if [ -x /usr/sbin/hg323dac-tidy ]; then
 	[ -x /etc/init.d/cron ] && /etc/init.d/cron enable 2>/dev/null || true
 fi
 
+# Disable unused inherited realtek/rtl960x services (keep ubihealthd enabled for SPI-NAND).
+for svc in i2c_poe hwmon_fancontrol rtl9607c_sw_commit ustpd packet_steering; do
+	[ -x "/etc/init.d/${svc}" ] && /etc/init.d/"${svc}" disable 2>/dev/null || true
+done
+if [ -d /sys/kernel/debug/rtl9603d-pon ] && [ "$(uci -q get onu.main.backend 2>/dev/null)" != "sfp" ]; then
+	[ -x /etc/init.d/onud ] && /etc/init.d/onud disable 2>/dev/null || true
+fi
+
 exit 0

@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 5 GUI router live on `192.168.5.1/24` with verified `PONPBO` (`BIT(5)|BIT(25)`), `GN25L95` RX (`4 uW`), and EPON signal lock (`rx_state=0x111`, `disc=4`, `fec/crc8=0`) — laser strictly OFF.** Includes LuCI (`luci-app-onu`), `fw4`, SQM/CAKE (`90/90`), DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS (disabled until creds set), and `hg323dac-tidy` (`~83.9M` overlay free, `~71.7 MiB` RAM avail). FXS & VoIP deferred (last priority).
+> **Status:** **Phase 5 (`95abe8e`) live on `192.168.5.1/24` — `PONPBO` (`BIT(5)|BIT(25)`), `GN25L95` RX (`4 uW`), EPON signal lock (`rx_state=0x111`, `fec/crc8=0`), `pon-track`, `eth0` IRQ `24` (`CPU1`), and `keep.d` all verified with laser strictly OFF.** Includes LuCI (`luci-app-onu`), `fw4`, SQM/CAKE (`90/90`), DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS (disabled until creds set), and `hg323dac-tidy` (`~83.9M` overlay free, `~69–70 MiB` RAM avail). Next: **Phase 5.5** (live OAM/PPPoE/speed).
 
 ## Hardware Snapshot
 
@@ -41,7 +41,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - `docs/PHASE3_VERIFIED.md` — Verified single-slot persistent SPI-NAND install (`5 MiB` raw `kernel` + `109 MiB` `ubi`), BCH-6/512B write proof (`Phoebus#` `iminfo` OK), and cold-reboot UBIFS persistence.
 - `docs/PHASE4_XPON_PORT.md` — RTL9607C vs RTL9603CVD EPON/PBO/OAM register map and laser-OFF safety design.
 - `docs/PHASE4_VERIFIED.md` — Verified Phase 4 RAM-boot guard, live `sysupgrade`, `pon0`/`/dev/pon0epon`/`gn25l95`, `oam_en=0x20`, and cold-boot `a2` DDM finding.
-- `docs/PHASE5_VERIFIED.md` — Verified Phase 5 GUI router stack, `PONPBO` `BIT(5)|BIT(25)` unlock (`init_done=1`), live EPON signal lock (`rx_state=0x111`, `laser=0`), and `pon-track` UAF fix.
+- `docs/PHASE5_VERIFIED.md` — Verified Phase 5 (`95abe8e` / run `51652503189`), cold-boot `PONPBO` `BIT(5)|BIT(25)` unlock, `pon-track` UAF fix, `eth0` IRQ `24` pinning, `keep.d`, and unused daemon cleanup.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).
@@ -53,10 +53,12 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 2. **Phase 1 (Done)** — RAM-only `initramfs` boot verified (4 VPEs, 256 KiB L2, 117.9 MiB RAM, byte-exact BCH-6/512B NAND reads, `GN25L95` I2C DDM, `lan2` 1G + `iperf3`).
 3. **Phase 2 (Done)** — Auto `fw_env.config`, 3 LEDs + 2 IRQ keys, both PCIe Wi-Fi radios enumerated (`10ec:f812`, `10ec:818c`), PHY IDs `0x001cc981` verified (keep `pcie0`/`pcie1` off in wired builds to save ~10 °C).
 4. **Phase 3 (Done)** — Persistent single-slot SPI-NAND OpenWrt verified (`5 MiB` raw `kernel` + `109 MiB` `ubi`, `boot`/`config`/BBT protected, reboot persistence OK) (dual-bank safe staging or single-slot `5 MiB` raw `kernel` + `109 MiB` `ubi` reclaiming stock slots once verified, keeping `boot`/`env`/`env2`/`config`/BBT intact).
-5. **Phase 4 (Bench Done; Live Fiber Pending)** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
-6. **Phase 5** — Optional FXS (`DUSLIC XS` / `rtkfxs`) and `siproxd` parity.
-7. **Phase 6** — Optional Wi-Fi research (`RTL8812FE` / `RTL8192F`).
-8. **Phase 7** — Packaging, release workflow, `INSTALLATION.md`, and privacy audit.
+5. **Phase 4 (Done — RX Locked)** — XPON bring-up (`GN25L95` + local `rtkbosa_k.bin` + `PONPBO` `BIT(5)|BIT(25)` + `RTL9607C rev C V3` SerDes `rx_state=0x111`, `oamd` / `pon-track`, laser OFF). *GPON untested.*
+6. **Phase 5 (Done — Live on `192.168.5.1`)** — GUI router stack (`luci-app-onu`, `fw4`, SQM/CAKE `90/90`, DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS off, `hg323dac-tidy`, `eth0` IRQ `24` on `CPU1`, `keep.d` calibration backup).
+7. **Phase 5.5 (Next)** — Live EPON registration (`epon_mac`, opt-in `laser=1`, `oamd`), VLAN `202` dual-stack PPPoE, and raw vs. SQM speed tests.
+8. **Phase 6 (Pending)** — Optional Wi-Fi research (`RTL8812FE` 5 GHz / `RTL8192F` 2.4 GHz + PCIe `interrupt-map`).
+9. **Phase 7 (Pending)** — Editions, release CI, `INSTALLATION.md` + rollback docs, final privacy audit.
+10. **Deferred (Last Priority)** — VoIP (`siproxd`) and experimental FXS (`DUSLIC XS` / `rtkfxs`).
 
 ## License & Credits
 

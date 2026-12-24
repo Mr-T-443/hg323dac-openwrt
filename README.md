@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Status:** **Phase 0 complete** (read-only discovery, `Phoebus#` U-Boot dump, off-repo backups verified). **Phase 1 in progress** — RAM-only `initramfs` DTS, config, and cached GitHub Actions workflow are live; all SPI-NAND partitions are strictly `read-only;` in Phase 1.
+> **Status:** **Phase 1 complete & live-verified!** OpenWrt `6.18.68` boots in RAM (`13.6 s`), brings up **4/4 VPEs**, **256 KiB L2**, **117.9 MiB RAM**, **1 Gbps `lan2`**, **`GN25L95` I2C DDM**, and **byte-exact BCH-6/512B SPI-NAND reads** (`mtd1/4/6/8/9`, `0` bad blocks, `0` corrected bits). Zero flash writes performed yet. Next: finish Phase 2 (`lan1`/LEDs/buttons + `fw_env.config`) & validate Phase 3 persistent layout.
 
 ## Hardware Snapshot
 
@@ -26,8 +26,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - **Keep laser TX opt-in:** Optical TX stays disabled (`laser=0`) unless connected to a live fiber line or attenuator.
 - **RAM-only first (`Phoebus#`):** Test Phase 1 `initramfs` strictly in RAM with zero `saveenv`/`setenv`/`nand write`:
   ```text
-  tftpboot 0x81c80000 openwrt-realtek-rtl960x-netlink_hg323dac-v41-initramfs-kernel.bin
-  bootm 0x81c80000
+  tftpboot 0x83000000 openwrt-realtek-rtl960x-netlink_hg323dac-v41-initramfs-kernel.bin
+  bootm 0x83000000
   ```
   *(OpenWrt `realtek/rtl960x` kernels load/enter at `0x80100000`; `0x81c80000` avoids overlap during LZMA decompression.)*
 
@@ -36,6 +36,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - `.github/workflows/build-initramfs.yml` — Multi-layer cached, all-core Phase 1 `initramfs` CI build (`dl` + `feeds/packages` + host/toolchain + `ccache`, `XZ_DEFAULTS=-T0`, `ZSTD_NBTHREADS=0`, always-save caches on failure).
 - `docs/PHASE0_FINDINGS.md` — Verified Phase 0 hardware, flash, ECC, U-Boot env, port-mapping, and backup summary.
 - `docs/UBOOT_FINDINGS.md` — Captured `Phoebus#` U-Boot 2020.01 / Bismarck Preloader 3.7 specs, OOB/ECC layout, and boot command reference.
+- `docs/PHASE1_BOOT_VERIFIED.md` — Verified RAM-boot CI artifact, 4-VPE/L2/RAM stats, BCH-6/512B MD5 match, `iperf3` throughput, `fw_env.config`, and `GN25L95` I2C results.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).
@@ -44,8 +45,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 ## Porting Roadmap
 
 1. **Phase 0 (Done)** — Read-only discovery, flash/ECC/U-Boot env inspection, and verified off-repo backups.
-2. **Phase 1 (In Progress)** — Safe RAM-only `initramfs` boot (`rtl9607_netlink_hg323dac-v41.dts`, read-only NAND).
-3. **Phase 2** — Wired GMAC/DSA switch (`Port_1`/`Port_2`), VPEs `2–3`, LEDs, buttons, PCIe/USB check.
+2. **Phase 1 (Done)** — RAM-only `initramfs` boot verified (4 VPEs, 256 KiB L2, 117.9 MiB RAM, byte-exact BCH-6/512B NAND reads, `GN25L95` I2C DDM, `lan2` 1G + `iperf3`).
+3. **Phase 2 (Next)** — Confirm `lan1`, LEDs/buttons, add `fw_env.config` (`0x4000`), check PCIe/USB.
 4. **Phase 3** — Verify `FM25S01A` ECC/OOB layout and finalize persistent OpenWrt flash layout (dual-bank safe staging or single-slot `5 MiB` raw `kernel` + `109 MiB` `ubi` reclaiming stock slots once verified, keeping `boot`/`env`/`env2`/`config`/BBT intact).
 5. **Phase 4** — XPON bring-up (`GN25L95` + `rtkbosa_k.bin` + `oamd` / `pon-track`, EPON first).
 6. **Phase 5** — Optional FXS (`DUSLIC XS` / `rtkfxs`) and `siproxd` parity.

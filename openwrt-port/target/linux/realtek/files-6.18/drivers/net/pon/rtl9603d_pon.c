@@ -2176,6 +2176,8 @@ static int rtl9603d_serdes_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(rtl9603d_serdes);
 
+static int rtl9603d_pbo_init(struct rtl9603d_pon *p);
+
 static int rtl9603d_pbo_enable_clk_and_init(struct rtl9603d_pon *p)
 {
 	u32 block_en;

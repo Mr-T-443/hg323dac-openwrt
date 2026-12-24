@@ -28,6 +28,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE) port w
 ## Layout
 
 - `docs/PHASE0_FINDINGS.md` — Verified Phase 0 hardware, flash, ECC, U-Boot env, port-mapping, and backup summary.
+- `docs/UBOOT_FINDINGS.md` — Captured `Phoebus#` U-Boot 2020.01 / Bismarck Preloader 3.7 specs, OOB/ECC layout, and boot command reference.
 - `openwrt-port/config/` — Future OpenWrt `.config` and kernel fragments.
 - `openwrt-port/target/linux/realtek/` — Target DTS, patches, files, and base-files (reusing shared `rtl960x` assets where appropriate).
 - `scripts/` — Build and verification helpers.

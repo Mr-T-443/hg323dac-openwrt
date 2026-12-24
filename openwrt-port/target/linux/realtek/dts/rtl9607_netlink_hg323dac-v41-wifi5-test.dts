@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+
+/*
+ * Opt-in experimental 5 GHz Wi-Fi (pcie0 / RTL8812FR) test DTS overlay
+ * for Netlink / V-SOL HG323DAC HW V4.1.
+ *
+ * WARNING:
+ *   - Opt-in ONLY for M2b/M3 thermal delta comparison (pcie0 on vs. off).
+ *   - NOT enabled by default and NOT wired into scripts/apply-port.sh,
+ *     default builds, or release editions.
+ *   - Enabling both PCIe PHYs without wireless drivers raised SoC die
+ *     temperature by +10 C (47.0 C -> 57.0 C) in Phase 2 bench tests.
+ *   - Compare steady-state thermal_zone0 readings against the baseline
+ *     rtl9607_netlink_hg323dac-v41.dts (pcie0 disabled).
+ *
+ * Inherited settings kept unchanged from rtl9607_netlink_hg323dac-v41.dts:
+ *   - &pcie1 (2.4 GHz RTL8192FR, 10ec:818c) remains unchanged.
+ *   - Optical &pon defaults remain unchanged:
+ *       tx-disable-gpios = <&gpio0 2 GPIO_ACTIVE_HIGH> (HIGH = laser OFF)
+ *       tx-power-gpios   = <&gpio0 4 GPIO_ACTIVE_LOW>  (HIGH = TX rail OFF)
+ *       epon_auto_init=0
+ *   - MTD layout, read-only boot/config partitions, and BBT tail unchanged.
+ */
+
+#include "rtl9607_netlink_hg323dac-v41.dts"
+
+/ {
+	model = "Netlink HG323DAC v4.1 (experimental 5 GHz Wi-Fi test)";
+};
+
+/*
+ * PCIe0 (18b20000.pcie): RTL8812FR 5 GHz (10ec:f812), revB Gen2x1 PHY,
+ * reset gpio1 8 (GPIO 40, active-low, unused by LEDs/keys on v4.1).
+ * Stock Linux 3.18 reported IRQ 65 (estimated GIC_SHARED 49 + 16).
+ * Verify live IRQ line under /proc/interrupts, INTx swizzling through
+ * root port 0000:00:00.0 (10ec:8196), and negotiated Gen1/Gen2 link speed
+ * during M2b/M3 probe testing.
+ */
+&pcie0 {
+	interrupt-map-mask = <0 0 0 7>;
+	interrupt-map = <0 0 0 1 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 2 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 3 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>,
+			<0 0 0 4 &gic GIC_SHARED 49 IRQ_TYPE_LEVEL_HIGH>;
+	status = "okay";
+};

@@ -57,7 +57,7 @@ jobs:
             config_file: hg323dac-wired-router.config
           - edition: wifi24-router
             config_file: hg323dac-wifi24-router.config
-          # dualband-router awaits cold-boot + phone throughput validation of f11e0a2.
+          # dualband-router: HT20 live-verified; VHT80 under validation on run 51759454801.
           - edition: dualband-router
             config_file: hg323dac-dualband-router.config
           - edition: minimal-onu
@@ -232,6 +232,7 @@ jobs:
                 fi
               else
                 grep -q '^CONFIG_PACKAGE_kmod-rtl8812fe=y' "${CFG}" || { echo "ERROR: ${EDITION} missing CONFIG_PACKAGE_kmod-rtl8812fe=y" >&2; exit 1; }
+                grep -q '^CONFIG_DRIVER_11AC_SUPPORT=y' "${CFG}" || { echo "ERROR: ${EDITION} missing CONFIG_DRIVER_11AC_SUPPORT=y" >&2; exit 1; }
               fi
             fi
           elif [ "${EDITION}" = "minimal-onu" ]; then
@@ -304,7 +305,7 @@ jobs:
           elif command -v ccache >/dev/null 2>&1; then
             ccache -s || true
           fi
-          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/toolchain-* 2>/dev/null || true
+          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/hostpkg openwrt/staging_dir/toolchain-* openwrt/build_dir/host openwrt/build_dir/hostpkg 2>/dev/null || true
 
       - name: Package edition outputs & verify image
         run: |
@@ -313,25 +314,38 @@ jobs:
           DIST="release-dist/${{ matrix.edition }}"
           mkdir -p "${DIST}"
           SYSUP=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-squashfs-sysupgrade.bin' | head -n 1)
-          test -n "${SYSUP}"
+          test -n "${SYSUP}" && test -s "${SYSUP}"
           DEST="openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}-squashfs-sysupgrade.bin"
           cp "${SYSUP}" "${DIST}/${DEST}"
+          test -s "${DIST}/${DEST}"
+          MANIFEST_FOUND=0
           for mf in "${OUT}"/*.manifest; do
             if [ -f "${mf}" ]; then
+              MANIFEST_FOUND=1
               cp "${mf}" "${DIST}/openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}.manifest"
               if grep -qE '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}"; then
                 echo "ERROR: forbidden package found in manifest for ${{ matrix.edition }}" >&2
                 grep -E '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}" >&2
                 exit 1
               fi
-              if [ "${{ matrix.edition }}" = "dualband-router" ] && grep -qE '^(kmod-usb|usbutils|rtkfxs)' "${mf}"; then
-                echo "ERROR: forbidden USB/FXS package found in manifest for ${{ matrix.edition }}" >&2
-                grep -E '^(kmod-usb|usbutils|rtkfxs)' "${mf}" >&2
-                exit 1
+              if [ "${{ matrix.edition }}" = "dualband-router" ]; then
+                if grep -qE '^(kmod-usb|usbutils|rtkfxs)' "${mf}"; then
+                  echo "ERROR: forbidden USB/FXS package found in manifest for ${{ matrix.edition }}" >&2
+                  grep -E '^(kmod-usb|usbutils|rtkfxs)' "${mf}" >&2
+                  exit 1
+                fi
+                for req_pkg in kmod-rtl8192fe kmod-rtl8812fe wpad-basic-mbedtls wireless-regdb rtl8192fu-firmware; do
+                  grep -qE "^${req_pkg} - " "${mf}" || { echo "ERROR: dualband-router manifest missing ${req_pkg}" >&2; exit 1; }
+                done
               fi
             fi
           done
+          if [ "${MANIFEST_FOUND}" -eq 0 ]; then
+            echo "ERROR: no manifest found in ${OUT} for ${{ matrix.edition }}" >&2
+            exit 1
+          fi
           (cd "${DIST}" && sha256sum "${DEST}" > "sha256sums-${{ matrix.edition }}")
+          test -s "${DIST}/sha256sums-${{ matrix.edition }}"
           tar -tf "${DIST}/${DEST}"
           ls -lh "${DIST}"
           {
@@ -430,6 +444,7 @@ jobs:
           cd release-assets
           cat sha256sums-* > sha256sums
           rm -f sha256sums-*
+          test -s sha256sums
           sha256sum -c sha256sums
           cat sha256sums
           ls -lh
@@ -446,7 +461,7 @@ jobs:
             ### Editions
             - **`wired-router`** (`hg323dac-wired-router.config`): LuCI + `luci-app-onu`, `fw4` + `luci-app-firewall`, SQM/CAKE + LuCI, dual-stack `https-dns-proxy` + LuCI, non-NTS `chrony` (IPv4-only LAN NTP), `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`). `mosquitto` is omitted by default in generic releases.
             - **`wifi24-router`** (`hg323dac-wifi24-router.config`) adds 2.4 GHz Wi-Fi to the wired router stack with `kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb` and `wpad-basic-mbedtls`. The radio requires your unit's calibration file. See `docs/WIFI24_SETUP.md`.
-            - **`dualband-router`** (`hg323dac-dualband-router.config`): adds 5 GHz Wi-Fi (`kmod-rtl8812fe`, `&pcie0` DTS overlay via `rtl9607_netlink_hg323dac-v41-wifi5-test.dts`) to the `wifi24-router` stack (`kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb`, `wpad-basic-mbedtls`), with zero USB packages. **Awaits cold-boot + phone throughput validation of `f11e0a2`.** Unit calibration and 5 GHz firmware blobs are never bundled; stage locally (`0600`). See `docs/WIFI5_SETUP.md`.
+            - **`dualband-router`** (`hg323dac-dualband-router.config`): adds 5 GHz Wi-Fi (`kmod-rtl8812fe`, `&pcie0` DTS overlay via `rtl9607_netlink_hg323dac-v41-wifi5-test.dts`) to the `wifi24-router` stack (`kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb`, `wpad-basic-mbedtls`), with zero USB packages. **`HT20` is live-verified; `VHT80` is under validation on run `51759454801`.** Unit calibration and 5 GHz firmware blobs are never bundled; stage locally (`0600`). See `docs/WIFI5_SETUP.md`.
             - **`minimal-onu`** (`hg323dac-minimal-onu.config`): ultra-lean EPON ONU / bridge profile with `fw4`, minimal LuCI + `luci-app-onu`, `oamd`, `pon-track`, `ethtool`, C-only `i2c-tools`, `uboot-envtools`, `mtd`, and `ubi-utils` (drops `sqm`, `https-dns-proxy`, `chrony`, `mosquitto`, `hg323dac-tidy`, `iperf3`, `ppp`, and `dnsmasq`; access at static `192.168.5.1`).
 
             ### Safety & Hardening

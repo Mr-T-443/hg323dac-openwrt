@@ -1,163 +1,132 @@
 # Live 2nd-Floor BSNL FTTH Reconnection Checklist
 
-**Status:** Deferred operator runbook (execute only after active Wi-Fi/CI gates settle).  
-**Related:** [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 5.5 TX Safety & Root Cause](PHASE5_5_TX_DEBUG.md) · [Installation & Stock Rollback](INSTALLATION.md) · [Phase 6 RTL8812FR Bring-Up](PHASE6_RTL8812FR_BRINGUP.md)
+**Pending operator test.** The flashed `dualband-router` is parked at `192.168.5.1` with `laser=0`. Keep TX off on the bench, in transit and upstairs until the connected line passes the receive-only checks. Use Ethernet or serial for control. Leave both APs at the [verified HT20 baseline](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof).
 
-> **Safety rules (read before plugging fiber):**
-> - Keep optical TX **OFF** (`laser=0`, `gpio0-2=hi`, `gpio0-4=hi`) while fiber is disconnected.
-> - **Never** enable forced continuous-wave (CW) TX on a live FTTH line.
-> - **Never** erase/write `mtd0`–`mtd3` or run `saveenv`.
-> - Replace placeholders (`<router-ip>`, `<epon-mac>`, `<wan-mac>`, `<pppoe-user>`, `<pppoe-pass>`) locally only; never commit or paste real credentials, MACs, IPs, or LOIDs.
+> **Stop on any failed check.** Use the [rollback procedure](#5-abort-and-rollback) immediately on loss of control, optical alarm, loss of sync, rising uncorrectable errors, overheating or prolonged outage. Never force continuous-wave TX, override GPIOs, run `saveenv` or write `mtd0`–`mtd3`. Keep all unit identifiers, account details, addresses, captures and raw logs private.
 
----
+## 1. Before plugging in the fiber
 
-## 1. Pre-Flight (Fiber Disconnected)
+- [ ] Keep the known-good `DG-GR6011` and its power supply ready at the patch panel. Agree on an outage limit before moving the drop. Keep the old unit serving the line until the swap.
+- [ ] Back up `/etc/config/`, the [optical calibration](INSTALLATION.md#6-step-3--stage-local-gn25l95-calibration-rtkbosa_kbin) and the private radio files off-device. Confirm the unit's 1024-byte `rtkbosa_k.bin` loaded cleanly. Disable any locally scheduled reconnect jobs for the test.
+- [ ] Stage the authorized EPON identity and any distinct WAN identity privately in `/etc/config/hg323dac` with `mode=epon` and committed `laser=0`. Stage BSNL PPPoE on VLAN 202 (`pon0.202`) and DHCPv6 prefix delegation on `wan6` (`@wan`) in `/etc/config/network`. Protect both files with mode `0600`. Keep `pon0` out of the LAN bridge.
+- [ ] Run this block on the router before moving it and **again upstairs after the last boot**, with the HG323DAC fiber port empty. Stopping `oamd` alone does not guarantee TX is off.
 
-- [ ] Confirm standby **`DG-GR6011`** is powered off right next to the patch panel for instant physical rollback if BSNL link fails to come up cleanly.
-- [ ] Verify off-repo backup of current `/etc/config/` and `/etc/hg323dac/rtkbosa_k.bin` (`0600`), and keep an SSH/serial session open to `<router-ip>`.
-- [ ] Confirm safe boot state (laser OFF, both GPIOs high, `tx_safety` unlatched):
-  ```sh
-  cat /sys/kernel/debug/rtl9603d-pon/status
-  hg323dac-maint pon-health
-  ```
-  - Expect: `laser=0` (UCI and debugfs), `tx_dis_gpio=1` (`gpio0-2` `out hi`), `gpio0_4_dat=1` (`gpio0-4` `out hi`, active-low), `reg17=0x00002a99 cml=1 ttl=1 swing=4`, `tx_safety: tripped=0`.
-- [ ] Confirm `gn25l95` DDM loaded cleanly (`curr1_input=0`, `power1_input=0`, `temp1_input` nominal, `dmesg | grep -i gn25l95` clean).
-- [ ] Stage authorized EPON MAC (and distinct `wan_mac` if required by ISP) locally with `laser` still `0`:
-  ```sh
-  uci set hg323dac.pon.mode='epon'
-  uci set hg323dac.pon.epon_mac='<epon-mac>'
-  uci set hg323dac.pon.wan_mac='<wan-mac>'
-  uci set hg323dac.pon.laser='0'
-  uci commit hg323dac
-  chmod 0600 /etc/config/hg323dac
-  ```
-- [ ] Check baseline system health before connecting fiber: `free -m`, `cat /sys/class/thermal/thermal_zone0/temp`, `df -h /overlay`.
+```sh
+/etc/init.d/oamd stop
+ifdown wan6
+ifdown wan
+uci -q get hg323dac.pon.laser
+pidof oamd
+oamd -s | grep '^state '
+ifstatus wan | grep '"up"'
+ifstatus wan6 | grep '"up"'
+grep -E 'gpio-(2|4)[[:space:]]' /sys/kernel/debug/gpio
+grep -E '^(laser |ben_cfg:|tx_safety:)' /sys/kernel/debug/rtl9603d-pon/epon_status
+hg323dac-maint pon-health
+cat /sys/module/rtl9603d_pon/parameters/tx_max_temp_c
+cat /sys/module/rtl9603d_pon/parameters/tx_max_bias_ma
+cat /sys/module/rtl9603d_pon/parameters/tx_pulse_timeout_ms
+```
 
----
+| Check | Required before the swap |
+|---|---|
+| UCI and services | `0`, no PID from `pidof oamd`, `oamd -s` reports no running daemon, both WAN interfaces report `"up": false` |
+| Hardware | `gpio-2` (tx-disable) `out hi`, `gpio-4` (tx-power) `out hi ACTIVE LOW` |
+| PON health | `laser_uci=0`, `epon_mac_set=1`, `laser 0`, `tx_dis_gpio=1`, `gpio0_4_dat=1`, `tripped=0` |
+| GN25L95 | Valid temperature, `bias_ma=0` and `tx_power_uw=0`. Missing telemetry fails the check. |
+| Cutoffs | Temperature 85 °C, bias 80 mA, `tx_pulse_timeout_ms=0` for normal EPON operation |
 
-## 2. Fiber Connect -> Controlled `laser=1` & Cutoff Verification
+The [one-second pulse cutoff](PHASE5_5_TX_DEBUG.md) was tested separately on the bench. Do not run a pulse test on the BSNL line.
 
-- [ ] Move the FTTH drop patch cleanly from `DG-GR6011` to `HG323DAC` (do **not** force mismatched connector polish). Keep `laser=0`.
-- [ ] Initialize PBO + EPON RX-only and verify downstream optical lock:
-  ```sh
-  echo 1 > /sys/kernel/debug/rtl9603d-pon/pbo_init
-  echo 1 > /sys/kernel/debug/rtl9603d-pon/epon_init
-  hg323dac-pon-check
-  ```
-  - Expect: `signal_detect 1`, `rx_sync 1`, `rx_state 0x00000111`, healthy RX power (prior baseline near `-24 dBm`), `fec_uncorr=0`, `crc8=0`, `bias=0`, `power1_input=0`.
-- [ ] Verify automatic TX cutoff (`pulse_timeout`) before enabling sustained TX:
-  ```sh
-  echo 1000 > /sys/module/rtl9603d_pon/parameters/tx_pulse_timeout_ms
-  cat /sys/module/rtl9603d_pon/parameters/tx_max_temp_c    # expect 85
-  cat /sys/module/rtl9603d_pon/parameters/tx_max_bias_ma   # expect 80
-  echo 1 > /sys/kernel/debug/rtl9603d-pon/laser
-  sleep 2
-  grep -E '^(ben_cfg:|tx_safety:)' /sys/kernel/debug/rtl9603d-pon/epon_status
-  ```
-  - Expect: `tx_safety: tripped=1 reason=pulse_timeout trips=1`, `tx_dis_gpio=1`, `gpio0_4_dat=1`, `bias_ma=0`, re-enable blocked (`-EPERM`) while tripped.
-- [ ] Clear the cutoff latch cleanly and disarm `pulse_timeout` for live operation:
-  ```sh
-  echo 0 > /sys/kernel/debug/rtl9603d-pon/laser
-  echo 0 > /sys/module/rtl9603d_pon/parameters/tx_pulse_timeout_ms
-  ```
-- [ ] Perform controlled opt-in TX enable and start `oamd`:
-  ```sh
-  uci set hg323dac.pon.laser='1'
-  uci commit hg323dac
-  /etc/init.d/oamd restart
-  ```
+## 2. Connect upstairs and verify receive lock
 
----
+- [ ] Power down the `DG-GR6011` and move the drop to the HG323DAC. Match connector polish, keep the ends clean and never look into a fiber or port.
+- [ ] With `laser=0` and `oamd` still stopped, initialize receive operation. Stop if either write fails.
 
-## 3. `reg_ack`, `oamd` `OPERATIONAL` & VLAN `202` Dual-Stack PPPoE
+```sh
+echo 1 > /sys/kernel/debug/rtl9603d-pon/pbo_init &&
+echo 1 > /sys/kernel/debug/rtl9603d-pon/epon_init &&
+hg323dac-pon-check
+```
 
-- [ ] Confirm EPON registration and CTC OAM reach operational state:
-  ```sh
-  cat /sys/kernel/debug/rtl9603d-pon/epon_status
-  oamd -s
-  pon-track -c
-  hg323dac-maint pon-health
-  ```
-  - Expect: `reg_ack` / LLID registered, `oamd -s` reports `state OPERATIONAL`, healthy TX/RX power (`A2[0x6e]=0x00`, `bias` nominal ~`10 mA`, zero `fec_uncorr`, zero `crc8`).
-- [ ] Configure VLAN `202` PPPoE (`pon0.202`) + IPv6 PD (`@wan`) locally via LuCI or `/etc/config/network` (`chmod 0600`), then bring WAN up:
-  ```sh
-  ifup wan
-  ifup wan6
-  ubus call network.interface.wan status
-  ubus call network.interface.wan6 status
-  ```
-  - Verify both IPv4 PPPoE address + default route and delegated IPv6 prefix/address + default route come up cleanly.
-- [ ] Confirm `fw4` active (`nft list tables` shows `table inet fw4`), LAN client IPv4 + IPv6 internet reachability (`ping -c 3` / `ping6 -c 3`).
-- [ ] Test inert maintenance commands once online (still manual / not cron-enabled unless desired):
-  ```sh
-  hg323dac-maint ntp-check
-  hg323dac-maint reconnect    # expect "OAM OPERATIONAL and wan UP; nothing to do"
-  ```
+- [ ] Require stable `signal_detect 1`, `rx_sync 1`, `rx_state 0x00000111`, plausible RX power and no growth in `fec_uncorr` or `crc8`. The [earlier RX measurement](PHASE5_VERIFIED.md) was about −24 dBm. Confirm `curr1_input=0`, `power1_input=0` and both GPIOs still high. Run `hg323dac-maint pon-health` again and confirm `tripped=0` before opting in.
 
----
+## 3. Register EPON before bringing up PPPoE
 
-## 4. Services, Throughput, Wi-Fi Coexistence, RAM & Thermal Checks
+- [ ] Only on the authorized, connected line after Section 2 passes, opt in to normal EPON TX. Leave the test change uncommitted so the saved boot setting stays at zero. Avoid applying unrelated configuration during the test.
 
-- [ ] **`chrony` (IPv4 LAN NTP, non-NTS):**
-  ```sh
-  chronyc tracking
-  chronyc sources -v
-  ```
-  - Expect: synchronised (`Leap status: Normal`), small offset, `sysntpd` disabled, `deny ::/0` intact.
-- [ ] **`https-dns-proxy` (DoH):**
-  - Confirm `https-dns-proxy` active on local stub ports `5053`/`5054` with `dnsmasq` `noresolv=1`.
-  - Verify both IPv4 (`A`) and IPv6 (`AAAA`) lookups resolve from a LAN client with no plaintext upstream leak.
-- [ ] **`sqm` / CAKE throughput (raw vs shaped):**
-  - Measure baseline raw throughput from a wired LAN client with SQM temporarily disabled (`/etc/init.d/sqm stop`).
-  - Re-enable SQM/CAKE (`/etc/init.d/sqm start`, `90000/90000`, `flow_offloading=0`), repeat throughput + loaded ping latency test, and record `tc -s qdisc` stats.
-- [ ] **Dual-band Wi-Fi coexistence (skip on wired-only release):**
-  - With `phy0` (`RTL8192FR` 2.4 GHz) and `phy1` (`RTL8812FR` 5 GHz non-DFS) active under live FTTH PPPoE/SQM traffic, verify zero IRQ storms (`/proc/interrupts`), zero DMA/beacon stalls (`dmesg`), and steady client throughput.
-- [ ] **Memory & thermal soak (15–30 min sustained traffic):**
-  ```sh
-  free -m
-  cat /sys/class/thermal/thermal_zone0/temp
-  df -h /overlay
-  hg323dac-maint pon-health
-  ```
-  - Compare `MemAvailable` against Phase 5 baseline (`~68.8–70.3 MiB` wired; expect lower with dual-radio Wi-Fi) and verify die temp stays well below critical (`105 °C`). Confirm zero new MTD/UBI errors.
+```sh
+uci set hg323dac.pon.laser='1' && /etc/init.d/oamd start
+grep -E 'reg_ack|laser|fec_uncorr|crc8|tx_safety' /sys/kernel/debug/rtl9603d-pon/epon_status
+oamd -s | grep -E '^(state|registered|oam_complete|auth|laser) '
+pon-track -c
+hg323dac-maint pon-health
+```
 
----
+- [ ] Repeat the read-only checks as registration settles. Require a new `reg_ack`, `laser 1`, an assigned LLID (`registered 1`), operational OAM (the [bundled daemon](../openwrt-port/package/oamd/src/main.c) prints `state up` and `oam_complete 1`), no authentication failure, healthy TX/RX readings and no safety trip. Confirm WAN is still down with `ifstatus wan`. Keep WAN down if registration fails and roll back within the outage limit.
+- [ ] Confirm `pppoe` on `pon0.202` and the firewall table before starting WAN. Wait for `pppoe-wan` to come up before starting `wan6`.
 
-## 5. Abort / Rollback Steps
+```sh
+uci -q get network.wan.proto
+uci -q get network.wan.device
+nft list tables | grep 'table inet fw4'
+```
 
-Execute immediately on optical alarm, sustained `oamd` failure, `fec_uncorr` surge, thermal spike, or prolonged WAN outage:
+- [ ] If all three values match, bring up the PPPoE session and verify the IPv4 route.
 
-1. **Force optical TX OFF immediately:**
-   ```sh
-   echo 0 > /sys/kernel/debug/rtl9603d-pon/laser
-   uci set hg323dac.pon.laser='0'
-   uci commit hg323dac
-   /etc/init.d/oamd stop
-   grep -E '^(ben_cfg:|tx_safety:)' /sys/kernel/debug/rtl9603d-pon/status
-   ```
-   Confirm `tx_dis_gpio=1`, `gpio0_4_dat=1`, `curr1_input=0`, and `power1_input=0`.
-2. **Capture sanitized diagnostic snapshot** (store privately; strip MACs/IPs/creds before sharing):
-   ```sh
-   hg323dac-maint pon-health > /tmp/ftth-abort.txt
-   dmesg | tail -n 80 >> /tmp/ftth-abort.txt
-   ```
-3. **Optional radio shutoff** (if testing dual-band Wi-Fi): `wifi down`.
-4. **Restore household service:** disconnect fiber patch from `HG323DAC`, reseat into standby `DG-GR6011`, power on `DG-GR6011`, and verify BSNL FTTH/PPPoE recovers.
-5. **Firmware rollback (only if needed):** follow [Installation Guide — Rollback to Stock Firmware](INSTALLATION.md#8-rollback-to-stock-firmware).
+```sh
+ifup wan
+ifstatus wan
+ip -4 route show default
+```
 
----
+- [ ] Once PPPoE is up, request IPv6 service.
 
-## 6. Test Record Template (Keep Private If Containing Unit Data)
+```sh
+ifup wan6
+ifstatus wan6
+ip -6 route show default
+```
 
-| Check | Result / Value | Pass? |
-|---|---|---|
-| Date & commit / CI run | `<date> / <sha> / <run-id>` | — |
-| Pre-flight `laser=0`, `gpio0-2`/`gpio0-4` hi, `tx_safety` | `<record>` | [ ] |
-| `pulse_timeout` cutoff (~`1 s`) & latch clear | `<record>` | [ ] |
-| `rx_state`, RX/TX optical power, `fec_uncorr`, `crc8` | `<record>` | [ ] |
-| `reg_ack` & `oamd -s` state | `<record>` | [ ] |
-| VLAN `202` PPPoE IPv4 / IPv6 PD | `<record>` | [ ] |
-| `chronyc tracking` & `https-dns-proxy` DoH | `<record>` | [ ] |
-| Raw vs SQM/CAKE Mbps & loaded ping | `<record>` | [ ] |
-| Dual-band Wi-Fi coexistence (or N/A wired) | `<record>` | [ ] |
-| `MemAvailable` (idle / load) & die temp (idle / load) | `<record>` | [ ] |
+- [ ] Confirm both interfaces are up, PPPoE has an IPv4 address, IPv6 has a delegated prefix and both families have default routes. On a wired LAN client verify a global IPv6 address, DNS A and AAAA answers, and successful `ping -4 -c 3` and `ping -6 -c 3` to a known dual-stack host.
+
+## 4. Check services and load
+
+- [ ] Verify `chronyc tracking` reports normal sync and `chronyc sources -v` shows a selected source. Confirm `https-dns-proxy` serves ports 5053 and 5054 and dnsmasq uses `noresolv=1`. Run `hg323dac-maint ntp-check` once online. **Skip `hg323dac-maint reconnect`** during the test. The [helper](../openwrt-port/target/linux/realtek/base-files/usr/sbin/hg323dac-maint) expects `state OPERATIONAL` and could restart a healthy `oamd` reporting `state up`.
+- [ ] Check SQM is enabled on `pppoe-wan` with CAKE at `90000/90000` kbit/s and both flow offload options disabled. Use the same wired client and remote endpoint for both runs. Record upload, download and loaded ping latency. Restore SQM immediately after the raw run even if the measurement fails.
+
+```sh
+# Run each stage separately, pausing for each client measurement.
+uci show sqm.wan
+uci -q get 'firewall.@defaults[0].flow_offloading'
+uci -q get 'firewall.@defaults[0].flow_offloading_hw'
+/etc/init.d/sqm stop
+# Measure raw WAN throughput and loaded ping from the wired client.
+/etc/init.d/sqm start
+# Repeat with shaping, then check that the CAKE counters advance.
+tc -s qdisc show
+```
+
+- [ ] Soak for 15–30 minutes with both HT20 APs carrying traffic alongside PPPoE and SQM. Compare `/proc/interrupts`, `dmesg`, `grep MemAvailable /proc/meminfo`, `cat /sys/class/thermal/thermal_zone0/temp` and `hg323dac-maint pon-health` before and after. Check for IRQ storms, stalls, beacon errors, memory pressure, overheating or new flash errors.
+- [ ] Record the build, registration outcome, dual-stack reachability, service checks, raw and shaped rates, latency, memory, temperature and final TX state privately. At test end use Section 5 before unplugging or returning to the bench.
+
+## 5. Abort and rollback
+
+**Turn TX off first.** If access is lost or TX-off cannot be verified, cut power to the HG323DAC before moving the fiber. Keep it powered off until the saved setting can be checked safely.
+
+```sh
+echo 0 > /sys/kernel/debug/rtl9603d-pon/laser
+/etc/init.d/oamd stop
+uci set hg323dac.pon.laser='0' && uci commit hg323dac
+ifdown wan6
+ifdown wan
+uci -q get hg323dac.pon.laser
+pidof oamd
+grep -E 'gpio-(2|4)[[:space:]]' /sys/kernel/debug/gpio
+grep -E '^(laser |ben_cfg:|tx_safety:)' /sys/kernel/debug/rtl9603d-pon/epon_status
+hg323dac-maint pon-health
+```
+
+1. Confirm saved and live `laser=0`, no daemon PID, both pins high, zero bias and zero TX power. Writing zero clears the safety latch. Investigate any earlier trip before retrying.
+2. Power down the HG323DAC. Return the drop to the `DG-GR6011`, power it up and verify household PPPoE, DNS and internet access.
+3. Keep diagnostics private. Service rollback requires no flashing. Treat [stock firmware recovery](INSTALLATION.md#8-rollback-to-stock-firmware) as a separate offline task.

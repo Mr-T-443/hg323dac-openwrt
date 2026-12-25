@@ -14,11 +14,12 @@ End-to-end guide for building, RAM-testing, persistently installing, calibrating
 |---|---|---|---|---|
 | **`wired-router`** | [`hg323dac-wired-router.config`](../openwrt-port/config/hg323dac-wired-router.config) | Full wired router (`192.168.5.1/24`) | LuCI + `luci-app-onu`, `fw4` + `luci-app-firewall`, SQM/CAKE + LuCI, dual-stack `https-dns-proxy` + LuCI, non-NTS `chrony` (IPv4 LAN NTP), `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`), `ethtool`, `iperf3`, C-only `i2c-tools`, `mtd`, `uboot-envtools` (`mosquitto` off by default) | Zero `DEVMEM`, zero debug info, zero OpenSSL/Python/`fw3`/VoIP |
 | **`wifi24-router`** | [`hg323dac-wifi24-router.config`](../openwrt-port/config/hg323dac-wifi24-router.config) | Router with 2.4 GHz Wi-Fi (RTL8192FR) | Everything in `wired-router` plus `kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb`, `wpad-basic-mbedtls` and `iw` | Same hardening as `wired-router`, with USB and the 5 GHz driver excluded |
+| **`dualband-router`** | [`hg323dac-dualband-router.config`](../openwrt-port/config/hg323dac-dualband-router.config) | Router with 2.4 GHz RTL8192FR and 5 GHz RTL8812FR | `wifi24-router` stack plus `kmod-rtl8812fe`, 802.11ac support and the automatically staged PCIe0 overlay | Same hardening as `wifi24-router`. Supply private radio files locally. |
 | **`minimal-onu`** | [`hg323dac-minimal-onu.config`](../openwrt-port/config/hg323dac-minimal-onu.config) | Ultra-lean EPON ONU / bridge (`192.168.5.1`, static client IP) | `fw4`, minimal LuCI + `luci-app-onu`, `oamd`, `pon-track`, `ethtool`, C-only `i2c-tools`, `uboot-envtools`, `mtd`, `ubi-utils` (drops `sqm`, `https-dns-proxy`, `chrony`, `mosquitto`, `hg323dac-tidy`, `iperf3`, `ppp`, `dnsmasq`) | Zero `DEVMEM`, zero debug info, zero OpenSSL/Python/`fw3`/VoIP |
 
-For **`wifi24-router`**, connect over Ethernet after flashing. The radio stays off until you supply the unit's own 124-byte `r15-8192fe-cal.bin`. Follow the [2.4 GHz setup guide](WIFI24_SETUP.md) to generate it from your stock backup, install it and configure the access point. This file is separate from the optical calibration in Section 6.
+Connect over Ethernet at `192.168.5.1`. For both Wi-Fi editions, follow the [2.4 GHz setup guide](WIFI24_SETUP.md) to install the unit's 124-byte `r15-8192fe-cal.bin`. For **`dualband-router`**, also follow the [5 GHz setup guide](WIFI5_SETUP.md) to stage `rtl8812Ffw.bin` and `hg323-8812fe-cal.bin` before enabling the APs. Keep these files private and separate from the optical calibration in Section 6.
 
-**`dualband-router`** remains in staging pending M6 `phy1` VHT/beacon sign-off. Weekly releases exclude this edition.
+**Verified baseline** — Use **HT20 on both bands**, channel 6 on 2.4 GHz and non-DFS channel 36 on 5 GHz where permitted. On [CI image `51748868730` at `1c1ad13`](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof), both configured APs started automatically and a phone completed WPA2, DHCP and traffic on each. **VHT80 remains experimental** pending the [live width and throughput tests](OPTIMIZATION_BACKLOG.md#dual-band-iperf3-test) on CI image `51759454801`. Keep `laser=0` during Wi-Fi tests.
 
 For initial RAM-only bring-up and low-level register diagnostics, use [`hg323dac-initramfs.config`](../openwrt-port/config/hg323dac-initramfs.config) (not a hardened release image). For Phase 5 local MQTT/WS testing, see [`hg323dac-gui-router.config`](../openwrt-port/config/hg323dac-gui-router.config).
 
@@ -27,14 +28,14 @@ For initial RAM-only bring-up and low-level register diagnostics, use [`hg323dac
 1. **Hardware access:**
    - 3.3 V USB-TTL adapter attached to `ttyS0` (`115200 8N1`).
    - Ethernet link from host to `lan2` (GbE port 1).
-   - Local TFTP server reachable by `Phoebus#` U-Boot (stock defaults: board `192.168.1.3`, server `192.168.1.7`, netmask `255.255.255.0`).
+   - Local TFTP server reachable by `Phoebus#` U-Boot using the board, server and subnet settings from the local `printenv` capture.
 2. **Off-device stock backups (do this before any flash write):**
    - Save full read-only dumps of stock `boot` (`mtd0`), `env` (`mtd1`), `env2` (`mtd2`), `config` (`mtd3`), and stock kernel/rootfs slots (`k0`/`r0`/`k1`/`r1`) outside any git repository with `chmod 0600`.
-   - Record `fw_printenv` / `Phoebus# printenv` output locally (do **not** commit serial numbers, MACs, LOIDs, or credentials).
+   - Keep `fw_printenv` / `Phoebus# printenv` output private. Never commit unit identifiers or account details.
    - Verify backup checksums (`sha256sum`) and extract your device's own `rtkbosa_k.bin` offline from `mtd3` (`config` YAFFS2) for Section 6.
 3. **If using prebuilt GitHub Release images:**
    - Download the image for your edition (for example, `*-wifi24-router-squashfs-sysupgrade.bin`) and the same release's `sha256sums` into an empty directory.
-   - Run `sha256sum -c --ignore-missing sha256sums` there and confirm your image is listed as `OK`. The checksum file covers all three editions.
+   - Run `sha256sum -c --ignore-missing sha256sums` there and confirm your image is listed as `OK`. The checksum file covers all four weekly editions.
 
 ## 3. Building from Scratch
 
@@ -51,14 +52,13 @@ git -C openwrt remote add origin https://github.com/openwrt/openwrt.git
 git -C openwrt fetch --depth 1 --no-tags origin b4e9ce1383970bbc50b59e082eefb453ff5f34e3
 git -C openwrt checkout -q FETCH_HEAD
 
-# Choose hg323dac-wired-router.config, hg323dac-wifi24-router.config
-# or hg323dac-minimal-onu.config. Use hg323dac-initramfs.config for RAM testing.
-./scripts/apply-port.sh openwrt hg323dac-wired-router.config
+# Substitute any release fragment from Section 1 or hg323dac-initramfs.config for RAM testing.
+./scripts/apply-port.sh openwrt hg323dac-dualband-router.config
 make -C openwrt download -j"$(nproc)"
 make -C openwrt -j"$(nproc)"
 ```
 
-Outputs appear under `openwrt/bin/targets/realtek/rtl960x/` (`*-squashfs-sysupgrade.bin`, `*-initramfs-kernel.bin` when enabled, `.manifest`, and `sha256sums`). Automated weekly builds run every Monday at `03:00 UTC` via [`.github/workflows/weekly-release.yml`](../.github/workflows/weekly-release.yml).
+Outputs appear under `openwrt/bin/targets/realtek/rtl960x/` (`*-squashfs-sysupgrade.bin`, `*-initramfs-kernel.bin` when enabled, `.manifest`, and `sha256sums`). Automated weekly builds for all four editions run every Monday at `03:00 UTC` via [`.github/workflows/weekly-release.yml`](../.github/workflows/weekly-release.yml).
 
 ## 4. Step 1 — RAM-Only `initramfs` Test (`Phoebus#`)
 
@@ -117,11 +117,11 @@ The board's `sysupgrade` hook intentionally **refuses implicit writes when runni
    ```sh
    sysupgrade -n -F /tmp/sysup.bin
    ```
-3. Wait ~45–60 s for UBIFS formatting on first boot. Default LAN address is **`192.168.5.1/24`** (on `minimal-onu`, `dnsmasq` is omitted — assign a static host IP such as `192.168.5.2/24` to reach SSH/LuCI).
+3. Wait ~45–60 s for UBIFS formatting on first boot. Default LAN address is **`192.168.5.1/24`** (on `minimal-onu`, `dnsmasq` is omitted — assign an unused static host address in the same subnet to reach SSH/LuCI).
 
 ### Subsequent Upgrades (Already on Persistent NAND)
 
-- Preserve UCI config and local calibration files (`/etc/hg323dac/rtkbosa_k.bin` and, if present, `/lib/firmware/rtlwifi/r15-8192fe-cal.bin`) via `/lib/upgrade/keep.d/hg323dac`:
+- Preserve UCI config and local calibration files (`/etc/hg323dac/rtkbosa_k.bin` and any installed `r15-8192fe-cal.bin`, `rtl8812Ffw.bin` and `hg323-8812fe-cal.bin` under `/lib/firmware/rtlwifi/`) via `/lib/upgrade/keep.d/hg323dac`:
   ```sh
   sysupgrade -v /tmp/sysup.bin
   ```
@@ -149,16 +149,14 @@ After a cold power cycle, the Semtech `GN25L95` BOSA reports `0x00` for live DDM
 
 ## 7. Step 4 — Authorized EPON MAC & Opt-In Laser TX
 
-Keep optical TX **OFF** until your fiber line is connected and you have confirmed your ISP-authorized parameters.
+For the upstairs BSNL test, follow the [live FTTH checklist](LIVE_FTTH_CHECKLIST.md) for pre-plug checks and rollback. Keep optical TX **OFF** until the fiber is connected and you have confirmed your ISP-authorized parameters and downstream lock.
 
 - **`gpio0-2` (`tx-disable-gpios`, active-high):** physical `1` = laser OFF, `0` = released. Owned exclusively by `&pon` (`GPIOD_OUT_HIGH` at boot).
 - **`gpio0-4` (`tx-power-gpios`, active-low):** physical `1` = TX power rail OFF, `0` = ON. Enabled only inside `sds_enable_laser()` and disabled immediately by `sds_keep_laser_off()` and safety cutoffs (see [`PHASE5_5_TX_DEBUG.md`](PHASE5_5_TX_DEBUG.md)).
 
-1. Stage your authorized EPON MAC (and distinct `wan_mac` if required by your ISP) locally in `/etc/config/hg323dac` (mode `0600`; replace placeholders locally and never commit or paste them into logs):
+1. Use a private editor to set the authorized `epon_mac` and any required `wan_mac` in `/etc/config/hg323dac`. Keep the saved setting at `laser=0` throughout staging.
    ```sh
    uci set hg323dac.pon.mode='epon'
-   uci set hg323dac.pon.epon_mac='xx:xx:xx:xx:xx:xx'
-   uci set hg323dac.pon.wan_mac='yy:yy:yy:yy:yy:yy'
    uci set hg323dac.pon.laser='0'
    uci commit hg323dac
    chmod 0600 /etc/config/hg323dac
@@ -172,15 +170,15 @@ Keep optical TX **OFF** until your fiber line is connected and you have confirme
    Confirm `signal_detect 1`, `rx_sync 1`, `rx_state 0x00000111`, and healthy `gn25l95` DDM.
 3. Only after verifying fiber termination, opt in to TX and start `oamd`:
    ```sh
-   uci set hg323dac.pon.laser='1'
-   uci commit hg323dac
-   /etc/init.d/oamd restart
+   # Leave this test opt-in uncommitted so a reboot returns to laser=0.
+   uci set hg323dac.pon.laser='1' && /etc/init.d/oamd restart
    pon-track
    ```
-   On `wired-router` and `wifi24-router`, configure your ISP's VLAN on `pon0` and PPPoE settings locally via LuCI or `/etc/config/network` (`chmod 0600`), then verify dual-stack routing, `https-dns-proxy`, and `chronyc tracking`.
+   On `wired-router`, `wifi24-router` and `dualband-router`, configure your ISP's VLAN on `pon0` and PPPoE settings locally via LuCI or `/etc/config/network` (`chmod 0600`), then verify dual-stack routing, `https-dns-proxy`, and `chronyc tracking`.
 4. To immediately kill optical TX at any time:
    ```sh
    echo 0 > /sys/kernel/debug/rtl9603d-pon/laser
+   /etc/init.d/oamd stop
    uci set hg323dac.pon.laser='0'
    uci commit hg323dac
    ```
@@ -190,16 +188,16 @@ Keep optical TX **OFF** until your fiber line is connected and you have confirme
 Always keep your original `mtd0`–`mtd3` and stock `k0`/`r0`/`k1`/`r1` dumps off-device.
 
 1. Interrupt boot at `Phoebus#` over serial (`115200 8N1`).
-2. **Do not erase `mtd0` (`boot`)** over U-Boot unless recovering a dead bootloader with an external SPI programmer.
+2. Leave `mtd0`–`mtd3` untouched. Check the current boot slot against the original `printenv` capture. Stop if the saved boot settings would select an unrestored slot.
 3. Restore your saved stock kernel and rootfs partitions via TFTP (`tftpboot 0x83000000 <backup-file>` followed by `nand erase <offset> <size>` and `nand write 0x83000000 <offset> <size>` using the exact partition offsets from your saved stock `mtd list` / `printenv` capture).
-4. Restore your original `sw_active` / `sw_commit` values (typically slot `1` if stock ran from `k1`/`r1`), run `saveenv`, and reboot.
+4. Verify the restored images against the backups before rebooting. Do not run `saveenv` or change the boot environment.
 
 ## 9. Troubleshooting
 
 ### `GN25L95` Table 2 / `PW2` / Cold-Boot DDM Issues
 - Check `dmesg | grep -i gn25l95` after running `/etc/init.d/hg323dac-bosa start`.
 - `init_from_bin` refuses files whose size is not exactly `1024` bytes or where `T2[0xc7]` is `0xff` or lacks `PERSIST_OFF` (`0x03`).
-- **`T2[0xc7] read back ff (b1=...)` or `T2[0xb1] read back ff`:** Table 2 remained locked or the `PW2` password bytes (`buf[0x24d..0x250]`, written to `T2[0xcd..0xd0]`) were rejected. Verify your dump came from the exact unit's `mtd3` (`config`) partition and note that all-`00` calibration `PW2` automatically falls back to `ffffffff`.
+- **`T2[0xc7] read back ff (b1=...)` or `T2[0xb1] read back ff`:** Table 2 remained locked or the `PW2` bytes (`buf[0x24d..0x250]`, written to `T2[0xcd..0xd0]`) were rejected. Verify your dump came from the exact unit's `mtd3` (`config`) partition.
 - **`T2[0xb7] stayed 00 unexpectedly`:** Write/unlock did not latch into Table 2 RAM. Keep `laser=0` and re-check I2C bus wiring / `init_from_bin` status before retrying.
 
 ### `tx_safety` Latch Tripped
@@ -216,7 +214,7 @@ Check `/sys/kernel/debug/rtl9603d-pon/status` (or `epon_status`) for the `ben_cf
 [`hg323dac-maint`](../openwrt-port/target/linux/realtek/base-files/usr/sbin/hg323dac-maint) is installed at `/usr/sbin/hg323dac-maint` and is **inert by default** (never added to cron automatically):
 - `hg323dac-maint pon-health`: Read-only snapshot of UCI `laser`, `ben_cfg:` / `tx_safety:`, `gn25l95` DDM, `oamd -s`, and `pon-track -c`. Never enables TX.
 - `hg323dac-maint ntp-check`: Queries `chronyc tracking`; safely skips when offline/no default route and triggers `burst 4/4` + `makestep` only when out of sync (`> 0.5 s` or `Not synchronised`).
-- `hg323dac-maint reconnect`: Restarts `oamd` / runs `ifup wan` with lockdir and `15..300 s` exponential backoff; strict safe no-op if `hg323dac.pon.laser!=1`, `tx_safety` is tripped, or `epon_mac` is unset.
+- `hg323dac-maint reconnect`: Restarts `oamd` / runs `ifup wan` with lockdir and `15..300 s` exponential backoff; strict safe no-op if `hg323dac.pon.laser!=1`, `tx_safety` is tripped, or `epon_mac` is unset. Leave this helper unscheduled. It expects `state OPERATIONAL` while the bundled daemon reports `state up`, so it can interrupt a healthy session.
 
 ### Related Docs
 - [`PHASE1_BOOT_VERIFIED.md`](PHASE1_BOOT_VERIFIED.md) · [`PHASE3_VERIFIED.md`](PHASE3_VERIFIED.md) · [`PHASE4_VERIFIED.md`](PHASE4_VERIFIED.md) · [`PHASE5_VERIFIED.md`](PHASE5_VERIFIED.md) · [`PHASE5_5_TX_DEBUG.md`](PHASE5_5_TX_DEBUG.md) · [`UBOOT_FINDINGS.md`](UBOOT_FINDINGS.md) · [`../README.md`](../README.md)

@@ -1,6 +1,6 @@
 # Optimization & Audit Backlog — Netlink / V-SOL `HG323DAC` (HW V4.1)
 
-Prioritized, measurable, evidence-backed backlog captured from read-only inspection at `main @ 19c0ca5` (`realtek/rtl960x`, OpenWrt snapshot `b4e9ce138397`, Linux `6.18.68`, `mips_24kc_musl` BE). **No code, config, workflow, or live-hardware changes are made by this document.**
+Prioritized, measurable, evidence-backed backlog from the audit at `19c0ca5`, with Wi-Fi progress through `7508a3b` (`realtek/rtl960x`, OpenWrt snapshot `b4e9ce1`, Linux `6.18.68`, `mips_24kc_musl` BE). **No code, config, workflow, or live-hardware changes are made by this document.**
 
 > **Guardrails:** Keep optical TX strictly OFF by default (`laser=0`, `gpio0-2` high, `gpio0-4` high), never erase/write `mtd0`–`mtd3`, keep `pcie0` disabled in the default DTS until M6 passes, preserve zero OpenSSL / zero Python / zero `fw3` / zero USB / zero VoIP invariants on release editions, and keep unit-specific calibration/firmware blobs outside git.
 
@@ -12,13 +12,13 @@ Prioritized, measurable, evidence-backed backlog captured from read-only inspect
 
 | ID | Area | Summary | Priority | Status | Primary Gate / Metric |
 |---|---|---|---|---|---|
-| `WIFI-01` | 2.4 GHz (`rtl8192fe`) | Cold-start `power_off TX drain timeout (0x05f8=0xeaeaeaea)` | **P1** | Root-cause pinpointed | First `up` after cold boot succeeds, `drain_tmo=0` |
-| `WIFI-05` | 5 GHz (`rtl8812fe`) | `wiphy->n_addresses = 2` for concurrent AP+STA (+ multi-VIF/STA gaps) | **P1** | Audited | `iw phy` shows 2 addrs; AP+STA concurrent up |
+| `WIFI-01` | 2.4 GHz cold start | Skip power-gated reads during reset and TX drain | **P1** | Merged `890c38a` | Three cold boots, first start succeeds each time |
+| `WIFI-05` | 5 GHz channel width and concurrency | Four-segment TXBD, primary channel and TX fallback | **P1** | Merged `1c1ad13`, `0efb173`. AP+STA open | Retest HT40+ and VHT80 against HT20 |
 | `RAM-01` | System RAM | `~63 MiB` `MemAvailable` budget under full dual-band + router stack | **P1** | Pending M6 soak | 15–30 min dual-band + SQM/DoH/`chrony`/LuCI soak |
 | `CPU-01` | SMP / IRQ | 4-VPE IRQ affinity (`eth0` vs `rtl8192fe` vs `rtl8812fe`) | **P1** | `eth0` pinned; Wi-Fi unpinned | `/proc/interrupts` spread across distinct cores |
-| `WIFI-02` | 5 GHz (`rtl8812fe`) | Real `PHYSTS` / RSSI / RX rate reporting (replace `-60` / `rate_idx=0`) | **P2** | Audited | Accurate `signal` dBm and MCS/BW in `iw station dump` |
-| `WIFI-03` | 5 GHz (`rtl8812fe`) | Real TX status ACK reporting (remove unconditional `IEEE80211_TX_STAT_ACK`) | **P2** | Audited | Dead-peer TX no longer reports fake ACKs |
-| `WIFI-04` | 5 GHz (`rtl8812fe`) | `AMPDU` TX/RX aggregation (flag + `.ampdu_action` + `TXDESC` fields) | **P2** | Audited | `iperf3` 5 GHz throughput + BA session active |
+| `WIFI-02` | 5 GHz RX metadata | PHYSTS signal, rate and width | **P2** | Helper merged `6422c56`, integration open | Verify RSSI and RX rates on a client |
+| `WIFI-03` | TX status on both radios | Join ACK workaround and TX rate reporting | **P2** | Merged `1c1ad13`, `0efb173`. Hardware ACKs open | Compare reachable and unreachable peers |
+| `WIFI-04` | TX throughput on both radios | HT rate seed and AMPDU retry on 2.4 GHz | **P2** | Merged `2babc06`. 5 GHz aggregation open | Measure both directions and verify Block Ack |
 | `RAM-02` | 5 GHz (`rtl8812fe`) | Ring sizing (`6x64` TX, `128x3072 B` RX) & zero-copy RX vs throughput | **P2** | Audited | Resident DMA MiB vs `iperf3` Mbps / `RDU` drops |
 | `CPU-02` | 2.4/5 GHz datapath | Migrate `rtl8812fe` `rx_work` to NAPI + `bcn_lock` stall + `INT_MIG` tuning | **P2** | Audited | IRQ/s, softirq %, loaded ping jitter |
 | `CPU-03` | WAN / QoS | Flow offload (`sw`/`hw`) interaction with SQM/CAKE `90/90` | **P2** | Correctly disabled | Raw vs CAKE vs offload Mbps + latency |
@@ -34,34 +34,11 @@ Prioritized, measurable, evidence-backed backlog captured from read-only inspect
 
 ---
 
-## 1. Deep Dive — `rtl8192fe` Cold-Start `0x05f8=0xeaeaeaea` Diagnosis (`WIFI-01`)
+## 1. Cold start on 2.4 GHz (`WIFI-01`)
 
-### Symptom Recorded in [`TASK.md`](../TASK.md) (line 61)
-On the first `up` right after cold boot of the baked `=y` `rtl8192fe` image, `dmesg` logged:
-`power_off TX drain timeout (0x05f8=0xeaeaeaea)` once, then the second `up` initialized cleanly in `<1 s`.
+**Merged in `890c38a`.** The first radio start sometimes hit `power_off TX drain timeout (0x05f8=0xeaeaeaea)`. A power-gated read of `SYS_FUNC_EN` can look like an active MAC. In [rtl8192fe firmware handling](../openwrt-port/package/kernel/rtl8192fe/src/fw.c), `rtl92fe_reset_dirty_hw()` now skips the dirty reset on `0xeaea`. The TX drain helper stops waiting on `0xeaeaeaea` and allows shutdown to finish. All-ones reads and an offline PCIe channel still signal an I/O error.
 
-### Exact Code Path & Root-Cause Evidence
-1. **Call order at cold start (`main.c:228-234`):** [`rtl92fe_start()`](../openwrt-port/package/kernel/rtl8192fe/src/main.c) calls `rtl92fe_reset_dirty_hw(priv)` (`line 228`) **before** `rtl92fe_init_pon(priv, clk_mhz)` (`line 232`). If `rtl92fe_reset_dirty_hw()` returns non-zero, `rtl92fe_start()` aborts immediately via `goto out_unlock` (`line 230`).
-2. **Entry guard misses Realtek's power-gated sentinel `0xeaea` (`fw.c:141-151`):** In [`fw.c`](../openwrt-port/package/kernel/rtl8192fe/src/fw.c), `rtl92fe_reset_dirty_hw()` reads `func_en = rtl_r16(priv, REG_SYS_FUNC_EN)` (`0x0002`), rejects only `func_en == 0xffffu` (`line 142`), and evaluates:
-   - `BIT_FEN_MREGEN` = `BIT(15)` (`0x8000`, [`reg.h:17`](../openwrt-port/package/kernel/rtl8192fe/src/reg.h))
-   - `BIT_FEN_DCORE` = `BIT(11)` (`0x0800`, `reg.h:15`)
-   - `BIT_FEN_CPUEN` = `BIT(10)` (`0x0400`, `reg.h:14`)
-   - If the unpowered chip returns `0xeaea` (`1110_1010_1110_1010b`), **both `BIT_FEN_MREGEN` and `BIT_FEN_DCORE` read as `1`** (`0xeaea & 0x8800 == 0x8800`), so `mac_io_on` evaluates `true` and the driver erroneously treats a power-gated cold chip as "MAC IO already active".
-3. **`REG_CR` cleared right before `rtl92fe_power_off()` (`fw.c:156-162`):** Even if `SYS_FUNC_EN` held a live dirty value rather than `0xeaea`, `fw.c:158` writes `rtl_w8(priv, REG_CR, 0x00)` and toggles `REG_SYS_FUNC_EN + 1` `BIT(0)` (`fw.c:159-160`) before calling `rtl92fe_power_off(priv)` (`fw.c:162`).
-4. **Power-off sentinel gap (`fw.c:67`, `fw.c:93-106`):**
-   - `fw.c:67` checks only `func_en == 0xffffu || pcie_ctrl == 0xffffffffu` (misses `0xeaeau` / `0xeaeaeaeau`).
-   - `fw.c:93-100` polls `pend = rtl_r32(priv, 0x05f8)` up to `200 × 50 us = 10 ms`. Line `97` bails on `pend == 0xffffffffu || pci_channel_offline(priv->pdev)` but **does not recognize `0xeaeaeaeau`** — the same Realtek power-gated/clock-gated bus read sentinel observed on `RTL8812FR` DDMA (`0x1200..0x12ff`) before waking `RSV_CTRL`/`CPU_DMEM_CON` ([`rtl8812fe_hw.c:266`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_hw.c), [5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md)).
-   - Line `103` emits `power_off TX drain timeout (0x05f8=0x%08x)` and line `105` sets `rc = -ETIMEDOUT`.
-5. **Why the second `up` succeeds in `<1 s`:** Despite setting `rc = -ETIMEDOUT`, `rtl92fe_power_off()` **still runs lines `108-129`** (clears `SYS_FUNC_EN` bits, executes `card_disable_flow`, writes `REG_RSV_CTRL = 0x0e`) and then returns `-ETIMEDOUT`. On the second `up`, `SYS_FUNC_EN` no longer matches `mac_io_on` or `BIT_FEN_CPUEN`, so `rtl92fe_reset_dirty_hw()` returns `0` immediately (`fw.c:150-151`) and `rtl92fe_start()` proceeds straight to `rtl92fe_init_pon()` (`main.c:232`).
-
-### Minimal Fix Proposal (Not Applied Yet)
-1. **Confirm live `SYS_FUNC_EN` first (1 boot check):** On the next cold boot before the first `up`, capture the `fw.c:153` log line `MAC IO already active (SYS_FUNC_EN=0x%04x), resetting HW` (plus `REG_CR`/`REG_RSV_CTRL` if convenient) to confirm whether `func_en` itself reads `0xeaea` or a live non-sentinel value.
-2. **Targeted patch in [`fw.c`](../openwrt-port/package/kernel/rtl8192fe/src/fw.c) (~6–10 lines):**
-   - Add sentinel constants `0xeaeau` / `0xeaeaeaeau` strictly for cold-boot / power-gate checks (do **not** conflate with `0xffffu` / `0xffffffffu` PCIe link-down `-EIO`).
-   - In `rtl92fe_reset_dirty_hw()` (`fw.c:147-151`): if `func_en == 0xeaeau`, log once at `pci_info` (power-gated cold chip) and `return 0` so `rtl92fe_init_pon()` wakes the domain cleanly.
-   - In `rtl92fe_power_off()` (`fw.c:94-106`): if `pend == 0xeaeaeaeau` (power-gated/isolated MAC domain), treat TX drain as N/A (break without incrementing `tx_drain_timeout_cnt`, warning, or returning `-ETIMEDOUT`), while still completing the safe disable sequence (`lines 108-129`) and preserving `-EIO` on `0xffffffffu` / `pci_channel_offline()`.
-   - Leave the post-wake `0x05f8` poll sites in [`dma.c:1382-1399`](../openwrt-port/package/kernel/rtl8192fe/src/dma.c) and [`phy.c:326-360,429`](../openwrt-port/package/kernel/rtl8192fe/src/phy.c) untouched unless post-init `0xeaeaeaea` is ever observed.
-3. **Verification metric:** `3/3` consecutive cold power cycles bring `wlan0`/`phy0` up on the **first** attempt with zero `power_off TX drain timeout`, `drain_tmo: 0` in `debugfs`, clean warm `down` -> `up` cycles, and unchanged `-EIO` handling if BAR drops (`0xffffffffu`).
+**Pending on CI image `51759454801`.** Check three consecutive cold power cycles. Require first-attempt `phy0` startup each time, no TX drain timeout in `dmesg` and `drain_tmo=0` in debugfs. Repeat joins after a warm radio restart and a soft reboot.
 
 ---
 
@@ -179,46 +156,55 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 
 ---
 
-## 5. Wi-Fi Driver Feature & Correctness Gaps (`WIFI-01`..`WIFI-05`)
+## 5. Wi-Fi progress and live tests (`WIFI-01`–`WIFI-05`)
 
-> `WIFI-01` is detailed in Section 1 above. Below are `WIFI-02`..`WIFI-05` for [`rtl8812fe_mac80211.c`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_mac80211.c) (and [`rtl8812fe_rx.c`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.c)).
+**Verified on hardware** — On [CI image `51748868730` at `1c1ad13`](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof), both APs started automatically. A phone completed WPA2, DHCP and bidirectional traffic on each HT20 AP (channels 6 and 36). The [width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) showed no TX progress at HT40+ and limited RX at VHT80.
 
-### `WIFI-02` — `rtl8812fe` Real `PHYSTS` / RSSI / RX Rate Reporting
-- **Current gap:**
-  - `B_RCR_ACCEPT_BASE` (`rtl8812fe_mac80211.c:160`) omits `BIT(28)` (`BIT_APP_PHYSTS`), so hardware does not append PHY status blocks.
-  - [`rtl8812fe_rx.c:8-26`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.c) parses only `length`, `drv_info`, `shift`, `crc_error`, and `icv_error` — ignoring `physt` (`dw[0] BIT(26)`), `rx_rate` (`dw[3] & 0x7f`), `c2h` (`dw[2] BIT(28)`), and PHYSTS payload bytes.
-  - `deliver_rx_frame()` (`rtl8812fe_mac80211.c:889-890`) hardcodes `rxs->rate_idx = 0; rxs->signal = -60;`.
-- **Minimal fix path:** Enable `BIT_APP_PHYSTS` in `R_RCR` (and filter `C2H` packets so FW events aren't delivered as 802.11 frames), extend `rtl8812fe_rx_completion` with `physt`, `rx_rate`, `c2h`, and `phy_info` pointer (mirroring [`rtl8192fe/src/dma.c:1033-1140`](../openwrt-port/package/kernel/rtl8192fe/src/dma.c)), and decode **8812F/Jaguar2-specific** PHYSTS RSSI/BW/MCS/LDPC/STBC from GPLv2 PHYDM reference (do not copy 8192F N-series page 0/1 blindly without verifying 8812F layout!).
-- **Metric:** Passive scan and `iw dev <if> station dump` show distance-dependent RSSI (`dBm`), true `VHT-MCS`/`HT-MCS` + `40`/`80 MHz` RX rates, and zero bogus `C2H` frames.
+**Pending on hardware** — Use the `dualband-router` image from CI `51759454801` for the cold-start checks in Section 1, join regressions, width comparison and throughput tests below. Record results separately from the earlier HT20 test. Features marked open still need implementation.
 
-### `WIFI-03` — `rtl8812fe` Real TX Status ACK Reporting
-- **Current gap:** `reclaim_tx_ring()` (`rtl8812fe_mac80211.c:855-857`) unconditionally sets `info->flags |= IEEE80211_TX_STAT_ACK;` for **every** DMA-reclaimed frame. DMA ring advancement proves only FIFO submission, not an over-the-air peer ACK — this misleads `mac80211` Minstrel rate control, masks dead clients, and misreports retries.
-- **Minimal fix path (2 steps):**
-  1. Match [`rtl8192fe/src/dma.c:21-49,1007-1018`](../openwrt-port/package/kernel/rtl8192fe/src/dma.c): stop forging `IEEE80211_TX_STAT_ACK` by default (use `ieee80211_free_txskb()` or clear ACK flag), gating any join-handshake A/B workaround behind a default-off module param with a `debugfs` counter.
-  2. Wire real per-frame TX report (`CCX`/`TX_RPT` via `C2H` on `rtl8812Ffw.bin` `v3.6` — verify FW support first) carrying true ACK/fail, retry count, and final rate into `ieee80211_tx_status_irqsafe()` / `ieee80211_tx_status_ext()`.
-- **Metric:** Unreachable peer TX shows `tx failed` / no synthetic ACK; reachable peer shows realistic retry/rate adaptation in `station dump`.
+### `WIFI-02` — 5 GHz RX metadata
 
-### `WIFI-04` — `rtl8812fe` `AMPDU` Aggregation
-- **Current gap:** `init_band_5g()` (`rtl8812fe_mac80211.c:1798-1807`) already advertises `ht_cap.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K` and VHT `MAX_A_MPDU_LENGTH_EXPONENT_SHIFT = 3`, **yet**:
-  - `r8812f_setup_wiphy()` (`lines 1829-1831`) never calls `ieee80211_hw_set(hw, AMPDU_AGGREGATION)`.
-  - `r8812f_ops` (`lines 1644-1664`) omits `.ampdu_action`.
-  - `r8812f_tx()` (`lines 1068-1074`) never sets `AGG_EN`, `AMPDU_DENSITY`, or `MAX_AGG_NUM` in `TXDESC` `dw[2]`/`dw[3]`, and omits `macid` in `dw[1]` (`line 1072`).
-- **Prerequisite:** Replace hardcoded `rsta->macid = 1U` (`line 1578`) with a `macid` bitmap (matching `rtl8192fe/src/main.c:704-738`) so multi-STA Block-Ack sessions don't collide.
-- **Minimal fix path:** Mirror `rtl92fe_ampdu_action()` (`main.c:767-828`) and `TXDESC` aggregate fields (`dma.c:748-753,813-824`), adjusting `dw[2]`/`dw[3]` offsets and `REG_AMPDU_MAX_TIME`/`REG_AMPDU_MAX_LENGTH`/`REG_MAX_AGGR_NUM` against `8812F` V1 HALMAC definitions.
-- **Metric:** `ADDBA` succeeds in `iw station dump` / packet capture and single-stream 5 GHz TCP `iperf3` jumps substantially over non-aggregated baseline (while keeping TX stalls and `bcn_err` at `0`).
+- **Merged** — `6422c56` added [`rtl8812fe_rx_meta()`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.c). It bounds-checks the RX descriptor and buffer, extracts rate and width, and returns optional Jaguar3 PHYSTS RSSI with a validity flag.
+- **Open** — Enable PHYSTS delivery, filter firmware events and connect the helper to [mac80211 RX delivery](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_mac80211.c). The fixed `-60 dBm` and `rate_idx=0` values cannot establish link quality. After integration, check that signal changes with distance and that MCS and width match the received traffic.
 
-### `WIFI-05` — `rtl8812fe` `wiphy->n_addresses = 2` (Concurrent AP+STA) + Related Multi-VIF Gaps
-- **Current gap:**
-  - `r8812f_combs` (`rtl8812fe_mac80211.c:315-324`) declares `max_interfaces = 2` (`1 AP + 1 STA`), and `r8812f_add_interface()` (`lines 1421-1427`) maps `AP -> port 0` (`R_MACID`) and `STA -> port 1` (`R_MACID1`).
-  - **Missing:** `r8812f_setup_wiphy()` (`lines 1812-1827`) only calls `SET_IEEE80211_PERM_ADDR(hw, p->mac_addr)` (single `mac_addr[ETH_ALEN]` at `line 244`) and never sets `hw->wiphy->n_addresses = R8812F_MAX_VIFS;` or `hw->wiphy->addresses`.
-- **Related multi-VIF / parity gaps spotted in the same read-only audit of `rtl8812fe_mac80211.c`:**
-  1. `r8812f_sta_add()` (`line 1578`) hardcodes `rsta->macid = 1U` (single-client collision if `>1` STA associates).
-  2. `r8812f_tx()` (`line 1072`) writes `qsel << 8` to `dw[1]` without `macid` (`dw[1][6:0]`).
-  3. `r8812f_get_tsf()` / `set_tsf()` / `reset_tsf()` (`lines 1606-1642`) ignore `vif` and touch port 0 `R_TSFTR` only (no `R_TSFTR1` for port 1).
-  4. `r8812f_conf_tx()` (`lines 1594-1604`) is a no-op stub (no EDCA register programming).
-  5. `r8812f_add_interface()` (`line 1405`) rejects `AP_VLAN` (`-EOPNOTSUPP`), and `debugfs` telemetry is absent ([5 GHz Setup](WIFI5_SETUP.md)).
-- **Minimal fix path for `WIFI-05`:** Change `p->mac_addr[ETH_ALEN]` to `p->mac_addrs[R8812F_MAX_VIFS][ETH_ALEN] __aligned(2)`, derive `mac_addrs[1]` locally (`|= 0x02`, `^= 0x01`), and set `hw->wiphy->n_addresses = R8812F_MAX_VIFS; hw->wiphy->addresses = (struct mac_address *)p->mac_addrs;` mirroring [`rtl8192fe/src/main.c:1038-1048,1123-1124`](../openwrt-port/package/kernel/rtl8192fe/src/main.c). Follow up with the `macid` bitmap, per-VIF TSF, and `MBIDCAM` / `BIT_ENMBID` checks before claiming concurrent AP+STA support.
-- **Metric:** `iw phy phy1 info` reports 2 available MAC addresses; bringing up AP (`port 0`) + STA (`port 1`) simultaneously on one channel works with distinct BSSID/MAC addresses and zero `cfg80211` warnings.
+### `WIFI-03` — TX status and join ACKs
+
+- **Merged** — `1c1ad13` enabled `bench_mgmt_ack_on_reclaim` by default on `rtl8192fe` for successful Open System authentication and association responses only. On `rtl8812fe`, `0efb173` updates the reported TX rate but still sets the ACK flag on DMA reclaim.
+- **Open** — Both drivers need per-frame hardware reports for ACK, retries and final rate. Repeat joins on both bands. After implementing feedback, verify that an unreachable peer generates failures. DMA completion alone cannot establish over-the-air delivery.
+
+### `WIFI-04` — HT rates and AMPDU
+
+- **Merged** — `2babc06` sets `data_ht_seed_mcs=7` on `rtl8192fe`. When bulk HT traffic starts at MCS 0, the driver seeds a peer-supported rate up to MCS 7 by default, permits hardware fallback and enables hardware AMPDU retry. Compare downlink throughput and retries at near and far positions. The seed is an initial rate.
+- **Open** — `rtl8812fe` still needs per-station MAC IDs, `AMPDU_AGGREGATION`, `.ampdu_action` and TX descriptor aggregation fields. Verify Block Ack negotiation in a capture and compare throughput and stalls against the unaggregated baseline.
+
+### `WIFI-05` — 5 GHz channel width and AP+STA
+
+- **Merged** — `1c1ad13` enabled 4-segment TXBD (`BIT(12)`) and used `cur_pri_ch` for RX frequency. In `0efb173`, `pri_idx_from_chandef()` derives the primary 20/40 MHz indices for `txsc`. MAC bandwidth and `REG_DATA_SC` now agree with TX descriptor DW5 (`DATA_BW` and `DATA_SC`), with hardware TX fallback enabled for data.
+- **Pending live test** — Keep 2.4 GHz at HT20. On channel 36 compare HT20, HT40+ and VHT80 (center channel 42). Check actual widths, repeated joins, DHCP, ping loss, RX/TX progress, beacon errors and sustained throughput. Return to HT20 on regression.
+- **Open** — Concurrent AP+STA on one radio still needs two distinct addresses (`wiphy->addresses`, `wiphy->n_addresses = 2`), per-peer MAC IDs in TX descriptors and per-port TSF handling. Check EDCA programming and address filtering. Verify both interfaces pass traffic together on one channel without cfg80211 warnings. The two-radio AP test exercises a different configuration.
+
+### Dual-band `iperf3` test
+
+Keep `laser=0`. On one wired LAN host, run two independent servers in separate terminals. Set `WIRED_HOST` locally on each Wi-Fi client to that host's LAN address.
+
+```sh
+iperf3 -s -p 5201
+iperf3 -s -p 5202
+```
+
+Start with HT20 on both bands. Run the 2.4 GHz pair first, then the 5 GHz pair. For simultaneous load, run the first command of each pair together on separate clients, then both reverse commands together.
+
+```sh
+# 2.4 GHz client
+iperf3 -c "$WIRED_HOST" -p 5201 -t 30
+iperf3 -c "$WIRED_HOST" -p 5201 -t 30 -R
+
+# 5 GHz client
+iperf3 -c "$WIRED_HOST" -p 5202 -t 30
+iperf3 -c "$WIRED_HOST" -p 5202 -t 30 -R
+```
+
+Record per-band upload and download Mbps, combined Mbps under simultaneous load, retransmissions and actual width from `iw dev`. Repeat the 5 GHz comparison at each test width. For the HT20 soak use `-t 900` on both clients, recording `MemAvailable`, temperature, disconnects and beacon errors before and after.
 
 ---
 

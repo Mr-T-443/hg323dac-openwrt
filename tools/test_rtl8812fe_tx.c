@@ -393,6 +393,71 @@ static TEST_NOINLINE void test_h2c_encode(void)
 	CHECK(rtl8812fe_h2c_encode_txrpt_req(&treq, pkt) == RTL8812FE_H2C_ERR_RANGE);
 }
 
+static TEST_NOINLINE void test_h2c_ra_helpers(void)
+{
+	u8 pkt[RTL8812FE_H2C_PKT_LEN];
+	u16 box_reg = 0U;
+	u16 ext_reg = 0U;
+	struct rtl8812fe_h2c_ra_params vht80 = {
+		.macid = 2U, .bw = RTL8812FE_BW_80MHZ,
+		.is_vht = true, .is_ht = true, .nss = 2U, .max_mcs = 9U,
+		.sgi = true, .ldpc = true, .stbc = false,
+	};
+	static const struct rtl8812fe_h2c_ra_params vht20 = {
+		.macid = 3U, .bw = RTL8812FE_BW_20MHZ,
+		.is_vht = true, .is_ht = true, .nss = 1U, .max_mcs = 9U,
+	};
+	static const struct rtl8812fe_h2c_ra_params ht40 = {
+		.macid = 4U, .bw = RTL8812FE_BW_40MHZ,
+		.is_vht = false, .is_ht = true, .nss = 2U, .max_mcs = 15U,
+		.sgi = true,
+	};
+	static const struct rtl8812fe_h2c_ra_params ofdm = {
+		.macid = 5U, .bw = RTL8812FE_BW_20MHZ,
+		.is_vht = false, .is_ht = false, .nss = 1U, .max_mcs = 7U,
+	};
+
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht80, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_MACID_CFG && pkt[1] == 2U);
+	CHECK(pkt[2] == RTL8812FE_RAID_VHT_2SS);
+	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_SGI_BIT |
+			 RTL8812FE_MACID_CFG_LDPC_BIT));
+	CHECK(rtl8812fe_get32(pkt + 4) == 0xfffffff0U);
+
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht20, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[2] == RTL8812FE_RAID_VHT_1SS);
+	CHECK(((rtl8812fe_get32(pkt + 4) >> RTL8812FE_RMASK_VHT_1SS_SHIFT) & 0x3ffU) == 0x1ffU);
+
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&ht40, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[2] == RTL8812FE_RAID_HT_2SS);
+	CHECK(pkt[3] == (RTL8812FE_BW_40MHZ | RTL8812FE_MACID_CFG_SGI_BIT));
+	CHECK(rtl8812fe_get32(pkt + 4) == (RTL8812FE_RMASK_OFDM_ALL |
+					   RTL8812FE_RMASK_HT_1SS_ALL |
+					   RTL8812FE_RMASK_HT_2SS_ALL));
+
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&ofdm, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[2] == RTL8812FE_RAID_OFDM);
+	CHECK(rtl8812fe_get32(pkt + 4) == RTL8812FE_RMASK_OFDM_ALL);
+
+	CHECK(rtl8812fe_h2c_build_ra_pkt(NULL, pkt) == RTL8812FE_H2C_ERR_ARG);
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht80, NULL) == RTL8812FE_H2C_ERR_ARG);
+	vht80.nss = 0U;
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht80, pkt) == RTL8812FE_H2C_ERR_RANGE);
+	vht80.nss = 2U;
+	vht80.bw = 3U;
+	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht80, pkt) == RTL8812FE_H2C_ERR_RANGE);
+
+	for (u8 slot = 0U; slot < RTL8812FE_H2C_MAX_HMEBOX; slot++) {
+		CHECK(rtl8812fe_h2c_box_regs(slot, &box_reg, &ext_reg) == RTL8812FE_H2C_OK);
+		CHECK(box_reg == (u16)(RTL8812FE_REG_HMEBOX0 + (u16)slot * 4U));
+		CHECK(ext_reg == (u16)(RTL8812FE_REG_HMEBOX0_EX + (u16)slot * 4U));
+	}
+	CHECK(rtl8812fe_h2c_box_regs(RTL8812FE_H2C_MAX_HMEBOX, &box_reg, &ext_reg) ==
+	      RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_box_regs(0U, NULL, &ext_reg) == RTL8812FE_H2C_ERR_ARG);
+	CHECK(rtl8812fe_h2c_box_regs(0U, &box_reg, NULL) == RTL8812FE_H2C_ERR_ARG);
+}
+
 static TEST_NOINLINE void test_c2h_decode(void)
 {
 	u8 c2h[RTL8812FE_C2H_CCX_RPT_LEN];
@@ -480,6 +545,7 @@ int main(void)
 	test_data_dw345_modes();
 	test_h2c_raid_and_mask();
 	test_h2c_encode();
+	test_h2c_ra_helpers();
 	test_c2h_decode();
 	test_fuzz();
 	printf("rtl8812fe_tx: all tests + H2C/C2H + %u fuzz iterations passed\n", FUZZ_ITERS);

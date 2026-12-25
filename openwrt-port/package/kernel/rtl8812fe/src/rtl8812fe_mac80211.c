@@ -4,6 +4,7 @@
  * Hardware sequences derived from Realtek GP3000 GPLv2 HALMAC/PHYDM sources
  * and verified on HG323DAC v4.1 silicon (M2 FW load, M3.4 RX, M4h MGQ TX).
  */
+#include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -23,6 +24,7 @@
 #include <net/mac80211.h>
 
 #include "rtl8812fe_debugfs.h"
+#include "rtl8812fe_h2c.h"
 #include "rtl8812fe_hw.h"
 #include "rtl8812fe_proto.h"
 #include "rtl8812fe_rx.h"
@@ -196,10 +198,17 @@
 #define R8812F_DW4_RTS_FB_MASK		(0x0fU << 13)
 #define R8812F_DW4_DATA_FB_MAX		(0x1fU << 8)
 #define R8812F_DW4_RTS_FB_MAX		(0x0fU << 13)
+#define R8812F_H2C_POLL_MAX		50U
+#define R8812F_H2C_POLL_US		10U
 
 static int vht_max_mcs = -1;
 module_param(vht_max_mcs, int, 0644);
 MODULE_PARM_DESC(vht_max_mcs, "Cap TX VHT MCS index (-1=unchanged, 0..9=max MCS)");
+
+static bool h2c_ra_enable;
+module_param(h2c_ra_enable, bool, 0644);
+MODULE_PARM_DESC(h2c_ra_enable,
+		 "Send H2C MACID_CFG RA mask on STA assoc (default 0, bench only)");
 
 enum r8812f_qid {
 	Q_MGNT = 0,
@@ -270,6 +279,9 @@ struct r8812f_priv {
 	struct mutex conf_lock;
 	spinlock_t himr_lock;
 	spinlock_t bcn_lock;
+	spinlock_t h2c_lock;
+	u8 h2c_box_idx;
+	DECLARE_BITMAP(macid_map, RTL8812FE_H2C_MAX_MACID + 1U);
 	struct net_device *napi_dev;
 	struct napi_struct napi;
 	struct work_struct bcn_work;
@@ -297,6 +309,8 @@ struct r8812f_priv {
 	unsigned long ampdu_active_cnt;
 	unsigned long bcn_ok_cnt;
 	unsigned long bcn_err_cnt;
+	unsigned long h2c_tx_ok_cnt;
+	unsigned long h2c_tx_err_cnt;
 	u32 last_bcn_dw4;
 	u32 last_bcn_dw5;
 	u32 last_mgmt_dw4;
@@ -1917,26 +1931,225 @@ static void r8812f_configure_filter(struct ieee80211_hw *hw, unsigned int change
 	mutex_unlock(&p->conf_lock);
 }
 
-static int r8812f_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+static u8 vht_mcs_from_code(u16 code)
+{
+	if (code == 2U)
+		return 9U;
+	if (code == 1U)
+		return 8U;
+	return 7U;
+}
+
+static u8 sta_vht_max_mcs(const struct ieee80211_sta *sta, u8 nss)
+{
+	u16 map = le16_to_cpu(sta->deflink.vht_cap.vht_mcs.rx_mcs_map);
+	u16 code = (u16)((map >> ((nss - 1U) * 2U)) & 0x03U);
+	int cap = READ_ONCE(vht_max_mcs);
+	u8 max_mcs;
+
+	if (code == 3U && nss > 1U)
+		code = map & 0x03U;
+	max_mcs = vht_mcs_from_code(code);
+	if (cap >= 0 && cap <= 9 && max_mcs > (u8)cap)
+		max_mcs = (u8)cap;
+	return max_mcs;
+}
+
+static u8 sta_ra_bw(const struct r8812f_priv *p, const struct ieee80211_sta *sta)
+{
+	u8 ch_bw = hw_bw_from_chan_width(READ_ONCE(p->cur_bw));
+	u8 sta_bw = RTL8812FE_BW_20MHZ;
+
+	if (sta->deflink.bandwidth >= IEEE80211_STA_RX_BW_80)
+		sta_bw = RTL8812FE_BW_80MHZ;
+	else if (sta->deflink.bandwidth == IEEE80211_STA_RX_BW_40)
+		sta_bw = RTL8812FE_BW_40MHZ;
+	return sta_bw > ch_bw ? ch_bw : sta_bw;
+}
+
+static bool sta_ra_sgi(const struct ieee80211_sta *sta, u8 bw)
+{
+	if (bw == RTL8812FE_BW_80MHZ)
+		return !!(sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_SHORT_GI_80);
+	if (bw == RTL8812FE_BW_40MHZ)
+		return !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SGI_40);
+	return !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SGI_20);
+}
+
+static void r8812f_fill_sta_ra_params(const struct r8812f_priv *p,
+				      const struct ieee80211_sta *sta,
+				      u8 macid,
+				      struct rtl8812fe_h2c_ra_params *out)
+{
+	bool is_vht = sta->deflink.vht_cap.vht_supported;
+	bool is_ht = sta->deflink.ht_cap.ht_supported;
+	u8 nss = clamp_t(u8, sta->deflink.rx_nss ? sta->deflink.rx_nss : 1U, 1U, 2U);
+	u8 bw = sta_ra_bw(p, sta);
+	u8 max_mcs = 7U;
+	bool ldpc = false;
+	bool stbc = false;
+
+	if (is_vht) {
+		max_mcs = sta_vht_max_mcs(sta, nss);
+		ldpc = !!(sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_RXLDPC);
+		stbc = !!(sta->deflink.vht_cap.cap & IEEE80211_VHT_CAP_RXSTBC_MASK);
+	} else if (is_ht) {
+		if (nss >= 2U && sta->deflink.ht_cap.mcs.rx_mask[1])
+			max_mcs = 15U;
+		ldpc = !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_LDPC_CODING);
+		stbc = !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_RX_STBC);
+	}
+	*out = (struct rtl8812fe_h2c_ra_params){
+		.macid = macid,
+		.bw = bw,
+		.is_vht = is_vht,
+		.is_ht = is_ht,
+		.nss = nss,
+		.max_mcs = max_mcs,
+		.sgi = (is_ht || is_vht) ? sta_ra_sgi(sta, bw) : false,
+		.ldpc = ldpc,
+		.stbc = stbc,
+	};
+}
+
+static int r8812f_h2c_wait_slot(const struct r8812f_priv *p, u8 slot)
+{
+	u8 mask = (u8)BIT(slot);
+	u32 i;
+
+	for (i = 0; i < R8812F_H2C_POLL_MAX; i++) {
+		u8 busy = ioread8(p->mmio + RTL8812FE_REG_HMETFR);
+
+		if (busy == 0xffU)
+			return -EIO;
+		if (!(busy & mask))
+			return 0;
+		udelay(R8812F_H2C_POLL_US);
+	}
+	return -ETIMEDOUT;
+}
+
+static int r8812f_h2c_write_locked(struct r8812f_priv *p,
+				   const u8 pkt[RTL8812FE_H2C_PKT_LEN],
+				   u8 *slot_out)
+{
+	u16 box_reg, ext_reg;
+	u8 slot;
+	int rc;
+
+	if (!READ_ONCE(p->started) || !READ_ONCE(p->fw_ready))
+		return -ENODEV;
+	slot = p->h2c_box_idx & (RTL8812FE_H2C_MAX_HMEBOX - 1U);
+	*slot_out = slot;
+	if (rtl8812fe_h2c_box_regs(slot, &box_reg, &ext_reg) != RTL8812FE_H2C_OK)
+		return -EINVAL;
+	rc = r8812f_h2c_wait_slot(p, slot);
+	if (rc)
+		return rc;
+	/* Write extended word (bytes 4..7) first; base word triggers FW. */
+	iowrite32(rtl8812fe_get32(pkt + 4), p->mmio + ext_reg);
+	wmb();
+	iowrite32(rtl8812fe_get32(pkt), p->mmio + box_reg);
+	p->h2c_box_idx = (u8)((slot + 1U) & (RTL8812FE_H2C_MAX_HMEBOX - 1U));
+	return 0;
+}
+
+static int r8812f_h2c_send_pkt(struct r8812f_priv *p,
+			       const u8 pkt[RTL8812FE_H2C_PKT_LEN])
+{
+	unsigned long flags;
+	u8 slot = 0U;
+	int rc;
+
+	spin_lock_irqsave(&p->h2c_lock, flags);
+	rc = r8812f_h2c_write_locked(p, pkt, &slot);
+	if (rc)
+		p->h2c_tx_err_cnt++;
+	else
+		p->h2c_tx_ok_cnt++;
+	spin_unlock_irqrestore(&p->h2c_lock, flags);
+	if (rc)
+		dev_warn_ratelimited(&p->pdev->dev,
+				     "H2C cmd 0x%02x slot %u failed: %d\n",
+				     pkt[0], slot, rc);
+	return rc;
+}
+
+static int r8812f_h2c_send_sta_ra(struct r8812f_priv *p,
+				  const struct ieee80211_sta *sta)
+{
+	const struct r8812f_sta *rsta = (const struct r8812f_sta *)sta->drv_priv;
+	struct rtl8812fe_h2c_ra_params params;
+	u8 pkt[RTL8812FE_H2C_PKT_LEN];
+	enum rtl8812fe_h2c_status st;
+
+	if (!rsta->valid || rsta->macid > RTL8812FE_H2C_MAX_MACID)
+		return -EINVAL;
+	r8812f_fill_sta_ra_params(p, sta, rsta->macid, &params);
+	st = rtl8812fe_h2c_build_ra_pkt(&params, pkt);
+	if (st != RTL8812FE_H2C_OK) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&p->h2c_lock, flags);
+		p->h2c_tx_err_cnt++;
+		spin_unlock_irqrestore(&p->h2c_lock, flags);
+		dev_warn_ratelimited(&p->pdev->dev,
+				     "H2C RA build failed macid=%u st=%d\n",
+				     rsta->macid, st);
+		return -EINVAL;
+	}
+	return r8812f_h2c_send_pkt(p, pkt);
+}
+
+static int r8812f_sta_add(const struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			  struct ieee80211_sta *sta)
 {
+	struct r8812f_priv *p = hw->priv;
 	struct r8812f_sta *rsta = (struct r8812f_sta *)sta->drv_priv;
+	unsigned long id;
 
-	(void)hw;
 	(void)vif;
-	rsta->macid = 1U;
+	mutex_lock(&p->conf_lock);
+	id = find_next_zero_bit(p->macid_map, RTL8812FE_H2C_MAX_MACID + 1U, 1U);
+	if (id > RTL8812FE_H2C_MAX_MACID) {
+		mutex_unlock(&p->conf_lock);
+		return -ENOSPC;
+	}
+	set_bit(id, p->macid_map);
+	mutex_unlock(&p->conf_lock);
+	rsta->macid = (u8)id;
 	rsta->valid = true;
 	return 0;
 }
 
-static int r8812f_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+static int r8812f_sta_remove(const struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			     struct ieee80211_sta *sta)
 {
+	struct r8812f_priv *p = hw->priv;
 	struct r8812f_sta *rsta = (struct r8812f_sta *)sta->drv_priv;
 
-	(void)hw;
 	(void)vif;
+	mutex_lock(&p->conf_lock);
+	if (rsta->valid && rsta->macid && rsta->macid <= RTL8812FE_H2C_MAX_MACID)
+		clear_bit(rsta->macid, p->macid_map);
+	mutex_unlock(&p->conf_lock);
 	rsta->valid = false;
+	rsta->macid = 0U;
+	return 0;
+}
+
+static int r8812f_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			    struct ieee80211_sta *sta,
+			    enum ieee80211_sta_state old_state,
+			    enum ieee80211_sta_state new_state)
+{
+	if (old_state == IEEE80211_STA_NOTEXIST && new_state == IEEE80211_STA_NONE)
+		return r8812f_sta_add(hw, vif, sta);
+	if (old_state == IEEE80211_STA_NONE && new_state == IEEE80211_STA_NOTEXIST)
+		return r8812f_sta_remove(hw, vif, sta);
+	if (old_state == IEEE80211_STA_AUTH && new_state == IEEE80211_STA_ASSOC &&
+	    READ_ONCE(h2c_ra_enable))
+		(void)r8812f_h2c_send_sta_ra(hw->priv, sta);
 	return 0;
 }
 
@@ -2069,8 +2282,7 @@ static const struct ieee80211_ops r8812f_ops = {
 	.config = r8812f_config,
 	.bss_info_changed = r8812f_bss_info_changed,
 	.configure_filter = r8812f_configure_filter,
-	.sta_add = r8812f_sta_add,
-	.sta_remove = r8812f_sta_remove,
+	.sta_state = r8812f_sta_state,
 	.conf_tx = r8812f_conf_tx,
 	.ampdu_action = r8812f_ampdu_action,
 	.add_chanctx = ieee80211_emulate_add_chanctx,
@@ -2281,6 +2493,9 @@ static void r8812f_dbg_snapshot(void *ctx, struct rtl8812fe_dbg_snapshot *snap)
 	snap->ampdu_active = READ_ONCE(p->ampdu_active_cnt);
 	snap->bcn_ok = READ_ONCE(p->bcn_ok_cnt);
 	snap->bcn_err = READ_ONCE(p->bcn_err_cnt);
+	snap->h2c_ra_enable = READ_ONCE(h2c_ra_enable);
+	snap->h2c_tx_ok = READ_ONCE(p->h2c_tx_ok_cnt);
+	snap->h2c_tx_err = READ_ONCE(p->h2c_tx_err_cnt);
 	snap->last_bcn_dw4 = READ_ONCE(p->last_bcn_dw4);
 	snap->last_bcn_dw5 = READ_ONCE(p->last_bcn_dw5);
 	snap->last_mgmt_dw4 = READ_ONCE(p->last_mgmt_dw4);
@@ -2354,6 +2569,8 @@ static int r8812f_init_hal_and_txpage(struct r8812f_priv *p)
 	mutex_init(&p->conf_lock);
 	spin_lock_init(&p->himr_lock);
 	spin_lock_init(&p->bcn_lock);
+	spin_lock_init(&p->h2c_lock);
+	set_bit(0, p->macid_map);
 	for (q = 0; q < R8812F_NUM_TXQ; q++)
 		spin_lock_init(&p->txq[q].lock);
 	if (r8812f_napi_init(p))

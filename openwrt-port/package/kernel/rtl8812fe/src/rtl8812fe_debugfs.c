@@ -35,6 +35,9 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "ampdu_active: %lu\n", snap.ampdu_active);
 	seq_printf(s, "bcn_ok: %lu\n", snap.bcn_ok);
 	seq_printf(s, "bcn_err: %lu\n", snap.bcn_err);
+	seq_printf(s, "h2c_ra_enable: %u\n", (unsigned int)snap.h2c_ra_enable);
+	seq_printf(s, "h2c_tx_ok: %lu\n", snap.h2c_tx_ok);
+	seq_printf(s, "h2c_tx_err: %lu\n", snap.h2c_tx_err);
 	seq_printf(s, "last_bcn_dw4: 0x%08x\n", snap.last_bcn_dw4);
 	seq_printf(s, "last_bcn_dw5: 0x%08x\n", snap.last_bcn_dw5);
 	seq_printf(s, "last_mgmt_dw4: 0x%08x\n", snap.last_mgmt_dw4);

@@ -7,7 +7,7 @@
 ## 1. Before plugging in the fiber
 
 - [ ] Keep the known-good `DG-GR6011` and its power supply ready at the patch panel. Agree on an outage limit before moving the drop. Keep the old unit serving the line until the swap.
-- [ ] Back up `/etc/config/`, the [optical calibration](INSTALLATION.md#6-step-3--stage-local-gn25l95-calibration-rtkbosa_kbin) and the private radio files off-device. Confirm the unit's 1024-byte `rtkbosa_k.bin` loaded cleanly. Disable any locally scheduled reconnect jobs for the test.
+- [ ] Back up `/etc/config/`, the [optical calibration](INSTALLATION.md#6-step-3-stage-local-gn25l95-calibration-rtkbosa_kbin) and the private radio files off-device. Confirm the unit's 1024-byte `rtkbosa_k.bin` loaded cleanly. Disable any locally scheduled reconnect jobs for the test.
 - [ ] Stage the authorized EPON identity and any distinct WAN identity privately in `/etc/config/hg323dac` with `mode=epon` and committed `laser=0`. Stage BSNL PPPoE on VLAN 202 (`pon0.202`) and DHCPv6 prefix delegation on `wan6` (`@wan`) in `/etc/config/network`. Protect both files with mode `0600`. Keep `pon0` out of the LAN bridge.
 - [ ] Run this block on the router before moving it and **again upstairs after the last boot**, with the HG323DAC fiber port empty. Stopping `oamd` alone does not guarantee TX is off.
 

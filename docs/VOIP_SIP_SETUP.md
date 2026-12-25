@@ -4,7 +4,7 @@
 >
 > All examples use **generic placeholders only** (`<sip-domain>`, `<voip-vlan-id>`, `<sip-user>`, `<sip-password>`). Never commit real ISP VoIP IPs, SIP domains, auth IDs, passwords, LOIDs, Wi-Fi PSKs, or MAC addresses to git.
 
-Related docs: [`INSTALLATION.md`](INSTALLATION.md#1-release-editions) · [`LIVE_FTTH_CHECKLIST.md`](LIVE_FTTH_CHECKLIST.md#4-check-services-and-load) · [`WIFI24_SETUP.md`](WIFI24_SETUP.md#1-what-hg323dac-wifi24-routerconfig-includes) · [`WIFI5_SETUP.md`](WIFI5_SETUP.md#1-profile--dts-staging-hg323dac-dualband-routerconfig) · [`OPTIMIZATION_BACKLOG.md`](OPTIMIZATION_BACKLOG.md#cpu-03--flow-offload-interaction-with-sqmcake) · [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred--execute-only-after-live-pppoe) · [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)
+Related docs: [`INSTALLATION.md`](INSTALLATION.md#1-release-editions) · [`LIVE_FTTH_CHECKLIST.md`](LIVE_FTTH_CHECKLIST.md#4-check-services-and-load) · [`WIFI24_SETUP.md`](WIFI24_SETUP.md#1-what-hg323dac-wifi24-routerconfig-includes) · [`WIFI5_SETUP.md`](WIFI5_SETUP.md#1-profile-dts-staging-hg323dac-dualband-routerconfig) · [`OPTIMIZATION_BACKLOG.md`](OPTIMIZATION_BACKLOG.md#cpu-03-flow-offload-interaction-with-sqmcake) · [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred-execute-only-after-live-pppoe) · [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)
 
 ---
 
@@ -219,7 +219,7 @@ Use `--dscp-sip cs3` if your PBX/ISP expects `CS3` (`24`) instead of `AF41` (`34
 
 ## 6. Future Phase 8 FXS Coexistence (`IC12` `SLLU4` + `baresip`)
 
-When Phase 8 FXS bring-up is eventually authorized (see [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred--execute-only-after-live-pppoe) and [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)), an onboard `baresip` + `baresip-mod-rtkfxs` process (`libmbedtls21`, `~1.9 MiB` RSS) slots cleanly into the exact same model without reworking QoS, VLANs, or firewall zones:
+When Phase 8 FXS bring-up is eventually authorized (see [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred-execute-only-after-live-pppoe) and [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)), an onboard `baresip` + `baresip-mod-rtkfxs` process (`libmbedtls21`, `~1.9 MiB` RSS) slots cleanly into the exact same model without reworking QoS, VLANs, or firewall zones:
 
 - **Packet path:** Locally originated `baresip` SIP/RTP traverses `output` -> **`postrouting_mangle`** -> `pppoe-wan` (or `pon0.<voip-vlan-id>`), so the existing `hg323dac_voip_qos` `postrouting_mangle` rules mark onboard FXS egress automatically (just match `baresip`'s configured RTP range and SIP port).
 - **Return traffic:** Replies arrive on `pppoe-wan` (or `pon0.<voip-vlan-id>`) -> `prerouting_mangle` -> `input` (accepted by `conntrack` established/related without opening any unsolicited WAN port `5060`).

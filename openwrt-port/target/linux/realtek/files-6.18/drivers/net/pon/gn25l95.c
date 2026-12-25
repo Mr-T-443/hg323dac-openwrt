@@ -1272,9 +1272,23 @@ struct gn25l95_t2_rb {
 	u8 d1;
 };
 
+static const u8 gn25l95_zero_pw[4] = { 0x00, 0x00, 0x00, 0x00 };
+
 static bool gn25l95_pw_is_uniform(const u8 pw[4], u8 val)
 {
 	return pw[0] == val && pw[1] == val && pw[2] == val && pw[3] == val;
+}
+
+static int gn25l95_try_pw(struct gn25l95 *gn, const u8 pw[4], u8 *c7)
+{
+	int err;
+
+	err = gn25l95_write_pw(gn, pw);
+	if (!err)
+		err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02);
+	if (!err)
+		err = gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, c7);
+	return err;
 }
 
 static int gn25l95_unlock_pw2(struct gn25l95 *gn, const u8 *buf,
@@ -1283,16 +1297,40 @@ static int gn25l95_unlock_pw2(struct gn25l95 *gn, const u8 *buf,
 	const u8 *pw2 = &buf[GN25L95_BIN_TBL2_PW2];
 	bool all_zero = gn25l95_pw_is_uniform(pw2, 0x00);
 	bool all_ff = gn25l95_pw_is_uniform(pw2, 0xff);
+	u8 c7 = 0xff;
 	int err;
 
 	*non_default = !all_zero && !all_ff;
-	err = gn25l95_write_pw(gn, gn25l95_default_pw);
-	if (!err && all_zero)
+	err = gn25l95_try_pw(gn, gn25l95_default_pw, &c7);
+	if (err)
+		return err;
+	if (c7 != 0xff) {
 		dev_info(&gn->client->dev,
-			 "calibration PW2 is 00000000; using default ffffffff\n");
-	if (!err && *non_default)
-		err = gn25l95_write_pw(gn, pw2);
-	return err;
+			 "table 2 unlocked with default ff (c7=%02x)\n", c7);
+		return 0;
+	}
+	if (*non_default) {
+		err = gn25l95_try_pw(gn, pw2, &c7);
+		if (err)
+			return err;
+		if (c7 != 0xff) {
+			dev_info(&gn->client->dev,
+				 "table 2 unlocked with calibration pw2 (c7=%02x)\n",
+				 c7);
+			return 0;
+		}
+	}
+	err = gn25l95_try_pw(gn, gn25l95_zero_pw, &c7);
+	if (err)
+		return err;
+	if (c7 != 0xff) {
+		dev_info(&gn->client->dev,
+			 "table 2 unlocked with zero pw (c7=%02x)\n", c7);
+		return 0;
+	}
+	dev_warn(&gn->client->dev,
+		 "table 2 stayed locked (c7=ff) after default ff, calibration pw2, and zero pw\n");
+	return -EIO;
 }
 
 static int gn25l95_write_range(struct gn25l95 *gn, u8 page,
@@ -1415,12 +1453,17 @@ static int gn25l95_enable_t1_alarms(struct gn25l95 *gn, const u8 *buf)
 }
 
 /* Safe mode startup (0xa0=0x6a), RTL9603C/9607C 0xbb|=1, restore 0xc4. */
-static int gn25l95_finish_t2(struct gn25l95 *gn, const u8 *buf)
+static int gn25l95_finish_t2(struct gn25l95 *gn, const u8 *buf, bool non_default)
 {
-	u8 val;
+	u8 val, c7;
 	int err;
 
 	err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02);
+	if (!err && non_default) {
+		err = gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, &c7);
+		if (!err && c7 == 0xff)
+			err = gn25l95_try_pw(gn, &buf[GN25L95_BIN_TBL2_PW2], &c7);
+	}
 	if (!err)
 		err = gn25l95_write(gn, GN25L95_A2 + GN25L95_TBL2_SAFE_MODE, 0x6a);
 	if (!err)
@@ -1506,7 +1549,7 @@ static int gn25l95_apply_init_bin(struct gn25l95 *gn, const u8 *buf,
 	if (!err)
 		err = gn25l95_enable_t1_alarms(gn, buf);
 	if (!err)
-		err = gn25l95_finish_t2(gn, buf);
+		err = gn25l95_finish_t2(gn, buf, *non_default);
 	if (!err)
 		err = gn25l95_read_t2_rb(gn, rb);
 	if (!err)

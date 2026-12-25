@@ -198,6 +198,7 @@ Always keep your original `mtd0`–`mtd3` and stock `k0`/`r0`/`k1`/`r1` dumps of
 - Check `dmesg | grep -i gn25l95` after running `/etc/init.d/hg323dac-bosa start`.
 - `init_from_bin` refuses files whose size is not exactly `1024` bytes or where `T2[0xc7]` is `0xff` or lacks `PERSIST_OFF` (`0x03`).
 - **`T2[0xc7] read back ff (b1=...)` or `T2[0xb1] read back ff`:** Table 2 remained locked or the `PW2` bytes (`buf[0x24d..0x250]`, written to `T2[0xcd..0xd0]`) were rejected. Verify your dump came from the exact unit's `mtd3` (`config`) partition.
+- **Cold-boot blank Table 2 quirk:** On a cold power cycle, `GN25L95` Table 2 RAM is blank (`T2[0xcd..0xd0]=00 00 00 00`), so default `0xffffffff` (or `0x00000000`) unlocks Table 2. Overwriting the latch with calibration `PW2` before loading Table 2 re-locks it (`c7=0xff`, `b1=0xff`), causing `init_from_bin` to fail, `hwmon1` DDM to read all zeros, and RX to stay in LOS until unlocked properly.
 - **`T2[0xb7] stayed 00 unexpectedly`:** Write/unlock did not latch into Table 2 RAM. Keep `laser=0` and re-check I2C bus wiring / `init_from_bin` status before retrying.
 
 ### `tx_safety` Latch Tripped

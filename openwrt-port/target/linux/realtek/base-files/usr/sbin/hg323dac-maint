@@ -125,7 +125,7 @@ cmd_pon_health() {
 				echo "oamd=stopped"
 			fi
 		else
-			echo "$oamd_out" | grep -E '^(state|auth|registered|deregistered|los) ' || true
+			printf '%s\n' "$oamd_out" | grep -E '^(state|auth|registered|oam_complete|deregistered|los) ' || true
 		fi
 	fi
 
@@ -189,6 +189,18 @@ wan_is_up() {
 	return 1
 }
 
+oam_status_is_healthy() {
+	[ -x /usr/sbin/oamd ] || return 1
+	oamd_out=$(/usr/sbin/oamd -s 2>/dev/null) || return 1
+	if printf '%s\n' "$oamd_out" | grep -q '^state OPERATIONAL$'; then
+		return 0
+	fi
+	printf '%s\n' "$oamd_out" | grep -q '^state up$' || return 1
+	printf '%s\n' "$oamd_out" | grep -q '^registered 1$' || return 1
+	printf '%s\n' "$oamd_out" | grep -q '^oam_complete 1$' || return 1
+	return 0
+}
+
 cmd_reconnect() {
 	if ! laser_authorized; then
 		log_msg "reconnect: hg323dac.pon.laser!=1; safe no-op"
@@ -206,7 +218,7 @@ cmd_reconnect() {
 
 	acquire_lock || return 0
 	oam_ok=0
-	if [ -x /usr/sbin/oamd ] && /usr/sbin/oamd -s 2>/dev/null | grep -q '^state OPERATIONAL'; then
+	if oam_status_is_healthy; then
 		oam_ok=1
 	fi
 	wan_ok=0
@@ -214,7 +226,7 @@ cmd_reconnect() {
 
 	if [ "$oam_ok" = "1" ] && [ "$wan_ok" = "1" ]; then
 		update_backoff reset
-		log_msg "reconnect: OAM OPERATIONAL and wan UP; nothing to do"
+		log_msg "reconnect: OAM healthy and wan UP; nothing to do"
 		return 0
 	fi
 

@@ -187,7 +187,16 @@ jobs:
           elif command -v ccache >/dev/null 2>&1; then
             ccache -s || true
           fi
-          du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache openwrt/staging_dir/host openwrt/staging_dir/hostpkg openwrt/staging_dir/toolchain-* openwrt/build_dir/host openwrt/build_dir/hostpkg 2>/dev/null || true
+          echo "=== CI-01 sizing telemetry ==="
+          du -sh \
+            openwrt/build_dir/host* \
+            openwrt/build_dir/toolchain* \
+            openwrt/build_dir/target* \
+            openwrt/staging_dir/* \
+            openwrt/dl \
+            openwrt/feeds/packages \
+            openwrt/feeds/luci \
+            openwrt/.ccache 2>/dev/null || true
 
       - name: Verify initramfs image & write summary
         run: |

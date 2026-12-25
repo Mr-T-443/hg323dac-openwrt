@@ -83,7 +83,7 @@ Settings: `CCACHE_MAXSIZE=5G`, `CCACHE_COMPRESS=1`, `CCACHE_COMPRESSLEVEL=1`, `C
 |---|---|---|---|---|---|
 | [`51744510973`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51744510973) | `f11e0a2` | 2026-12-25 07:05:30–07:23:04 | `17m34s` | `success` | `rtl8812fe` `load_cal_once()` refactor |
 | [`51748868730`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51748868730) | `1c1ad13` | 2026-12-25 07:38:38–07:52:44 | `14m06s` | `success` | `8812fe` 4-seg TXBD + primary RX ch; `8192fe` default join ACK |
-| [`51759454801`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51759454801) | `7508a3b` | 2026-12-25 09:00:46–in progress | _pending_ | `in_progress` | Round P6 merge (`VHT80` validation build) |
+| [`51759454801`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51759454801) | `7508a3b` | 2026-12-25 09:00:46–09:13:36 | `12m50s` | `success` | Round P6 merge (`VHT80` validation build) |
 
 ## 2. Shared Download Cache Key (`hg323-dl-v3-<commit>`)
 
@@ -112,13 +112,27 @@ Before changing either workflow, compare warm runs with and without the build tr
 
 Do not alter the production `hg323-tc-v1-${{ env.OPENWRT_COMMIT }}` cache key or drop `build_dir/host*` until a controlled A/B run measures both restore savings and host rebuild cost.
 
-1. **Exact sizing step (already in `build-initramfs.yml` and added to `weekly-release.yml`):**
+1. **Exact sizing step (non-destructive `CI-01` telemetry in `build-initramfs.yml`):**
    ```bash
-   du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache      openwrt/staging_dir/host openwrt/staging_dir/hostpkg      openwrt/staging_dir/toolchain-*      openwrt/build_dir/host openwrt/build_dir/hostpkg 2>/dev/null || true
+   echo "=== CI-01 sizing telemetry ==="
+   du -sh \
+     openwrt/build_dir/host* \
+     openwrt/build_dir/toolchain* \
+     openwrt/build_dir/target* \
+     openwrt/staging_dir/* \
+     openwrt/dl \
+     openwrt/feeds/packages \
+     openwrt/feeds/luci \
+     openwrt/.ccache 2>/dev/null || true
    ```
+   Wrapped with `2>/dev/null || true` so missing paths never fail a build.
+
+   **Dead-step audit (`>20s` threshold):** No obvious dead step wastes `>20s` in `build-initramfs.yml`. Apart from `make -j4` (`758s`) and `apply-port.sh` + `defconfig` (`56s`), the only step above `20s` is `hg323-tc-v1` restore (`36s`), which is already the subject of this `CI-01` experiment (`Install OpenWrt build dependencies` took `19s`).
    Optional deeper breakdown on an experiment branch (read-only):
    ```bash
-   du -sh openwrt/build_dir/host openwrt/build_dir/hostpkg      openwrt/staging_dir/host openwrt/staging_dir/hostpkg      openwrt/staging_dir/toolchain-* 2>/dev/null | sort -h
+   du -sh openwrt/build_dir/host openwrt/build_dir/hostpkg \
+     openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+     openwrt/staging_dir/toolchain-* 2>/dev/null | sort -h
    ```
 
 2. **Expected archive savings (from run `51698687333`):**

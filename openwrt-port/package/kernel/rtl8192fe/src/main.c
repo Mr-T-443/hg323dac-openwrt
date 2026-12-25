@@ -104,6 +104,7 @@ static void rtl92fe_therm_work(struct work_struct *work)
 
 	mutex_lock(&priv->conf_mutex);
 	if (priv->hw_started && rtl92fe_io_active(priv)) {
+		rtl92fe_c2h_txrpt_sync(priv);
 		rtl92fe_check_tx_stalls(priv);
 		rtl92fe_thermal_track(priv);
 		schedule_delayed_work(&priv->therm_work, msecs_to_jiffies(4000));
@@ -224,6 +225,7 @@ static int rtl92fe_start_hw(struct rtl92fe_priv *priv)
 	/* tables.h writes 0x0420=0x00 during phy_init, clearing AMPDU_RETRY set in mac_dma_init. */
 	rtl_rmw8(priv, REG_FWHW_TXQ_CTRL, FWHW_TXQ_CTRL_AMPDU_RETRY,
 		 FWHW_TXQ_CTRL_AMPDU_RETRY);
+	rtl92fe_c2h_txrpt_sync(priv);
 	rtl92fe_sync_bw_mac_regs(priv, 0);
 	return 0;
 }

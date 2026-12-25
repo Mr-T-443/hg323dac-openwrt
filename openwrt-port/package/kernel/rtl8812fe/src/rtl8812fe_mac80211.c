@@ -1,0 +1,1569 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Native mac80211 PCIe driver for Realtek RTL8812FR (10ec:f812, 5 GHz 2T2R).
+ * Hardware sequences derived from Realtek GP3000 GPLv2 HALMAC/PHYDM sources
+ * and verified on HG323DAC v4.1 silicon (M2 FW load, M3.4 RX, M4h MGQ TX).
+ */
+#include <linux/bitops.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/etherdevice.h>
+#include <linux/firmware.h>
+#include <linux/ieee80211.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of_net.h>
+#include <linux/pci.h>
+#include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
+#include <net/mac80211.h>
+
+#include "rtl8812fe_hw.h"
+#include "rtl8812fe_proto.h"
+#include "rtl8812fe_rx.h"
+#include "rtl8812fe_tables.h"
+#include "rtl8812fe_txpage.h"
+
+#define DRV_NAME			"rtl8812fe"
+#define RTL8812FE_FW_NAME		"rtlwifi/rtl8812Ffw.bin"
+#define RTL8812FE_CAL_NAME		"rtlwifi/hg323-8812fe-cal.bin"
+
+/* Core SYS / Power / IRQ / MAC registers */
+#define R_SYS_FUNC_EN			0x0002U
+#define R_RF_CTRL			0x001fU
+#define R_MCUFW_CTRL			0x0080U
+#define R_HIMR0				0x00b0U
+#define R_HISR0				0x00b4U
+#define R_HIMR1				0x00b8U
+#define R_HISR1				0x00bcU
+#define R_SYS_CFG1			0x00f0U
+#define R_CR				0x0100U
+#define R_MSR				0x0102U
+#define R_TXDMA_PQ_MAP			0x010cU
+#define R_RXFF_BNDY			0x011cU
+#define R_FIFO_HEAD			0x0204U
+#define R_AUTO_LLT_V1			0x0208U
+#define R_RQPN_CTRL_2			0x022cU
+#define R_FIFOPAGE_INFO_1		0x0230U
+#define R_FIFOPAGE_INFO_2		0x0234U
+#define R_FIFOPAGE_INFO_3		0x0238U
+#define R_FIFOPAGE_INFO_4		0x023cU
+#define R_FIFOPAGE_INFO_5		0x0240U
+#define R_PCIE_CTRL			0x0300U
+#define R_INT_MIG			0x0304U
+#define R_BCNQ_TXBD_DESA		0x0308U
+#define R_MGQ_TXBD_DESA			0x0310U
+#define R_VOQ_TXBD_DESA			0x0318U
+#define R_VIQ_TXBD_DESA			0x0320U
+#define R_BEQ_TXBD_DESA			0x0328U
+#define R_BKQ_TXBD_DESA			0x0330U
+#define R_RXQ_RXBD_DESA			0x0338U
+#define R_HI0Q_TXBD_DESA		0x0340U
+#define R_MGQ_TXBD_NUM			0x0380U
+#define R_RX_RXBD_NUM			0x0382U
+#define R_BCNQ_DB			0x0383U
+#define R_VOQ_TXBD_NUM			0x0384U
+#define R_VIQ_TXBD_NUM			0x0386U
+#define R_BEQ_TXBD_NUM			0x0388U
+#define R_BKQ_TXBD_NUM			0x038aU
+#define R_HI0Q_TXBD_NUM			0x038cU
+#define R_VOQ_TXBD_IDX			0x03a0U
+#define R_VIQ_TXBD_IDX			0x03a4U
+#define R_BEQ_TXBD_IDX			0x03a8U
+#define R_BKQ_TXBD_IDX			0x03acU
+#define R_MGQ_TXBD_IDX			0x03b0U
+#define R_RXQ_RXBD_IDX			0x03b4U
+#define R_HI0Q_TXBD_IDX			0x03b8U
+#define R_PCIE_CTRL2			0x03dbU
+#define R_FWHW_TXQ_CTRL			0x0420U
+#define R_BCNQ_BDNY_V1			0x0424U
+#define R_SPEC_SIFS			0x0428U
+#define R_RETRY_LIMIT			0x042aU
+#define R_RRSR				0x0440U
+#define R_CCK_CHECK			0x0454U
+#define R_BCNQ1_BDNY_V1			0x0457U
+#define R_EDCA_VO			0x0500U
+#define R_EDCA_VI			0x0504U
+#define R_EDCA_BE			0x0508U
+#define R_EDCA_BK			0x050cU
+#define R_BCNTCFG			0x0510U
+#define R_PIFS				0x0512U
+#define R_SIFS				0x0514U
+#define R_NAV_CFG			0x0518U
+#define R_SLOT				0x051bU
+#define R_EIFS				0x051cU
+#define R_RXTSF_OFFSET			0x051eU
+#define R_TXPAUSE			0x0522U
+#define R_TBTT_PROHIBIT			0x0540U
+#define R_BCN_CTRL			0x0550U
+#define R_BCN_CTRL_CLINT0		0x0551U
+#define R_DUAL_TSF_RST			0x0553U
+#define R_MBSSID_BCN_SPACE		0x0554U
+#define R_DRVERLYINT			0x0558U
+#define R_BCNDMATIM			0x0559U
+#define R_ATIMWND			0x055aU
+#define R_BCN_MAX_ERR			0x055dU
+#define R_TSFTR				0x0560U
+#define R_HIQ_NO_LMT_EN			0x05a7U
+#define R_TIMER0_SRC_SEL		0x05b4U
+#define R_TCR				0x0604U
+#define R_RCR				0x0608U
+#define R_MACID				0x0610U
+#define R_BSSID				0x0618U
+#define R_MAR				0x0620U
+#define R_RESP_SIFS_CCK			0x063cU
+#define R_RESP_SIFS_OFDM		0x063eU
+#define R_ACKTO				0x0640U
+#define R_RX_DRVINFO_SZ			0x060fU
+#define R_BBPSF_CTRL_2			0x066aU
+#define R_SECCFG			0x0680U
+#define R_RXFLTMAP0			0x06a0U
+#define R_RXFLTMAP1			0x06a2U
+#define R_RXFLTMAP2			0x06a4U
+#define R_RF_PI_A			0x1808U
+#define R_RF_PI_B			0x4108U
+#define R_RF_DIR_A			0x3c00U
+#define R_RF_DIR_B			0x4c00U
+
+/* Bits */
+#define B_ROK				BIT(0)
+#define B_RDU				BIT(1)
+#define B_VODOK				BIT(2)
+#define B_VIDOK				BIT(3)
+#define B_BEDOK				BIT(4)
+#define B_BKDOK				BIT(5)
+#define B_MGTDOK			BIT(6)
+#define B_HIGHDOK			BIT(7)
+#define B_TXBCN0OK			BIT(25)
+#define B_TXBCN0ERR			BIT(26)
+#define B_ENSWBCN			BIT(0) /* byte 0x0101 */
+#define B_STOP_BCNQ			BIT(14)
+#define B_RXTAG_MODE			BIT(15)
+#define B_PCIE_RST_PTR			BIT(20)
+#define B_PCIE_MAX_TXDMA_SH		24U
+#define B_PCIE_MAX_RXDMA_SH		28U
+#define B_BCNQ_DB			0x10U
+#define B_BCNQ_4SEG_SHIFT		13U
+#define B_TXQ_WR_FREE_TAIL		0x10U /* byte 0x0422 */
+#define B_TXQ_REAL_BCN			0x40U /* byte 0x0422 */
+#define B_EN_TXBCN_RPT_P0		BIT(5)
+#define B_EN_BCN_FUNC			BIT(3)
+#define B_DIS_TSF_UDT			BIT(4)
+#define B_DIS_RX_BSSID_FIT		BIT(6)
+#define B_RCR_ACCEPT_BASE		(BIT(14) | BIT(13) | BIT(11) | BIT(3) | BIT(2) | BIT(1))
+
+/* HALMAC 8812F FIFO layout (256 KiB TX / 24 KiB RX) */
+#define R8812F_RSVD_BNDY		0x07b0U
+#define R8812F_PG_HQ			16U
+#define R8812F_PG_LQ			64U
+#define R8812F_PG_NQ			16U
+#define R8812F_PG_EXQ			16U
+#define R8812F_PG_GAP			1U
+#define R8812F_PG_PUBQ			(R8812F_RSVD_BNDY - (R8812F_PG_HQ + \
+					 R8812F_PG_LQ + R8812F_PG_NQ + R8812F_PG_EXQ + R8812F_PG_GAP))
+#define R8812F_RXFF_BNDY		(24576U - 256U - 1U)
+
+/* Rings & buffers */
+#define R8812F_NUM_TXQ			6U
+#define R8812F_TX_RING_SZ		64U
+#define R8812F_RX_BUF_SZ		3072U
+#define R8812F_TXDESC_SZ		48U
+#define R8812F_MAX_BCN_LEN		512U
+#define R8812F_MAX_VIFS			1U
+#define R8812F_QSEL_BCN			0x10U
+#define R8812F_QSEL_HIGH		0x11U
+#define R8812F_QSEL_MGT			0x12U
+#define R8812F_RATE_6M			4U
+#define R8812F_RATE_VHT1SS_MCS0		0x2cU
+#define R8812F_RATE_VHT2SS_MCS0		0x36U
+
+enum r8812f_qid {
+	Q_MGNT = 0,
+	Q_VO = 1,
+	Q_VI = 2,
+	Q_BE = 3,
+	Q_BK = 4,
+	Q_HI0 = 5,
+};
+
+struct r8812f_tx_ring {
+	struct rtl8812fe_txbd *bd;
+	dma_addr_t bd_dma;
+	struct rtl8812fe_txdesc *desc;
+	dma_addr_t desc_dma;
+	struct sk_buff *skb[R8812F_TX_RING_SZ];
+	dma_addr_t skb_dma[R8812F_TX_RING_SZ];
+	u16 reg_idx;
+	u16 host_idx;
+	u16 hw_idx;
+	spinlock_t lock;
+};
+
+struct r8812f_rx_ring {
+	struct rtl8812fe_rxbd *bd;
+	dma_addr_t bd_dma;
+	struct sk_buff *skb[RTL8812FE_RX_RING_SIZE];
+	dma_addr_t skb_dma[RTL8812FE_RX_RING_SIZE];
+	u16 host_idx;
+};
+
+struct r8812f_vif {
+	struct ieee80211_vif *vif;
+	bool active;
+	bool bcn_en;
+	u8 bssid[ETH_ALEN];
+};
+
+struct r8812f_sta {
+	u8 macid;
+	bool valid;
+};
+
+struct r8812f_priv {
+	struct pci_dev *pdev;
+	struct ieee80211_hw *hw;
+	void __iomem *mmio;
+	struct rtl8812fe_hal hal;
+	struct rtl8812fe_hw hw_sm;
+	struct rtl8812fe_txpage txpage;
+	struct rtl8812fe_cal cal;
+	bool cal_loaded;
+	bool fw_ready;
+	bool started;
+	bool irq_registered;
+	bool master_set;
+	u8 mac_addr[ETH_ALEN];
+	u8 cur_ch;
+	enum nl80211_chan_width cur_bw;
+	u8 cur_pri;
+	u32 himr0;
+	u32 rcr;
+	struct mutex conf_lock;
+	spinlock_t himr_lock;
+	spinlock_t bcn_lock;
+	struct work_struct rx_work;
+	struct work_struct bcn_work;
+	struct ieee80211_vif *bcn_vif;
+	bool bcn_enabled;
+	u16 bcn_int;
+	u16 bcn_seq;
+	struct rtl8812fe_txbd *bcn_bd;
+	dma_addr_t bcn_bd_dma;
+	u8 *bcn_buf;
+	dma_addr_t bcn_buf_dma;
+	struct r8812f_tx_ring txq[R8812F_NUM_TXQ];
+	struct r8812f_rx_ring rx;
+	unsigned long rx_ok_cnt;
+	unsigned long rx_err_cnt;
+	unsigned long tx_ok_cnt;
+	unsigned long bcn_ok_cnt;
+	unsigned long bcn_err_cnt;
+	struct ieee80211_channel channels[9];
+	struct ieee80211_rate rates[8];
+	struct ieee80211_supported_band band_5ghz;
+};
+
+static const u16 txq_desa[R8812F_NUM_TXQ] = {
+	R_MGQ_TXBD_DESA, R_VOQ_TXBD_DESA, R_VIQ_TXBD_DESA,
+	R_BEQ_TXBD_DESA, R_BKQ_TXBD_DESA, R_HI0Q_TXBD_DESA,
+};
+static const u16 txq_num[R8812F_NUM_TXQ] = {
+	R_MGQ_TXBD_NUM, R_VOQ_TXBD_NUM, R_VIQ_TXBD_NUM,
+	R_BEQ_TXBD_NUM, R_BKQ_TXBD_NUM, R_HI0Q_TXBD_NUM,
+};
+static const u16 txq_idx[R8812F_NUM_TXQ] = {
+	R_MGQ_TXBD_IDX, R_VOQ_TXBD_IDX, R_VIQ_TXBD_IDX,
+	R_BEQ_TXBD_IDX, R_BKQ_TXBD_IDX, R_HI0Q_TXBD_IDX,
+};
+
+#define CH5G(_freq, _ch) { \
+	.band = NL80211_BAND_5GHZ, \
+	.center_freq = (_freq), \
+	.hw_value = (_ch), \
+	.max_power = 20, \
+}
+
+static const struct ieee80211_channel r8812f_5g_channels[] = {
+	CH5G(5180, 36), CH5G(5200, 40), CH5G(5220, 44), CH5G(5240, 48),
+	CH5G(5745, 149), CH5G(5765, 153), CH5G(5785, 157),
+	CH5G(5805, 161), CH5G(5825, 165),
+};
+
+static const struct ieee80211_rate r8812f_5g_rates[] = {
+	{ .bitrate = 60,  .hw_value = 4 },
+	{ .bitrate = 90,  .hw_value = 5 },
+	{ .bitrate = 120, .hw_value = 6 },
+	{ .bitrate = 180, .hw_value = 7 },
+	{ .bitrate = 240, .hw_value = 8 },
+	{ .bitrate = 360, .hw_value = 9 },
+	{ .bitrate = 480, .hw_value = 10 },
+	{ .bitrate = 540, .hw_value = 11 },
+};
+
+static const struct ieee80211_iface_limit r8812f_limits[] = {
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION) },
+};
+
+static const struct ieee80211_iface_combination r8812f_combs[] = {
+	{ .limits = r8812f_limits, .n_limits = ARRAY_SIZE(r8812f_limits),
+	  .max_interfaces = 1, .num_different_channels = 1 },
+};
+
+static bool reg_ok(u16 reg, u32 width)
+{
+	return reg <= RTL8812FE_BAR_SIZE - width;
+}
+
+static u8 hal_r8(void *ctx, u16 r)
+{
+	struct r8812f_priv *p = ctx;
+
+	return reg_ok(r, 1) ? ioread8(p->mmio + r) : 0xffU;
+}
+
+static void hal_w8(void *ctx, u16 r, u8 v)
+{
+	struct r8812f_priv *p = ctx;
+
+	if (reg_ok(r, 1))
+		iowrite8(v, p->mmio + r);
+}
+
+static u16 hal_r16(void *ctx, u16 r)
+{
+	struct r8812f_priv *p = ctx;
+
+	return reg_ok(r, 2) ? ioread16(p->mmio + r) : 0xffffU;
+}
+
+static void hal_w16(void *ctx, u16 r, u16 v)
+{
+	struct r8812f_priv *p = ctx;
+
+	if (reg_ok(r, 2))
+		iowrite16(v, p->mmio + r);
+}
+
+static u32 hal_r32(void *ctx, u16 r)
+{
+	struct r8812f_priv *p = ctx;
+
+	return reg_ok(r, 4) ? ioread32(p->mmio + r) : 0xffffffffU;
+}
+
+static void hal_w32(void *ctx, u16 r, u32 v)
+{
+	struct r8812f_priv *p = ctx;
+
+	if (reg_ok(r, 4))
+		iowrite32(v, p->mmio + r);
+}
+
+static void hal_ud(void *ctx, u32 us)
+{
+	(void)ctx;
+	if (us >= 1000U)
+		mdelay(us / 1000U);
+	if (us % 1000U)
+		udelay(us % 1000U);
+}
+
+static void bb_mask(struct r8812f_priv *p, u16 reg, u32 mask, u32 val)
+{
+	u32 orig = ioread32(p->mmio + reg);
+	unsigned long sh = __ffs(mask);
+
+	iowrite32((orig & ~mask) | ((val << sh) & mask), p->mmio + reg);
+}
+
+static void rf_write(struct r8812f_priv *p, int path, u32 addr, u32 val)
+{
+	u32 base = path == 0 ? R_RF_DIR_A : R_RF_DIR_B;
+	u32 pi = path == 0 ? R_RF_PI_A : R_RF_PI_B;
+
+	if (addr >= 0x100U) {
+		udelay(50);
+		return;
+	}
+	if (addr == 0x00U) {
+		iowrite32(val & 0xfffffU, p->mmio + pi);
+		udelay(1);
+		return;
+	}
+	if (addr == 0x18U) {
+		bb_mask(p, 0x1cU, 0xc0000000U, 3U);
+		bb_mask(p, 0xecU, 0xc0000000U, 3U);
+	}
+	iowrite32(val & 0xfffffU, p->mmio + base + (addr << 2));
+	udelay(1);
+	if (addr == 0x18U) {
+		bb_mask(p, 0x1cU, 0xc0000000U, 2U);
+		bb_mask(p, 0xecU, 0xc0000000U, 2U);
+	}
+}
+
+static u32 rf_read(struct r8812f_priv *p, int path, u32 addr)
+{
+	u32 base = path == 0 ? R_RF_DIR_A : R_RF_DIR_B;
+
+	return ioread32(p->mmio + base + ((addr & 0xffU) << 2)) & 0xfffffU;
+}
+
+static void rf_write_both_mask(struct r8812f_priv *p, u32 reg, u32 mask, u32 val)
+{
+	int path;
+
+	for (path = 0; path < 2; path++) {
+		u32 cur = rf_read(p, path, reg);
+		unsigned long sh = __ffs(mask);
+
+		rf_write(p, path, reg, (cur & ~mask) | ((val << sh) & mask));
+	}
+}
+
+static void bb_reset(struct r8812f_priv *p)
+{
+	u16 reg = (ioread32(p->mmio + 0x1d08U) & 1U) ? 0x1d0cU : 0x0000U;
+
+	bb_mask(p, reg, BIT(16), 1U);
+	bb_mask(p, reg, BIT(16), 0U);
+	bb_mask(p, reg, BIT(16), 1U);
+}
+
+static void igi_toggle(struct r8812f_priv *p)
+{
+	u32 igi = ioread32(p->mmio + 0x1d70U) & 0x7fU;
+
+	bb_mask(p, 0x1d70U, 0x7fU, igi + 2U);
+	bb_mask(p, 0x1d70U, 0x7fU, igi);
+}
+
+static void apply_rf_bw_rxbb(struct r8812f_priv *p, u32 val_3f)
+{
+	int path;
+
+	for (path = 0; path < 2; path++) {
+		rf_write_both_mask(p, 0xeeU, 0x4U, 1U);
+		rf_write(p, path, 0x33U, (rf_read(p, path, 0x33U) & ~0x1fU) | 0x12U);
+		rf_write(p, path, 0x3fU, val_3f);
+		rf_write_both_mask(p, 0xeeU, 0x4U, 0U);
+	}
+}
+
+static void set_txagc_for_ch(struct r8812f_priv *p, u8 ch)
+{
+	u8 pa = 0x20U, pb = 0x20U;
+
+	if (p->cal_loaded) {
+		(void)rtl8812fe_cal_power(&p->cal, 0, ch, &pa);
+		(void)rtl8812fe_cal_power(&p->cal, 1, ch, &pb);
+	}
+	bb_mask(p, 0x1c90U, BIT(15), 0U);
+	bb_mask(p, 0x18e8U, 0x0001fc00U, pa & 0x7fU);
+	bb_mask(p, 0x41e8U, 0x0001fc00U, pb & 0x7fU);
+}
+
+static void set_ch_bw(struct r8812f_priv *p, u8 center_ch, u8 pri_idx,
+		      enum nl80211_chan_width bw)
+{
+	u32 rf18;
+
+	bb_mask(p, R_CCK_CHECK, BIT(7), 1U);
+	bb_mask(p, 0x1c80U, 0x3f000000U, 0x22U);
+	bb_mask(p, 0x0808U, 0x70U, 3U);
+
+	rf18 = rf_read(p, 0, 0x18U);
+	rf18 &= ~(0x703ffU | BIT(13) | BIT(12));
+	rf18 |= (u32)center_ch | BIT(16) | BIT(8);
+	if (center_ch > 144U)
+		rf18 |= BIT(18);
+	else if (center_ch >= 80U)
+		rf18 |= BIT(17);
+
+	if (bw == NL80211_CHAN_WIDTH_80) {
+		bb_mask(p, 0x09b0U, 0x0fU, 0x0aU);
+		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
+		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri_idx | ((u32)pri_idx << 4));
+		rf18 |= BIT(12);
+		apply_rf_bw_rxbb(p, 0x08U);
+		bb_mask(p, 0x0cbcU, BIT(21), 1U);
+		bb_mask(p, 0x088cU, 0xf000U, 6U);
+	} else if (bw == NL80211_CHAN_WIDTH_40) {
+		bb_mask(p, 0x09b0U, 0x0fU, 0x05U);
+		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
+		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri_idx | ((u32)pri_idx << 4));
+		rf18 |= BIT(13);
+		apply_rf_bw_rxbb(p, 0x10U);
+		bb_mask(p, 0x0cbcU, BIT(21), 1U);
+		bb_mask(p, 0x088cU, 0xf000U, 1U);
+	} else {
+		bb_mask(p, 0x0810U, 0x3ff0U, 0x19bU);
+		bb_mask(p, 0x09b0U, 0xffc0U, 0x00U);
+		bb_mask(p, 0x09b4U, 0x00000700U, 6U);
+		bb_mask(p, 0x09b4U, 0x00700000U, 6U);
+		bb_mask(p, 0x09b0U, 0x0fU, 0x00U);
+		rf18 |= BIT(13) | BIT(12);
+		apply_rf_bw_rxbb(p, 0x18U);
+		bb_mask(p, 0x0cbcU, BIT(21), 0U);
+		bb_mask(p, 0x088cU, 0xf000U, 1U);
+	}
+	rf_write(p, 0, 0x18U, rf18);
+	rf_write(p, 1, 0x18U, rf18);
+	set_txagc_for_ch(p, center_ch);
+	bb_reset(p);
+	igi_toggle(p);
+	p->cur_ch = center_ch;
+	p->cur_bw = bw;
+	p->cur_pri = pri_idx;
+}
+
+static void load_bb_rf_tables(struct r8812f_priv *p)
+{
+	size_t i;
+	u8 xcap = p->cal_loaded ? (p->cal.xcap[0] & 0x7fU) : 0x20U;
+
+	iowrite8(ioread8(p->mmio + R_SYS_FUNC_EN) | 0x03U, p->mmio + R_SYS_FUNC_EN);
+	iowrite8(ioread8(p->mmio + R_RF_CTRL) | 0x07U, p->mmio + R_RF_CTRL);
+	iowrite32(ioread32(p->mmio + 0xecU) | 0x07000000U, p->mmio + 0xecU);
+	udelay(100);
+	for (i = 0; i < ARRAY_SIZE(m3_agc_tab); i++)
+		iowrite32(m3_agc_tab[i].val, p->mmio + m3_agc_tab[i].reg);
+	for (i = 0; i < ARRAY_SIZE(m3_phy_reg); i++)
+		iowrite32(m3_phy_reg[i].val, p->mmio + m3_phy_reg[i].reg);
+	for (i = 0; i < ARRAY_SIZE(m3_radioa); i++)
+		rf_write(p, 0, m3_radioa[i].reg, m3_radioa[i].val);
+	for (i = 0; i < ARRAY_SIZE(m3_radiob); i++)
+		rf_write(p, 1, m3_radiob[i].reg, m3_radiob[i].val);
+
+	bb_mask(p, 0x1040U, 0x00fffc00U, (u32)xcap | ((u32)xcap << 7));
+	iowrite32(0x33312U, p->mmio + 0x1800U);
+	iowrite32(0x33312U, p->mmio + 0x4100U);
+	bb_mask(p, 0xcc0U, 0x7ffU, 0x400U);
+	bb_mask(p, 0xcc0U, BIT(22), 0U);
+	bb_mask(p, 0xcc8U, 0x7ffU, 0x400U);
+	bb_mask(p, 0xcc8U, BIT(22), 0U);
+	bb_mask(p, 0x0824U, 0x000f0000U, 3U);
+	bb_mask(p, 0x0824U, 0x0f000000U, 3U);
+	bb_mask(p, 0x18acU, 0x1f0U, 1U);
+	bb_mask(p, 0x41acU, 0x1f0U, 1U);
+	bb_mask(p, 0x0c30U, 0xfffU, 0x494U);
+}
+
+static bool tp_submit(void *ctx, const struct rtl8812fe_txbd *bd, u32 dma, u32 len)
+{
+	struct r8812f_priv *p = ctx;
+	u16 rn;
+
+	(void)dma;
+	(void)len;
+	memcpy(p->bcn_bd, bd, sizeof(*bd));
+	dma_wmb();
+	rn = (u16)((ioread16(p->mmio + R_RX_RXBD_NUM) & ~(0x6000U | BIT(15))) |
+		   (1U << B_BCNQ_4SEG_SHIFT));
+	iowrite16(rn, p->mmio + R_RX_RXBD_NUM);
+	iowrite32((u32)p->bcn_bd_dma, p->mmio + R_BCNQ_TXBD_DESA);
+	iowrite32(0U, p->mmio + R_BCNQ_TXBD_DESA + 4U);
+	dma_wmb();
+	iowrite8(ioread8(p->mmio + R_BCNQ_DB) | B_BCNQ_DB, p->mmio + R_BCNQ_DB);
+	dma_wmb();
+	return true;
+}
+
+static enum rtl8812fe_txpage_status tp_wait(void *ctx, u32 dma, u32 len, u32 to)
+{
+	struct r8812f_priv *p = ctx;
+	u32 i, polls = to / 10U ? to / 10U : 1U;
+
+	(void)dma;
+	(void)len;
+	for (i = 0; i < polls; i++) {
+		if (!(ioread8(p->mmio + R_BCNQ_DB) & B_BCNQ_DB))
+			return RTL8812FE_TXPAGE_OK;
+		udelay(10);
+	}
+	return RTL8812FE_TXPAGE_PENDING;
+}
+
+static bool tp_fence(void *ctx)
+{
+	struct r8812f_priv *p = ctx;
+
+	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) | B_TXQ_REAL_BCN,
+		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
+	iowrite32(0U, p->mmio + R_BCNQ_TXBD_DESA);
+	iowrite32(0U, p->mmio + R_BCNQ_TXBD_DESA + 4U);
+	(void)ioread32(p->mmio + R_BCNQ_TXBD_DESA);
+	return true;
+}
+
+static const struct rtl8812fe_txpage_ops r8812f_tp_ops = {
+	.submit = tp_submit,
+	.wait_done = tp_wait,
+	.reset_fence = tp_fence,
+};
+
+static bool r8812f_send_page(void *ctx, const u8 *data, u32 len)
+{
+	struct r8812f_priv *p = ctx;
+
+	return rtl8812fe_txpage_send_page(&p->txpage, data, len);
+}
+
+static void init_llt_and_mac(struct r8812f_priv *p)
+{
+	u32 i, pc;
+
+	iowrite8(0xffU, p->mmio + R_CR);
+	iowrite16(R8812F_PG_HQ, p->mmio + R_FIFOPAGE_INFO_1);
+	iowrite16(R8812F_PG_LQ, p->mmio + R_FIFOPAGE_INFO_2);
+	iowrite16(R8812F_PG_NQ, p->mmio + R_FIFOPAGE_INFO_3);
+	iowrite16(R8812F_PG_EXQ, p->mmio + R_FIFOPAGE_INFO_4);
+	iowrite16(R8812F_PG_PUBQ, p->mmio + R_FIFOPAGE_INFO_5);
+	iowrite32(ioread32(p->mmio + R_RQPN_CTRL_2) | BIT(31), p->mmio + R_RQPN_CTRL_2);
+
+	iowrite16(R8812F_RSVD_BNDY, p->mmio + R_FIFO_HEAD);
+	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) | B_TXQ_WR_FREE_TAIL,
+		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
+	iowrite16(R8812F_RSVD_BNDY, p->mmio + R_BCNQ_BDNY_V1);
+	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) & ~B_TXQ_WR_FREE_TAIL,
+		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
+	iowrite16(R8812F_RSVD_BNDY, p->mmio + R_FIFO_HEAD + 2U);
+	iowrite16(R8812F_RSVD_BNDY, p->mmio + R_BCNQ1_BDNY_V1);
+	iowrite32(R8812F_RXFF_BNDY, p->mmio + R_RXFF_BNDY);
+
+	iowrite8(ioread8(p->mmio + R_AUTO_LLT_V1) | BIT(0), p->mmio + R_AUTO_LLT_V1);
+	for (i = 0; i < 1000U; i++) {
+		if (!(ioread8(p->mmio + R_AUTO_LLT_V1) & BIT(0)))
+			break;
+		udelay(10);
+	}
+
+	iowrite32((2U << 4) | (1U << 7) | (2U << 10) | (1U << 13) |
+		  (3U << 19) | 1U, p->mmio + R_TXDMA_PQ_MAP);
+	iowrite16(BIT(5), p->mmio + R_SECCFG); /* SW crypto only */
+	iowrite8(0x04U, p->mmio + R_RX_DRVINFO_SZ);
+	iowrite8(0x09U, p->mmio + R_SLOT);
+	iowrite8(0x1cU, p->mmio + R_PIFS);
+	iowrite32(0x01b00005U, p->mmio + R_NAV_CFG);
+	iowrite16(0x3030U, p->mmio + R_RXTSF_OFFSET);
+	iowrite32(0x000a0e0aU, p->mmio + R_SIFS);
+	iowrite16(0x100aU, p->mmio + R_SPEC_SIFS);
+	iowrite16(0x0a0aU, p->mmio + R_RESP_SIFS_CCK);
+	iowrite16(0x0e0eU, p->mmio + R_RESP_SIFS_OFDM);
+	iowrite16(0x0040U, p->mmio + R_EIFS);
+	iowrite16(0x3030U, p->mmio + R_RETRY_LIMIT);
+	iowrite32(0x000001ffU, p->mmio + R_RRSR);
+	iowrite8(0x21U, p->mmio + R_ACKTO);
+	iowrite8(0x84U, p->mmio + R_BBPSF_CTRL_2);
+	iowrite32(0x002fa226U, p->mmio + R_EDCA_VO);
+	iowrite32(0x005ea328U, p->mmio + R_EDCA_VI);
+	iowrite32(0x005ea42bU, p->mmio + R_EDCA_BE);
+	iowrite32(0x0000a44fU, p->mmio + R_EDCA_BK);
+	iowrite32(ioread32(p->mmio + R_TCR) | 0x0000f230U, p->mmio + R_TCR);
+	iowrite8(ioread8(p->mmio + R_TIMER0_SRC_SEL) & ~0x70U, p->mmio + R_TIMER0_SRC_SEL);
+	iowrite8(0xffU, p->mmio + R_HIQ_NO_LMT_EN);
+	iowrite32(0xffffffffU, p->mmio + R_MAR);
+	iowrite32(0xffffffffU, p->mmio + R_MAR + 4U);
+	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL) | 0x80U, p->mmio + R_FWHW_TXQ_CTRL);
+	iowrite8(0x1fU, p->mmio + R_FWHW_TXQ_CTRL + 1U);
+	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) | B_TXQ_REAL_BCN,
+		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
+	iowrite32(ioread32(p->mmio + R_CCK_CHECK) | BIT(6), p->mmio + R_CCK_CHECK);
+	iowrite32(0x00160000U, p->mmio + R_INT_MIG);
+	iowrite8(ioread8(p->mmio + R_PCIE_CTRL2) | BIT(6) | BIT(7), p->mmio + R_PCIE_CTRL2);
+
+	pc = ioread32(p->mmio + R_PCIE_CTRL);
+	iowrite32(pc | B_PCIE_RST_PTR, p->mmio + R_PCIE_CTRL);
+	udelay(10);
+	pc &= ~((7U << B_PCIE_MAX_TXDMA_SH) | (7U << B_PCIE_MAX_RXDMA_SH) | B_PCIE_RST_PTR);
+	pc |= B_RXTAG_MODE | (7U << B_PCIE_MAX_TXDMA_SH) |
+	      (7U << B_PCIE_MAX_RXDMA_SH) | B_STOP_BCNQ;
+	iowrite32(pc, p->mmio + R_PCIE_CTRL);
+	iowrite8(0x00U, p->mmio + R_TXPAUSE);
+	iowrite32(0xffffffffU, p->mmio + R_HISR0);
+	iowrite32(0xffffffffU, p->mmio + R_HISR1);
+	p->rcr = B_RCR_ACCEPT_BASE;
+	iowrite32(p->rcr, p->mmio + R_RCR);
+	iowrite16(0xffffU, p->mmio + R_RXFLTMAP0);
+	iowrite16(0xffffU, p->mmio + R_RXFLTMAP1);
+	iowrite16(0xffffU, p->mmio + R_RXFLTMAP2);
+}
+
+static void program_rings_hw(struct r8812f_priv *p)
+{
+	u32 q;
+
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		p->txq[q].host_idx = 0;
+		p->txq[q].hw_idx = 0;
+		iowrite32((u32)p->txq[q].bd_dma, p->mmio + txq_desa[q]);
+		iowrite32(0U, p->mmio + txq_desa[q] + 4U);
+		iowrite16(R8812F_TX_RING_SZ, p->mmio + txq_num[q]);
+		iowrite16(0U, p->mmio + txq_idx[q]);
+	}
+	p->rx.host_idx = 0;
+	iowrite32((u32)p->rx.bd_dma, p->mmio + R_RXQ_RXBD_DESA);
+	iowrite32(0U, p->mmio + R_RXQ_RXBD_DESA + 4U);
+	iowrite16((u16)(RTL8812FE_RX_RING_SIZE | (1U << B_BCNQ_4SEG_SHIFT)),
+		  p->mmio + R_RX_RXBD_NUM);
+	iowrite16(0U, p->mmio + R_RXQ_RXBD_IDX);
+	iowrite32((u32)p->bcn_bd_dma, p->mmio + R_BCNQ_TXBD_DESA);
+	iowrite32(0U, p->mmio + R_BCNQ_TXBD_DESA + 4U);
+}
+
+static void write_mac_addr(struct r8812f_priv *p, u16 reg, const u8 *addr)
+{
+	iowrite32(addr[0] | ((u32)addr[1] << 8) | ((u32)addr[2] << 16) |
+		  ((u32)addr[3] << 24), p->mmio + reg);
+	iowrite16(addr[4] | ((u16)addr[5] << 8), p->mmio + reg + 4U);
+}
+
+static void set_msr(struct r8812f_priv *p, u8 mode)
+{
+	u8 cur = ioread8(p->mmio + R_MSR) & ~0x03U;
+
+	iowrite8(cur | (mode & 0x03U), p->mmio + R_MSR);
+}
+
+static u32 calc_himr0(struct r8812f_priv *p)
+{
+	u32 m = B_ROK | B_RDU | B_VODOK | B_VIDOK | B_BEDOK |
+		B_BKDOK | B_MGTDOK | B_HIGHDOK;
+
+	if (READ_ONCE(p->bcn_enabled))
+		m |= B_TXBCN0OK | B_TXBCN0ERR;
+	return m;
+}
+
+static void refresh_himr0(struct r8812f_priv *p)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->himr_lock, flags);
+	p->himr0 = calc_himr0(p);
+	if (READ_ONCE(p->started))
+		iowrite32(p->himr0, p->mmio + R_HIMR0);
+	spin_unlock_irqrestore(&p->himr_lock, flags);
+}
+
+static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
+{
+	struct r8812f_tx_ring *ring = &p->txq[qid];
+	unsigned long flags;
+	u16 hw_idx;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	hw_idx = ioread16(p->mmio + ring->reg_idx + 2U) & (R8812F_TX_RING_SZ - 1U);
+	while (ring->hw_idx != hw_idx) {
+		u16 idx = ring->hw_idx;
+		struct sk_buff *skb = ring->skb[idx];
+
+		if (skb) {
+			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+			dma_unmap_single(&p->pdev->dev, ring->skb_dma[idx],
+					 skb->len, DMA_TO_DEVICE);
+			ring->skb[idx] = NULL;
+			ring->skb_dma[idx] = 0;
+			ieee80211_tx_info_clear_status(info);
+			info->flags |= IEEE80211_TX_STAT_ACK;
+			ieee80211_tx_status_irqsafe(p->hw, skb);
+			p->tx_ok_cnt++;
+		}
+		ring->hw_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
+	}
+	spin_unlock_irqrestore(&ring->lock, flags);
+}
+
+static void drain_rx_ring(struct r8812f_priv *p)
+{
+	struct r8812f_rx_ring *rx = &p->rx;
+	u32 budget = RTL8812FE_RX_RING_SIZE;
+
+	while (budget-- && READ_ONCE(p->started)) {
+		u16 idx = rx->host_idx;
+		u16 hw_idx = ioread16(p->mmio + R_RXQ_RXBD_IDX + 2U) &
+			     (RTL8812FE_RX_RING_SIZE - 1U);
+		struct rtl8812fe_rx_completion comp = { 0 };
+		struct sk_buff *skb = rx->skb[idx];
+
+		if (idx == hw_idx || !skb)
+			break;
+		dma_sync_single_for_cpu(&p->pdev->dev, rx->skb_dma[idx],
+					R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
+		if (rtl8812fe_rx_parse((const u8 *)&rx->bd[idx], sizeof(rx->bd[idx]),
+				       skb->data, R8812F_RX_BUF_SZ, &comp) &&
+		    !comp.crc_error && !comp.icv_error && comp.length >= 10U) {
+			struct sk_buff *nskb = dev_alloc_skb(comp.length);
+
+			if (nskb) {
+				struct ieee80211_rx_status *rxs = IEEE80211_SKB_RXCB(nskb);
+
+				skb_put_data(nskb, skb->data + comp.offset, comp.length);
+				rxs->band = NL80211_BAND_5GHZ;
+				rxs->freq = ieee80211_channel_to_frequency(p->cur_ch,
+									   NL80211_BAND_5GHZ);
+				rxs->rate_idx = 0;
+				rxs->signal = -60;
+				ieee80211_rx_irqsafe(p->hw, nskb);
+				p->rx_ok_cnt++;
+			}
+		} else {
+			p->rx_err_cnt++;
+		}
+		dma_sync_single_for_device(&p->pdev->dev, rx->skb_dma[idx],
+					   R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
+		rx->host_idx = (idx + 1U) & (RTL8812FE_RX_RING_SIZE - 1U);
+		iowrite16(rx->host_idx, p->mmio + R_RXQ_RXBD_IDX);
+	}
+}
+
+static void r8812f_rx_work_fn(struct work_struct *work)
+{
+	struct r8812f_priv *p = container_of(work, struct r8812f_priv, rx_work);
+	u32 q;
+
+	if (!READ_ONCE(p->started))
+		return;
+	drain_rx_ring(p);
+	for (q = 0; q < R8812F_NUM_TXQ; q++)
+		reclaim_tx_ring(p, q);
+	refresh_himr0(p);
+}
+
+static irqreturn_t r8812f_isr(int irq, void *dev_id)
+{
+	struct r8812f_priv *p = dev_id;
+	u32 hisr0;
+
+	(void)irq;
+	if (!READ_ONCE(p->started))
+		return IRQ_NONE;
+	hisr0 = ioread32(p->mmio + R_HISR0);
+	if (!hisr0 || hisr0 == 0xffffffffU)
+		return IRQ_NONE;
+
+	iowrite32(0U, p->mmio + R_HIMR0);
+	iowrite32(hisr0, p->mmio + R_HISR0);
+	if (hisr0 & B_TXBCN0OK)
+		p->bcn_ok_cnt++;
+	if (hisr0 & B_TXBCN0ERR)
+		p->bcn_err_cnt++;
+	schedule_work(&p->rx_work);
+	return IRQ_HANDLED;
+}
+
+static u8 rate_from_txinfo(const struct ieee80211_tx_rate *r)
+{
+	if (r->idx < 0)
+		return R8812F_RATE_6M;
+	if (r->flags & IEEE80211_TX_RC_VHT_MCS) {
+		u8 mcs = ieee80211_rate_get_vht_mcs(r);
+		u8 nss = ieee80211_rate_get_vht_nss(r);
+
+		return (u8)((nss >= 2 ? R8812F_RATE_VHT2SS_MCS0 :
+			     R8812F_RATE_VHT1SS_MCS0) + min_t(u8, mcs, 9));
+	}
+	return (u8)(R8812F_RATE_6M + min_t(u8, (u8)r->idx, 7));
+}
+
+static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
+		      struct sk_buff *skb)
+{
+	struct r8812f_priv *p = hw->priv;
+	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	struct ieee80211_hdr *hdr;
+	struct r8812f_tx_ring *ring;
+	struct rtl8812fe_txbd bd = { 0 };
+	struct rtl8812fe_buffer bufs[2];
+	struct rtl8812fe_txdesc *desc;
+	dma_addr_t dma;
+	unsigned long flags;
+	u8 qid, qsel, hw_rate;
+	u16 idx, next_idx;
+	u32 psb;
+
+	(void)ctrl;
+	if (!READ_ONCE(p->started) || skb->len < 10U || skb->len > 4096U ||
+	    skb_linearize(skb)) {
+		ieee80211_free_txskb(hw, skb);
+		return;
+	}
+	hdr = (struct ieee80211_hdr *)skb->data;
+	if (ieee80211_is_mgmt(hdr->frame_control)) {
+		qid = Q_MGNT;
+		qsel = R8812F_QSEL_MGT;
+	} else {
+		static const u8 ac_to_q[4] = { Q_VO, Q_VI, Q_BE, Q_BK };
+		u8 ac = min_t(u8, skb_get_queue_mapping(skb), 3);
+
+		qid = ac_to_q[ac];
+		qsel = (u8)((3 - ac) * 2);
+	}
+	ring = &p->txq[qid];
+	hw_rate = rate_from_txinfo(&info->control.rates[0]);
+
+	spin_lock_irqsave(&ring->lock, flags);
+	idx = ring->host_idx;
+	next_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
+	if (next_idx == ring->hw_idx || ring->skb[idx]) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		ieee80211_free_txskb(hw, skb);
+		return;
+	}
+	dma = dma_map_single(&p->pdev->dev, skb->data, skb->len, DMA_TO_DEVICE);
+	if (dma_mapping_error(&p->pdev->dev, dma)) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		ieee80211_free_txskb(hw, skb);
+		return;
+	}
+	desc = &ring->desc[idx];
+	memset(desc, 0, sizeof(*desc));
+	rtl8812fe_put32(desc->dw[0], (u32)skb->len | (R8812F_TXDESC_SZ << 16) |
+			(is_multicast_ether_addr(hdr->addr1) ? BIT(24) : 0U));
+	rtl8812fe_put32(desc->dw[1], (u32)qsel << 8);
+	rtl8812fe_put32(desc->dw[3], BIT(8) | BIT(10));
+	rtl8812fe_put32(desc->dw[4], hw_rate);
+	bufs[0].address = (u32)(ring->desc_dma + (idx * sizeof(*desc)));
+	bufs[0].length = R8812F_TXDESC_SZ;
+	bufs[1].address = (u32)dma;
+	bufs[1].length = skb->len;
+	psb = (u32)rtl8812fe_tx_pages(R8812F_TXDESC_SZ + skb->len);
+	(void)rtl8812fe_txbd_pack(&bd, bufs, 2);
+	rtl8812fe_put32(bd.slot[0].control, R8812F_TXDESC_SZ | (psb << 16));
+	ring->bd[idx] = bd;
+	ring->skb[idx] = skb;
+	ring->skb_dma[idx] = dma;
+	dma_wmb();
+	ring->host_idx = next_idx;
+	iowrite16(next_idx, p->mmio + ring->reg_idx);
+	spin_unlock_irqrestore(&ring->lock, flags);
+}
+
+static void r8812f_bcn_work_fn(struct work_struct *work)
+{
+	struct r8812f_priv *p = container_of(work, struct r8812f_priv, bcn_work);
+	struct ieee80211_vif *vif;
+	struct sk_buff *skb;
+	struct rtl8812fe_txbd bd = { 0 };
+	struct rtl8812fe_buffer bufs[2];
+	unsigned long flags;
+	u32 flen, psb, wc;
+	u16 rn;
+
+	if (!READ_ONCE(p->started) || !READ_ONCE(p->bcn_enabled))
+		return;
+	vif = READ_ONCE(p->bcn_vif);
+	if (!vif)
+		return;
+	skb = ieee80211_beacon_get(p->hw, vif, 0);
+	if (!skb || skb->len > R8812F_MAX_BCN_LEN - R8812F_TXDESC_SZ) {
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	flen = skb->len;
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	memset(p->bcn_buf, 0, R8812F_TXDESC_SZ);
+	rtl8812fe_put32(p->bcn_buf + 0, flen | (R8812F_TXDESC_SZ << 16) | BIT(24));
+	rtl8812fe_put32(p->bcn_buf + 4, R8812F_QSEL_BCN << 8);
+	rtl8812fe_put32(p->bcn_buf + 12, BIT(8) | BIT(10));
+	rtl8812fe_put32(p->bcn_buf + 16, R8812F_RATE_6M);
+	rtl8812fe_put32(p->bcn_buf + 36, (u32)(p->bcn_seq++ & 0xfffU) << 12);
+	memcpy(p->bcn_buf + R8812F_TXDESC_SZ, skb->data, flen);
+	dev_kfree_skb_any(skb);
+	dma_wmb();
+
+	bufs[0].address = (u32)p->bcn_buf_dma;
+	bufs[0].length = R8812F_TXDESC_SZ;
+	bufs[1].address = (u32)(p->bcn_buf_dma + R8812F_TXDESC_SZ);
+	bufs[1].length = flen;
+	psb = (u32)rtl8812fe_tx_pages(R8812F_TXDESC_SZ + flen);
+	(void)rtl8812fe_txbd_pack(&bd, bufs, 2);
+	rtl8812fe_put32(bd.slot[0].control, R8812F_TXDESC_SZ | (psb << 16) | RTL8812FE_BCN_OWN);
+	*p->bcn_bd = bd;
+	dma_wmb();
+
+	iowrite16(R8812F_RSVD_BNDY, p->mmio + R_FIFO_HEAD);
+	iowrite8(ioread8(p->mmio + R_CR + 1U) | B_ENSWBCN, p->mmio + R_CR + 1U);
+	rn = (u16)((ioread16(p->mmio + R_RX_RXBD_NUM) & ~(0x6000U | BIT(15))) |
+		   (1U << B_BCNQ_4SEG_SHIFT));
+	iowrite16(rn, p->mmio + R_RX_RXBD_NUM);
+	iowrite32((u32)p->bcn_bd_dma, p->mmio + R_BCNQ_TXBD_DESA);
+	iowrite32(0U, p->mmio + R_BCNQ_TXBD_DESA + 4U);
+	iowrite32(ioread32(p->mmio + R_PCIE_CTRL) & ~B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
+	iowrite8(ioread8(p->mmio + R_BCNQ_DB) | B_BCNQ_DB, p->mmio + R_BCNQ_DB);
+	for (wc = 0; wc < 200U; wc++) {
+		if (!(ioread8(p->mmio + R_BCNQ_DB) & B_BCNQ_DB))
+			break;
+		udelay(10);
+	}
+	iowrite8(ioread8(p->mmio + R_CR + 1U) & ~B_ENSWBCN, p->mmio + R_CR + 1U);
+	iowrite16(p->bcn_int ? p->bcn_int : 100U, p->mmio + R_MBSSID_BCN_SPACE);
+	iowrite32(0x00006404U, p->mmio + R_TBTT_PROHIBIT);
+	iowrite8(0x04U, p->mmio + R_DRVERLYINT);
+	iowrite8(0x02U, p->mmio + R_BCNDMATIM);
+	iowrite16(0x003cU, p->mmio + R_ATIMWND);
+	iowrite8(0xffU, p->mmio + R_BCN_MAX_ERR);
+	iowrite16(0x3213U, p->mmio + R_BCNTCFG);
+	iowrite8(0x10U, p->mmio + R_BCN_CTRL_CLINT0);
+	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
+	iowrite8(B_EN_BCN_FUNC | B_EN_TXBCN_RPT_P0 | B_DIS_RX_BSSID_FIT,
+		 p->mmio + R_BCN_CTRL);
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+}
+
+static int load_fw_and_cal(struct r8812f_priv *p)
+{
+	const struct firmware *fw = NULL, *cal_fw = NULL;
+	u32 cfg1, ver;
+	enum rtl8812fe_result res;
+	int rc = 0;
+
+	if (!request_firmware(&cal_fw, RTL8812FE_CAL_NAME, &p->pdev->dev)) {
+		if (cal_fw->size == sizeof(p->cal) &&
+		    rtl8812fe_cal_valid((const struct rtl8812fe_cal *)cal_fw->data,
+					cal_fw->size)) {
+			memcpy(&p->cal, cal_fw->data, sizeof(p->cal));
+			p->cal_loaded = true;
+		}
+		release_firmware(cal_fw);
+	}
+	if (ioread16(p->mmio + R_MCUFW_CTRL) == 0xc078U) {
+		p->fw_ready = true;
+		return 0;
+	}
+	rc = request_firmware(&fw, RTL8812FE_FW_NAME, &p->pdev->dev);
+	if (rc)
+		return rc;
+	cfg1 = ioread32(p->mmio + R_SYS_CFG1);
+	ver = (cfg1 >> 12) & 0x0fU;
+	p->hw_sm = (struct rtl8812fe_hw){
+		.io = &p->hal,
+		.send_page = r8812f_send_page,
+		.interface_mask = RTL8812FE_PCI_MASK,
+		.cut_mask = (u8)(ver <= 5U ? (RTL8812FE_CUT_A << ver) : RTL8812FE_CUT_A),
+	};
+	res = rtl8812fe_pwr_on(&p->hw_sm);
+	if (res == RTL8812FE_OK)
+		res = rtl8812fe_fw_load(&p->hw_sm, fw->data, fw->size);
+	release_firmware(fw);
+	if (res != RTL8812FE_OK) {
+		pci_err(p->pdev, "fw bringup failed: res=%d step=%d\n", res, p->hw_sm.step);
+		return -EIO;
+	}
+	p->fw_ready = true;
+	return 0;
+}
+
+static int r8812f_start(struct ieee80211_hw *hw)
+{
+	struct r8812f_priv *p = hw->priv;
+	int rc;
+
+	mutex_lock(&p->conf_lock);
+	rc = load_fw_and_cal(p);
+	if (rc)
+		goto out;
+	load_bb_rf_tables(p);
+	init_llt_and_mac(p);
+	program_rings_hw(p);
+	write_mac_addr(p, R_MACID, p->mac_addr);
+	set_ch_bw(p, 36, 0, NL80211_CHAN_WIDTH_20);
+
+	WRITE_ONCE(p->started, true);
+	if (!p->irq_registered) {
+		rc = request_irq(p->pdev->irq, r8812f_isr, IRQF_SHARED, DRV_NAME, p);
+		if (rc) {
+			WRITE_ONCE(p->started, false);
+			goto out;
+		}
+		p->irq_registered = true;
+	}
+	refresh_himr0(p);
+	pci_info(p->pdev, "started 5GHz CH36 (cal=%u irq=%d)\n", p->cal_loaded, p->pdev->irq);
+out:
+	mutex_unlock(&p->conf_lock);
+	return rc;
+}
+
+static void r8812f_stop(struct ieee80211_hw *hw, bool suspend)
+{
+	struct r8812f_priv *p = hw->priv;
+
+	(void)suspend;
+	mutex_lock(&p->conf_lock);
+	WRITE_ONCE(p->started, false);
+	WRITE_ONCE(p->bcn_enabled, false);
+	iowrite32(0U, p->mmio + R_HIMR0);
+	iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
+	iowrite8(0xffU, p->mmio + R_TXPAUSE);
+	iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+	cancel_work_sync(&p->rx_work);
+	cancel_work_sync(&p->bcn_work);
+	pci_info(p->pdev, "stopped (rx_ok=%lu rx_err=%lu tx_ok=%lu bcn_ok=%lu bcn_err=%lu)\n",
+		 p->rx_ok_cnt, p->rx_err_cnt, p->tx_ok_cnt, p->bcn_ok_cnt, p->bcn_err_cnt);
+	mutex_unlock(&p->conf_lock);
+}
+
+static int r8812f_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct r8812f_priv *p = hw->priv;
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+
+	mutex_lock(&p->conf_lock);
+	rvif->vif = vif;
+	rvif->active = true;
+	rvif->bcn_en = false;
+	write_mac_addr(p, R_MACID, vif->addr);
+	if (vif->type == NL80211_IFTYPE_AP)
+		set_msr(p, 3U);
+	else if (vif->type == NL80211_IFTYPE_STATION)
+		set_msr(p, 2U);
+	mutex_unlock(&p->conf_lock);
+	return 0;
+}
+
+static void r8812f_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct r8812f_priv *p = hw->priv;
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+
+	mutex_lock(&p->conf_lock);
+	if (p->bcn_vif == vif) {
+		WRITE_ONCE(p->bcn_enabled, false);
+		p->bcn_vif = NULL;
+		iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
+		iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+	}
+	rvif->active = false;
+	rvif->vif = NULL;
+	set_msr(p, 0U);
+	mutex_unlock(&p->conf_lock);
+}
+
+static u8 pri_idx_from_chandef(const struct cfg80211_chan_def *cd)
+{
+	int diff = cd->chan->center_freq - cd->center_freq1;
+
+	if (cd->width == NL80211_CHAN_WIDTH_40)
+		return diff < 0 ? 1U : 2U;
+	if (cd->width == NL80211_CHAN_WIDTH_80) {
+		if (diff <= -30)
+			return 1U;
+		if (diff < 0)
+			return 2U;
+		if (diff < 20)
+			return 3U;
+		return 4U;
+	}
+	return 0U;
+}
+
+static int r8812f_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
+{
+	struct r8812f_priv *p = hw->priv;
+	const struct cfg80211_chan_def *cd = &hw->conf.chandef;
+
+	(void)radio_idx;
+	mutex_lock(&p->conf_lock);
+	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) && READ_ONCE(p->started) && cd->chan) {
+		u8 cch = (u8)ieee80211_frequency_to_channel(cd->center_freq1);
+
+		set_ch_bw(p, cch, pri_idx_from_chandef(cd), cd->width);
+	}
+	mutex_unlock(&p->conf_lock);
+	return 0;
+}
+
+static void r8812f_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+				    struct ieee80211_bss_conf *info, u64 changed)
+{
+	struct r8812f_priv *p = hw->priv;
+
+	mutex_lock(&p->conf_lock);
+	if (changed & BSS_CHANGED_BSSID && info->bssid)
+		write_mac_addr(p, R_BSSID, info->bssid);
+	if (changed & BSS_CHANGED_BEACON_INT)
+		p->bcn_int = clamp_t(u16, info->beacon_int ? info->beacon_int : 100U, 20U, 1000U);
+	if (changed & BSS_CHANGED_BEACON_ENABLED) {
+		if (info->enable_beacon) {
+			p->bcn_vif = vif;
+			WRITE_ONCE(p->bcn_enabled, true);
+			refresh_himr0(p);
+			schedule_work(&p->bcn_work);
+		} else if (p->bcn_vif == vif) {
+			WRITE_ONCE(p->bcn_enabled, false);
+			p->bcn_vif = NULL;
+			iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ,
+				  p->mmio + R_PCIE_CTRL);
+			iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+			refresh_himr0(p);
+		}
+	} else if ((changed & BSS_CHANGED_BEACON) && READ_ONCE(p->bcn_enabled)) {
+		schedule_work(&p->bcn_work);
+	}
+	mutex_unlock(&p->conf_lock);
+}
+
+static void r8812f_configure_filter(struct ieee80211_hw *hw, unsigned int changed,
+				    unsigned int *total, u64 mc)
+{
+	struct r8812f_priv *p = hw->priv;
+	u32 rcr = B_RCR_ACCEPT_BASE;
+
+	(void)changed;
+	(void)mc;
+	*total &= (FIF_ALLMULTI | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC | FIF_PROBE_REQ);
+	if (*total & FIF_OTHER_BSS)
+		rcr |= BIT(0);
+	p->rcr = rcr;
+	if (READ_ONCE(p->started))
+		iowrite32(rcr, p->mmio + R_RCR);
+}
+
+static int r8812f_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  struct ieee80211_sta *sta)
+{
+	struct r8812f_sta *rsta = (struct r8812f_sta *)sta->drv_priv;
+
+	(void)hw;
+	(void)vif;
+	rsta->macid = 1U;
+	rsta->valid = true;
+	return 0;
+}
+
+static int r8812f_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			     struct ieee80211_sta *sta)
+{
+	struct r8812f_sta *rsta = (struct r8812f_sta *)sta->drv_priv;
+
+	(void)hw;
+	(void)vif;
+	rsta->valid = false;
+	return 0;
+}
+
+static int r8812f_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  unsigned int link_id, u16 ac,
+			  const struct ieee80211_tx_queue_params *params)
+{
+	(void)hw;
+	(void)vif;
+	(void)link_id;
+	(void)ac;
+	(void)params;
+	return 0;
+}
+
+static u64 r8812f_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct r8812f_priv *p = hw->priv;
+	u32 lo, hi;
+
+	(void)vif;
+	lo = ioread32(p->mmio + R_TSFTR);
+	hi = ioread32(p->mmio + R_TSFTR + 4U);
+	return ((u64)hi << 32) | lo;
+}
+
+static void r8812f_set_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u64 tsf)
+{
+	struct r8812f_priv *p = hw->priv;
+
+	(void)vif;
+	iowrite32((u32)tsf, p->mmio + R_TSFTR);
+	iowrite32((u32)(tsf >> 32), p->mmio + R_TSFTR + 4U);
+}
+
+static void r8812f_reset_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	struct r8812f_priv *p = hw->priv;
+
+	(void)vif;
+	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
+}
+
+static const struct ieee80211_ops r8812f_ops = {
+	.tx = r8812f_tx,
+	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
+	.start = r8812f_start,
+	.stop = r8812f_stop,
+	.add_interface = r8812f_add_interface,
+	.remove_interface = r8812f_remove_interface,
+	.config = r8812f_config,
+	.bss_info_changed = r8812f_bss_info_changed,
+	.configure_filter = r8812f_configure_filter,
+	.sta_add = r8812f_sta_add,
+	.sta_remove = r8812f_sta_remove,
+	.conf_tx = r8812f_conf_tx,
+	.add_chanctx = ieee80211_emulate_add_chanctx,
+	.remove_chanctx = ieee80211_emulate_remove_chanctx,
+	.change_chanctx = ieee80211_emulate_change_chanctx,
+	.switch_vif_chanctx = ieee80211_emulate_switch_vif_chanctx,
+	.get_tsf = r8812f_get_tsf,
+	.set_tsf = r8812f_set_tsf,
+	.reset_tsf = r8812f_reset_tsf,
+};
+
+static int alloc_dma_rings(struct r8812f_priv *p)
+{
+	struct device *dev = &p->pdev->dev;
+	u32 q, i;
+
+	p->bcn_bd = dma_alloc_coherent(dev, sizeof(*p->bcn_bd), &p->bcn_bd_dma, GFP_KERNEL);
+	p->bcn_buf = dma_alloc_coherent(dev, RTL8812FE_TXPAGE_MAX_FRAME,
+					&p->bcn_buf_dma, GFP_KERNEL);
+	p->rx.bd = dma_alloc_coherent(dev, RTL8812FE_RX_RING_SIZE * sizeof(*p->rx.bd),
+				      &p->rx.bd_dma, GFP_KERNEL);
+	if (!p->bcn_bd || !p->bcn_buf || !p->rx.bd)
+		return -ENOMEM;
+
+	for (i = 0; i < RTL8812FE_RX_RING_SIZE; i++) {
+		struct sk_buff *skb = dev_alloc_skb(R8812F_RX_BUF_SZ);
+		dma_addr_t dma;
+
+		if (!skb)
+			return -ENOMEM;
+		dma = dma_map_single(dev, skb->data, R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
+		if (dma_mapping_error(dev, dma)) {
+			dev_kfree_skb_any(skb);
+			return -ENOMEM;
+		}
+		p->rx.skb[i] = skb;
+		p->rx.skb_dma[i] = dma;
+		(void)rtl8812fe_rxbd_init(&p->rx.bd[i], (u32)dma, R8812F_RX_BUF_SZ);
+	}
+
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		struct r8812f_tx_ring *ring = &p->txq[q];
+
+		spin_lock_init(&ring->lock);
+		ring->reg_idx = txq_idx[q];
+		ring->bd = dma_alloc_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->bd),
+					      &ring->bd_dma, GFP_KERNEL);
+		ring->desc = dma_alloc_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->desc),
+						&ring->desc_dma, GFP_KERNEL);
+		if (!ring->bd || !ring->desc)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static void free_tx_rings(struct r8812f_priv *p)
+{
+	struct device *dev = &p->pdev->dev;
+	u32 q, i;
+
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		struct r8812f_tx_ring *ring = &p->txq[q];
+
+		for (i = 0; i < R8812F_TX_RING_SZ; i++) {
+			if (!ring->skb[i])
+				continue;
+			dma_unmap_single(dev, ring->skb_dma[i],
+					 ring->skb[i]->len, DMA_TO_DEVICE);
+			dev_kfree_skb_any(ring->skb[i]);
+			ring->skb[i] = NULL;
+		}
+		if (ring->desc)
+			dma_free_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->desc),
+					  ring->desc, ring->desc_dma);
+		if (ring->bd)
+			dma_free_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->bd),
+					  ring->bd, ring->bd_dma);
+	}
+}
+
+static void free_dma_rings(struct r8812f_priv *p)
+{
+	struct device *dev = &p->pdev->dev;
+	u32 i;
+
+	free_tx_rings(p);
+	for (i = 0; i < RTL8812FE_RX_RING_SIZE; i++) {
+		if (!p->rx.skb[i])
+			continue;
+		dma_unmap_single(dev, p->rx.skb_dma[i],
+				 R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
+		dev_kfree_skb_any(p->rx.skb[i]);
+		p->rx.skb[i] = NULL;
+	}
+	if (p->rx.bd)
+		dma_free_coherent(dev, RTL8812FE_RX_RING_SIZE * sizeof(*p->rx.bd),
+				  p->rx.bd, p->rx.bd_dma);
+	if (p->bcn_buf)
+		dma_free_coherent(dev, RTL8812FE_TXPAGE_MAX_FRAME,
+				  p->bcn_buf, p->bcn_buf_dma);
+	if (p->bcn_bd)
+		dma_free_coherent(dev, sizeof(*p->bcn_bd), p->bcn_bd, p->bcn_bd_dma);
+}
+
+static void init_band_5g(struct r8812f_priv *p)
+{
+	memcpy(p->channels, r8812f_5g_channels, sizeof(p->channels));
+	memcpy(p->rates, r8812f_5g_rates, sizeof(p->rates));
+	p->band_5ghz.n_channels = ARRAY_SIZE(p->channels);
+	p->band_5ghz.channels = p->channels;
+	p->band_5ghz.n_bitrates = ARRAY_SIZE(p->rates);
+	p->band_5ghz.bitrates = p->rates;
+	p->band_5ghz.ht_cap.ht_supported = true;
+	p->band_5ghz.ht_cap.cap = IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
+				  IEEE80211_HT_CAP_SGI_20 | IEEE80211_HT_CAP_SGI_40;
+	p->band_5ghz.ht_cap.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
+	p->band_5ghz.ht_cap.ampdu_density = IEEE80211_HT_MPDU_DENSITY_8;
+	p->band_5ghz.ht_cap.mcs.rx_mask[0] = 0xffU;
+	p->band_5ghz.ht_cap.mcs.rx_mask[1] = 0xffU;
+	p->band_5ghz.ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
+	p->band_5ghz.vht_cap.vht_supported = true;
+	p->band_5ghz.vht_cap.cap = IEEE80211_VHT_CAP_MAX_MPDU_LENGTH_11454 |
+				   IEEE80211_VHT_CAP_SHORT_GI_80 |
+				   IEEE80211_VHT_CAP_RXLDPC |
+				   (3U << IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT);
+	p->band_5ghz.vht_cap.vht_mcs.rx_mcs_map = cpu_to_le16(0xfffaU);
+	p->band_5ghz.vht_cap.vht_mcs.tx_mcs_map = cpu_to_le16(0xfffaU);
+}
+
+static void r8812f_setup_wiphy(struct pci_dev *pdev, struct ieee80211_hw *hw,
+			       struct r8812f_priv *p)
+{
+	int rc;
+
+	rc = of_get_mac_address(pdev->dev.of_node, p->mac_addr);
+	if (rc || !is_valid_ether_addr(p->mac_addr)) {
+		eth_random_addr(p->mac_addr);
+		pci_warn(pdev, "no DT MAC, using local address\n");
+	}
+	SET_IEEE80211_PERM_ADDR(hw, p->mac_addr);
+	init_band_5g(p);
+	hw->wiphy->bands[NL80211_BAND_5GHZ] = &p->band_5ghz;
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION);
+	hw->wiphy->iface_combinations = r8812f_combs;
+	hw->wiphy->n_iface_combinations = ARRAY_SIZE(r8812f_combs);
+	hw->wiphy->max_scan_ssids = 4;
+	ieee80211_hw_set(hw, SIGNAL_DBM);
+	ieee80211_hw_set(hw, SPECTRUM_MGMT);
+	ieee80211_hw_set(hw, MFP_CAPABLE);
+	hw->queues = 4;
+	hw->max_rates = 2;
+	hw->max_rate_tries = 7;
+	hw->sta_data_size = sizeof(struct r8812f_sta);
+	hw->vif_data_size = sizeof(struct r8812f_vif);
+}
+
+static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
+{
+	struct ieee80211_hw *hw;
+	struct r8812f_priv *p;
+	struct rtl8812fe_txpage_cfg tcfg;
+	int rc;
+
+	(void)id;
+	rc = pci_enable_device_mem(pdev);
+	if (rc)
+		return rc;
+	if (pci_resource_len(pdev, RTL8812FE_BAR) != RTL8812FE_BAR_SIZE) {
+		rc = -ENODEV;
+		goto err_dis;
+	}
+	rc = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (rc)
+		goto err_dis;
+	rc = pcim_iomap_regions(pdev, BIT(RTL8812FE_BAR), DRV_NAME);
+	if (rc)
+		goto err_dis;
+
+	hw = ieee80211_alloc_hw(sizeof(*p), &r8812f_ops);
+	if (!hw) {
+		rc = -ENOMEM;
+		goto err_dis;
+	}
+	SET_IEEE80211_DEV(hw, &pdev->dev);
+	p = hw->priv;
+	p->pdev = pdev;
+	p->hw = hw;
+	p->mmio = pcim_iomap_table(pdev)[RTL8812FE_BAR];
+	p->hal = (struct rtl8812fe_hal){
+		.ctx = p, .read8 = hal_r8, .write8 = hal_w8, .read16 = hal_r16,
+		.write16 = hal_w16, .read32 = hal_r32, .write32 = hal_w32, .udelay = hal_ud,
+	};
+	mutex_init(&p->conf_lock);
+	spin_lock_init(&p->himr_lock);
+	spin_lock_init(&p->bcn_lock);
+	INIT_WORK(&p->rx_work, r8812f_rx_work_fn);
+	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
+	pci_set_master(pdev);
+	p->master_set = true;
+
+	rc = alloc_dma_rings(p);
+	if (rc)
+		goto err_dma;
+	tcfg = (struct rtl8812fe_txpage_cfg){
+		.ops = &r8812f_tp_ops, .ctx = p, .buf = p->bcn_buf,
+		.buf_cap = RTL8812FE_TXPAGE_MAX_FRAME, .dma_addr = (u32)p->bcn_buf_dma,
+		.timeout_us = 10000U,
+	};
+	if (rtl8812fe_txpage_init(&p->txpage, &tcfg) != RTL8812FE_TXPAGE_OK) {
+		rc = -EINVAL;
+		goto err_dma;
+	}
+
+	r8812f_setup_wiphy(pdev, hw, p);
+	pci_set_drvdata(pdev, hw);
+	rc = ieee80211_register_hw(hw);
+	if (rc)
+		goto err_dma;
+	pci_info(pdev, "registered rtl8812fe 5GHz mac80211 radio\n");
+	return 0;
+
+err_dma:
+	free_dma_rings(p);
+	if (p->master_set)
+		pci_clear_master(pdev);
+	pci_set_drvdata(pdev, NULL);
+	ieee80211_free_hw(hw);
+err_dis:
+	pci_disable_device(pdev);
+	return rc;
+}
+
+static void r8812f_remove(struct pci_dev *pdev)
+{
+	struct ieee80211_hw *hw = pci_get_drvdata(pdev);
+	struct r8812f_priv *p;
+
+	if (!hw)
+		return;
+	p = hw->priv;
+	ieee80211_unregister_hw(hw);
+	if (p->irq_registered) {
+		free_irq(pdev->irq, p);
+		p->irq_registered = false;
+	}
+	free_dma_rings(p);
+	if (p->master_set)
+		pci_clear_master(pdev);
+	pci_set_drvdata(pdev, NULL);
+	ieee80211_free_hw(hw);
+	pci_disable_device(pdev);
+}
+
+static const struct pci_device_id r8812f_ids[] = {
+	{ PCI_DEVICE(RTL8812FE_VENDOR_ID, RTL8812FE_DEVICE_ID) },
+	{}
+};
+MODULE_DEVICE_TABLE(pci, r8812f_ids);
+
+static struct pci_driver r8812f_driver = {
+	.name = DRV_NAME,
+	.id_table = r8812f_ids,
+	.probe = r8812f_probe,
+	.remove = r8812f_remove,
+};
+module_pci_driver(r8812f_driver);
+
+MODULE_DESCRIPTION("Realtek RTL8812FR 5 GHz PCIe mac80211 driver");
+MODULE_LICENSE("GPL v2");

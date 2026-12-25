@@ -21,6 +21,7 @@
 #include <linux/workqueue.h>
 #include <net/mac80211.h>
 
+#include "rtl8812fe_debugfs.h"
 #include "rtl8812fe_hw.h"
 #include "rtl8812fe_proto.h"
 #include "rtl8812fe_rx.h"
@@ -277,6 +278,7 @@ struct r8812f_priv {
 	struct ieee80211_channel channels[9];
 	struct ieee80211_rate rates[8];
 	struct ieee80211_supported_band band_5ghz;
+	struct rtl8812fe_debugfs dbg;
 };
 
 static const u16 txq_desa[R8812F_NUM_TXQ] = {
@@ -957,24 +959,82 @@ static bool rx_hw_idx_valid(u16 raw_hw, u16 *out_idx)
 	return true;
 }
 
-static void deliver_rx_frame(struct r8812f_priv *p, const struct sk_buff *skb,
+static enum rate_info_bw decode_rx_bw(u8 bw_mhz, enum mac80211_rx_encoding enc)
+{
+	if (enc == RX_ENC_LEGACY)
+		return RATE_INFO_BW_20;
+	if (bw_mhz == RTL8812FE_RX_BW_80MHZ && enc == RX_ENC_VHT)
+		return RATE_INFO_BW_80;
+	if (bw_mhz == RTL8812FE_RX_BW_40MHZ)
+		return RATE_INFO_BW_40;
+	return RATE_INFO_BW_20;
+}
+
+static void apply_rx_vht_rate(u8 rate, struct ieee80211_rx_status *rxs)
+{
+	rxs->encoding = RX_ENC_VHT;
+	if (rate >= RTL8812FE_RATE_VHT2SS_MCS0) {
+		rxs->nss = 2U;
+		rxs->rate_idx = (u8)(rate - RTL8812FE_RATE_VHT2SS_MCS0);
+	} else {
+		rxs->nss = 1U;
+		rxs->rate_idx = (u8)(rate - RTL8812FE_RATE_VHT1SS_MCS0);
+	}
+}
+
+static void apply_rx_rate(const struct rtl8812fe_rx_metadata *meta,
+			  struct ieee80211_rx_status *rxs)
+{
+	u8 rate = meta->rx_rate;
+
+	if (rate >= RTL8812FE_RATE_VHT1SS_MCS0 &&
+	    rate <= RTL8812FE_RATE_VHT2SS_MCS9) {
+		apply_rx_vht_rate(rate, rxs);
+	} else if (rate >= RTL8812FE_RATE_MCS0 &&
+		   rate <= RTL8812FE_RATE_MCS15) {
+		rxs->encoding = RX_ENC_HT;
+		rxs->rate_idx = (u8)(rate - RTL8812FE_RATE_MCS0);
+	} else if (rate >= RTL8812FE_RATE_6M &&
+		   rate <= RTL8812FE_RATE_54M) {
+		rxs->encoding = RX_ENC_LEGACY;
+		rxs->rate_idx = (u8)(rate - RTL8812FE_RATE_6M);
+	} else {
+		rxs->encoding = RX_ENC_LEGACY;
+		rxs->rate_idx = 0U;
+	}
+	rxs->bw = decode_rx_bw(meta->bw_mhz, rxs->encoding);
+}
+
+static void deliver_rx_frame(struct r8812f_priv *p,
+			     const struct rtl8812fe_rxbd *bd,
+			     const struct sk_buff *skb,
 			     const struct rtl8812fe_rx_completion *comp)
 {
 	struct sk_buff *nskb = dev_alloc_skb(comp->length);
+	struct rtl8812fe_rx_metadata meta;
 	struct ieee80211_rx_status *rxs;
 	u8 ch;
 
 	if (!nskb)
 		return;
 	rxs = IEEE80211_SKB_RXCB(nskb);
+	memset(rxs, 0, sizeof(*rxs));
 	ch = READ_ONCE(p->cur_pri_ch);
 	if (!ch)
 		ch = READ_ONCE(p->cur_ch);
 	skb_put_data(nskb, skb->data + comp->offset, comp->length);
 	rxs->band = NL80211_BAND_5GHZ;
 	rxs->freq = ieee80211_channel_to_frequency(ch ? ch : 36U, NL80211_BAND_5GHZ);
-	rxs->rate_idx = 0;
-	rxs->signal = -60;
+	if (rtl8812fe_rx_meta((const u8 *)bd, sizeof(*bd), skb->data,
+			      R8812F_RX_BUF_SZ, &meta)) {
+		apply_rx_rate(&meta, rxs);
+		rxs->signal = meta.has_rssi ? meta.rssi_dbm : -60;
+	} else {
+		rxs->encoding = RX_ENC_LEGACY;
+		rxs->bw = RATE_INFO_BW_20;
+		rxs->rate_idx = 0;
+		rxs->signal = -60;
+	}
 	ieee80211_rx_irqsafe(p->hw, nskb);
 	p->rx_ok_cnt++;
 }
@@ -998,7 +1058,7 @@ static void drain_rx_ring(struct r8812f_priv *p)
 		if (rtl8812fe_rx_parse((const u8 *)&rx->bd[idx], sizeof(rx->bd[idx]),
 				       skb->data, R8812F_RX_BUF_SZ, &comp) &&
 		    !comp.crc_error && !comp.icv_error && comp.length >= 10U)
-			deliver_rx_frame(p, skb, &comp);
+			deliver_rx_frame(p, &rx->bd[idx], skb, &comp);
 		else
 			p->rx_err_cnt++;
 		dma_sync_single_for_device(&p->pdev->dev, rx->skb_dma[idx],
@@ -2061,6 +2121,49 @@ static void r8812f_setup_wiphy(struct pci_dev *pdev, struct ieee80211_hw *hw,
 	hw->vif_data_size = sizeof(struct r8812f_vif);
 }
 
+#ifdef CONFIG_DEBUG_FS
+static void r8812f_dbg_snapshot(void *ctx, struct rtl8812fe_dbg_snapshot *snap)
+{
+	struct r8812f_priv *p = ctx;
+
+	memset(snap, 0, sizeof(*snap));
+	mutex_lock(&p->conf_lock);
+	snap->started = READ_ONCE(p->started);
+	snap->cal_loaded = p->cal_loaded;
+	snap->cur_pri_ch = READ_ONCE(p->cur_pri_ch);
+	snap->cur_ch = p->cur_ch;
+	snap->cur_bw = (u8)READ_ONCE(p->cur_bw);
+	snap->cur_pri = READ_ONCE(p->cur_pri);
+	snap->cur_pri40 = READ_ONCE(p->cur_pri40);
+	snap->rx_ok = READ_ONCE(p->rx_ok_cnt);
+	snap->rx_err = READ_ONCE(p->rx_err_cnt);
+	snap->tx_ok = READ_ONCE(p->tx_ok_cnt);
+	snap->bcn_ok = READ_ONCE(p->bcn_ok_cnt);
+	snap->bcn_err = READ_ONCE(p->bcn_err_cnt);
+	if (snap->started) {
+		snap->regs_valid = true;
+		snap->rcr = ioread32(p->mmio + R_RCR);
+		snap->msr = ioread8(p->mmio + R_MSR);
+		snap->cr = ioread32(p->mmio + R_CR);
+		snap->hisr0 = ioread32(p->mmio + R_HISR0);
+	}
+	mutex_unlock(&p->conf_lock);
+}
+
+static void r8812f_register_debugfs(struct ieee80211_hw *hw,
+				    struct r8812f_priv *p)
+{
+	rtl8812fe_debugfs_init(hw, &p->dbg, p, r8812f_dbg_snapshot);
+}
+#else
+static inline void r8812f_register_debugfs(struct ieee80211_hw *hw,
+					   struct r8812f_priv *p)
+{
+	(void)hw;
+	(void)p;
+}
+#endif
+
 static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ieee80211_hw *hw;
@@ -2126,6 +2229,7 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	rc = ieee80211_register_hw(hw);
 	if (rc)
 		goto err_dma;
+	r8812f_register_debugfs(hw, p);
 	pci_info(pdev, "registered rtl8812fe 5GHz mac80211 radio\n");
 	return 0;
 
@@ -2148,6 +2252,7 @@ static void r8812f_remove(struct pci_dev *pdev)
 	if (!hw)
 		return;
 	p = hw->priv;
+	rtl8812fe_debugfs_remove(&p->dbg);
 	ieee80211_unregister_hw(hw);
 	spin_lock_irqsave(&p->himr_lock, flags);
 	WRITE_ONCE(p->started, false);

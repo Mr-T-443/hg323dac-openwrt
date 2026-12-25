@@ -3,8 +3,10 @@
  * Pure C11 freestanding RTL8812F H2C rate-adaptation and C2H TX-report codec.
  *
  * Command IDs and C2H layouts follow the Realtek 88XX HALMAC / vendor driver
- * convention (verified C2H IDs match sibling rtl8192fe/src/reg.h).  H2C
- * mailbox registers (0x1320..0x132c) are defined in rtl8812fe_proto.h.
+ * convention (verified C2H IDs match sibling rtl8192fe/src/reg.h).  MMIO
+ * HMEBOX mailbox registers (0x01cc/0x01d0/0x01f0) are defined below; note
+ * that rtl8812fe_proto.h offsets 0x1320..0x132c correspond to H2CQ TXBD
+ * queue registers (DESA/NUM/IDX) alongside H2CQ_CSR (0x1330) on 88XX silicon.
  * Do not enable firmware RA (clear TXDESC USERATE) on live hardware until
  * H2C_CMD_MACID_CFG and C2H TX-report round-trips are verified on target.
  */
@@ -17,6 +19,11 @@
 #define RTL8812FE_H2C_MAX_MACID		127U
 #define RTL8812FE_H2C_MAX_RSSI		100U
 #define RTL8812FE_H2C_MAX_HMEBOX	4U
+
+/* Realtek 88XX / HALMAC V0 4-slot 8-byte MMIO H2C mailbox registers. */
+#define RTL8812FE_REG_HMETFR		0x01ccU
+#define RTL8812FE_REG_HMEBOX0		0x01d0U
+#define RTL8812FE_REG_HMEBOX0_EX	0x01f0U
 
 /* Realtek 88XX / RTL8812F H2C command IDs. */
 #define RTL8812FE_H2C_CMD_MACID_CFG	0x40U
@@ -85,6 +92,19 @@ struct rtl8812fe_macid_cfg {
 	u32 rate_mask;		/* 32-bit 88XX rate mask */
 };
 
+struct rtl8812fe_h2c_ra_params {
+	u8 macid;		/* 0..127 */
+	u8 bw;			/* RTL8812FE_BW_{20,40,80}MHZ */
+	bool is_vht;
+	bool is_ht;
+	u8 nss;			/* 1..2 */
+	u8 max_mcs;		/* peer max MCS index */
+	bool sgi;
+	bool ldpc;
+	bool stbc;
+	bool no_update;
+};
+
 struct rtl8812fe_rssi_cfg {
 	u8 macid;		/* 0..127 */
 	u8 rssi;		/* 0..100 (PWDB percentage scale) */
@@ -125,6 +145,11 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_rate_mask(u8 raid, u8 bw, u8 nss,
 
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_macid_cfg(
 	const struct rtl8812fe_macid_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN]);
+enum rtl8812fe_h2c_status rtl8812fe_h2c_build_ra_pkt(
+	const struct rtl8812fe_h2c_ra_params *params,
+	u8 out[RTL8812FE_H2C_PKT_LEN]);
+enum rtl8812fe_h2c_status rtl8812fe_h2c_box_regs(
+	u8 slot, u16 *box_reg, u16 *ext_reg);
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	const struct rtl8812fe_rssi_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN]);
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_txrpt_req(

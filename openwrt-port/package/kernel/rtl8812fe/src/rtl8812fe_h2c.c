@@ -150,6 +150,52 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_macid_cfg(
 	return RTL8812FE_H2C_OK;
 }
 
+enum rtl8812fe_h2c_status rtl8812fe_h2c_build_ra_pkt(
+	const struct rtl8812fe_h2c_ra_params *params,
+	u8 out[RTL8812FE_H2C_PKT_LEN])
+{
+	struct rtl8812fe_macid_cfg cfg;
+	enum rtl8812fe_h2c_status st;
+	u8 raid = 0U;
+	u32 mask = 0U;
+
+	if (!params || !out)
+		return RTL8812FE_H2C_ERR_ARG;
+	st = rtl8812fe_h2c_select_raid(params->is_vht, params->is_ht,
+				       params->nss, &raid);
+	if (st != RTL8812FE_H2C_OK)
+		return st;
+	st = rtl8812fe_h2c_rate_mask(raid, params->bw, params->nss,
+				     params->max_mcs, &mask);
+	if (st != RTL8812FE_H2C_OK)
+		return st;
+
+	cfg = (struct rtl8812fe_macid_cfg){
+		.macid = params->macid,
+		.raid = raid,
+		.bw = params->bw,
+		.sgi = params->sgi,
+		.ldpc = params->ldpc,
+		.stbc = params->stbc,
+		.no_update = params->no_update,
+		.rate_mask = mask,
+	};
+	return rtl8812fe_h2c_encode_macid_cfg(&cfg, out);
+}
+
+enum rtl8812fe_h2c_status rtl8812fe_h2c_box_regs(
+	u8 slot, u16 *box_reg, u16 *ext_reg)
+{
+	if (!box_reg || !ext_reg)
+		return RTL8812FE_H2C_ERR_ARG;
+	if (slot >= RTL8812FE_H2C_MAX_HMEBOX)
+		return RTL8812FE_H2C_ERR_RANGE;
+
+	*box_reg = (u16)(RTL8812FE_REG_HMEBOX0 + (u16)slot * 4U);
+	*ext_reg = (u16)(RTL8812FE_REG_HMEBOX0_EX + (u16)slot * 4U);
+	return RTL8812FE_H2C_OK;
+}
+
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	const struct rtl8812fe_rssi_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN])
 {

@@ -26,6 +26,9 @@ struct rtl8812fe_dbg_snapshot {
 	unsigned long ampdu_active;
 	unsigned long bcn_ok;
 	unsigned long bcn_err;
+	bool h2c_ra_enable;
+	unsigned long h2c_tx_ok;
+	unsigned long h2c_tx_err;
 	bool regs_valid;
 	u32 rcr;
 	u8 msr;

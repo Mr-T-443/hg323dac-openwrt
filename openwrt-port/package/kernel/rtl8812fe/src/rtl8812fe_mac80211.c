@@ -84,7 +84,7 @@
 #define R_RETRY_LIMIT			0x042aU
 #define R_RRSR				0x0440U
 #define R_CCK_CHECK			0x0454U
-#define R_BCNQ1_BDNY_V1			0x0457U
+#define R_BCNQ1_BDNY_V1			0x0456U
 #define R_EDCA_VO			0x0500U
 #define R_EDCA_VI			0x0504U
 #define R_EDCA_BE			0x0508U
@@ -137,6 +137,7 @@
 #define B_BKDOK				BIT(5)
 #define B_MGTDOK			BIT(6)
 #define B_HIGHDOK			BIT(7)
+#define B_BCNDMAINT0			BIT(20)
 #define B_TXBCN0OK			BIT(25)
 #define B_TXBCN0ERR			BIT(26)
 #define B_ENSWBCN			BIT(0) /* byte 0x0101 */
@@ -550,6 +551,13 @@ static void load_bb_rf_tables(struct r8812f_priv *p)
 	bb_mask(p, 0x18acU, 0x1f0U, 1U);
 	bb_mask(p, 0x41acU, 0x1f0U, 1U);
 	bb_mask(p, 0x0c30U, 0xfffU, 0x494U);
+	/* ODM_POST_SETTING: 3-wire + OFDM/CCK BB blocks + 2T2R TX path */
+	iowrite32(ioread32(p->mmio + 0x180cU) | BIT(28) | 0x03U, p->mmio + 0x180cU);
+	iowrite32(ioread32(p->mmio + 0x410cU) | BIT(28) | 0x03U, p->mmio + 0x410cU);
+	bb_mask(p, 0x1c3cU, 0x03U, 0x03U);
+	bb_mask(p, 0x0820U, 0xffU, 0x33U);
+	bb_mask(p, 0x1e2cU, 0xffffU, 0x0404U);
+	bb_reset(p);
 }
 
 static bool tp_submit(void *ctx, const struct rtl8812fe_txbd *bd, u32 dma, u32 len)
@@ -612,10 +620,37 @@ static bool r8812f_send_page(void *ctx, const u8 *data, u32 len)
 	return rtl8812fe_txpage_send_page(&p->txpage, data, len);
 }
 
+static void init_mac_clk_and_ptcl(struct r8812f_priv *p)
+{
+	/* halmac_init_8812f: BB macro, PHY_REQ_DELAY, MAC 80M clk, PTCL/EOF */
+	iowrite8(ioread8(p->mmio + 0x1002U) | 0x03U, p->mmio + 0x1002U);
+	iowrite8((ioread8(p->mmio + 0x1103U) & 0xf0U) | 0x0cU, p->mmio + 0x1103U);
+	iowrite32(ioread32(p->mmio + 0x0024U) & ~(BIT(20) | BIT(21)), p->mmio + 0x0024U);
+	iowrite8(80U, p->mmio + 0x055cU);
+	iowrite8(80U, p->mmio + 0x0638U);
+	iowrite8(ioread8(p->mmio + 0x0577U) | 0x0bU, p->mmio + 0x0577U);
+	iowrite8(ioread8(p->mmio + 0x0525U) | 0x07U, p->mmio + 0x0525U);
+	iowrite8(ioread8(p->mmio + 0x045eU) | BIT(2), p->mmio + 0x045eU);
+	iowrite8(ioread8(p->mmio + 0x05f1U) | BIT(0), p->mmio + 0x05f1U);
+	iowrite32((ioread32(p->mmio + 0x0c98U) & 0x80ffffffU) |
+		  BIT(31) | (0x20U << 24), p->mmio + 0x0c98U);
+	iowrite8(0x00U, p->mmio + 0x0574U);
+	iowrite32(0U, p->mmio + 0x0484U);
+	iowrite32(0U, p->mmio + 0x0488U);
+	iowrite32(0U, p->mmio + 0x04d0U);
+	iowrite32(0U, p->mmio + 0x04d4U);
+	iowrite32(0U, p->mmio + 0x1450U);
+	iowrite32(0U, p->mmio + 0x1454U);
+	iowrite32(0U, p->mmio + 0x1458U);
+	iowrite32(0U, p->mmio + 0x145cU);
+	iowrite16(0xffffU, p->mmio + 0x04e2U);
+}
+
 static void init_llt_and_mac(struct r8812f_priv *p)
 {
 	u32 i, pc;
 
+	init_mac_clk_and_ptcl(p);
 	iowrite8(0xffU, p->mmio + R_CR);
 	iowrite16(R8812F_PG_HQ, p->mmio + R_FIFOPAGE_INFO_1);
 	iowrite16(R8812F_PG_LQ, p->mmio + R_FIFOPAGE_INFO_2);
@@ -641,8 +676,8 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 		udelay(10);
 	}
 
-	iowrite32((2U << 4) | (1U << 7) | (2U << 10) | (1U << 13) |
-		  (3U << 19) | 1U, p->mmio + R_TXDMA_PQ_MAP);
+	/* HALMAC_RQPN_PCIE_8812F 2-bit fields + BIT_RXDMA_ARBBW_EN */
+	iowrite32(0x0000c5a1U, p->mmio + R_TXDMA_PQ_MAP);
 	iowrite16(BIT(5), p->mmio + R_SECCFG); /* SW crypto only */
 	iowrite8(0x04U, p->mmio + R_RX_DRVINFO_SZ);
 	iowrite8(0x09U, p->mmio + R_SLOT);
@@ -662,7 +697,7 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 	iowrite32(0x005ea328U, p->mmio + R_EDCA_VI);
 	iowrite32(0x005ea42bU, p->mmio + R_EDCA_BE);
 	iowrite32(0x0000a44fU, p->mmio + R_EDCA_BK);
-	iowrite32(ioread32(p->mmio + R_TCR) | 0x0000f230U, p->mmio + R_TCR);
+	iowrite32(ioread32(p->mmio + R_TCR) | 0x0000f23cU, p->mmio + R_TCR);
 	iowrite8(ioread8(p->mmio + R_TIMER0_SRC_SEL) & ~0x70U, p->mmio + R_TIMER0_SRC_SEL);
 	iowrite8(0xffU, p->mmio + R_HIQ_NO_LMT_EN);
 	iowrite32(0xffffffffU, p->mmio + R_MAR);
@@ -682,7 +717,8 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 	pc |= B_RXTAG_MODE | (7U << B_PCIE_MAX_TXDMA_SH) |
 	      (7U << B_PCIE_MAX_RXDMA_SH) | B_STOP_BCNQ;
 	iowrite32(pc, p->mmio + R_PCIE_CTRL);
-	iowrite8(0x00U, p->mmio + R_TXPAUSE);
+	iowrite16(0x0000U, p->mmio + R_TXPAUSE);
+	iowrite32(0xffffffffU, p->mmio + 0x0210U);
 	iowrite32(0xffffffffU, p->mmio + R_HISR0);
 	iowrite32(0xffffffffU, p->mmio + R_HISR1);
 	p->rcr = B_RCR_ACCEPT_BASE;
@@ -734,7 +770,7 @@ static u32 calc_himr0(struct r8812f_priv *p)
 		B_BKDOK | B_MGTDOK | B_HIGHDOK;
 
 	if (READ_ONCE(p->bcn_enabled))
-		m |= B_TXBCN0OK | B_TXBCN0ERR;
+		m |= B_BCNDMAINT0 | B_TXBCN0OK | B_TXBCN0ERR;
 	return m;
 }
 
@@ -852,6 +888,8 @@ static irqreturn_t r8812f_isr(int irq, void *dev_id)
 		p->bcn_ok_cnt++;
 	if (hisr0 & B_TXBCN0ERR)
 		p->bcn_err_cnt++;
+	if ((hisr0 & B_BCNDMAINT0) && READ_ONCE(p->bcn_enabled))
+		schedule_work(&p->bcn_work);
 	schedule_work(&p->rx_work);
 	return IRQ_HANDLED;
 }

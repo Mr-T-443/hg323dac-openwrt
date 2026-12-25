@@ -18,6 +18,7 @@
 #define RTL8812FE_H2C_PKT_LEN		8U
 #define RTL8812FE_H2C_MAX_MACID		127U
 #define RTL8812FE_H2C_MAX_RSSI		100U
+#define RTL8812FE_H2C_RSSI_OFFSET_DBM	110
 #define RTL8812FE_H2C_MAX_HMEBOX	4U
 
 /* Realtek 88XX / HALMAC V0 4-slot 8-byte MMIO H2C mailbox registers. */
@@ -151,8 +152,17 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_build_ra_pkt(
 	u8 out[RTL8812FE_H2C_PKT_LEN]);
 enum rtl8812fe_h2c_status rtl8812fe_h2c_box_regs(
 	u8 slot, u16 *box_reg, u16 *ext_reg);
+/*
+ * H2C_CMD_RSSI_SETTING (0x42) 8-byte Hal88XX/HALMAC mailbox layout:
+ * byte 0: cmd_id (0x42), byte 1: macid (0..127), byte 2: reserved (0x00),
+ * byte 3: PWDB rssi (0..100, bits 6:0), byte 4 bit 0: is_ra_reset.
+ */
+u8 rtl8812fe_h2c_rssi_from_dbm(int rssi_dbm);
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	const struct rtl8812fe_rssi_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN]);
+enum rtl8812fe_h2c_status rtl8812fe_h2c_build_rssi_pkt(
+	u8 macid, int rssi_dbm, bool is_ra_reset,
+	u8 out[RTL8812FE_H2C_PKT_LEN]);
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_txrpt_req(
 	const struct rtl8812fe_txrpt_req *req, u8 out[RTL8812FE_H2C_PKT_LEN]);
 

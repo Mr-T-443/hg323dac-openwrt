@@ -340,11 +340,11 @@ static void rtl92fe_clear_vif_hw_regs(struct rtl92fe_priv *priv, u8 port)
 
 static bool rtl92fe_cam_handle_error(struct rtl92fe_priv *priv, u8 slot, int rc)
 {
-	unsigned long flags;
-
 	lockdep_assert_held(&priv->conf_mutex);
 	priv->cam_err_cnt++;
 	if (rc == -EIO || pci_channel_offline(priv->pdev)) {
+		unsigned long flags;
+
 		/* Fence software rearm without writing a possibly dead BAR. */
 		spin_lock_irqsave(&priv->himr_lock, flags);
 		WRITE_ONCE(priv->hw_failed, true);
@@ -394,24 +394,12 @@ static u32 rtl92fe_edca_word(const struct ieee80211_tx_queue_params *p, u8 slot)
 	       ((u32)ecw_min << 8) | aifs;
 }
 
-static void rtl92fe_apply_mac_policy(struct rtl92fe_priv *priv)
+static void rtl92fe_program_edca(struct rtl92fe_priv *priv,
+				 const struct rtl92fe_vif *owner, u8 slot)
 {
 	/* The defaults below match the RFE3 table entries at 0x500..0x50f. */
 	static const u32 default_edca[4] = { 0x002fa226, 0x005ea328, 0x005ea42b, 0x0000a44f };
-	struct rtl92fe_vif *owner = rtl92fe_policy_owner(priv);
-	struct ieee80211_bss_conf *bss = owner ? &owner->vif->bss_conf : NULL;
-	u8 slot = bss && READ_ONCE(bss->use_short_slot) ? 9 : 20;
 	unsigned int ac;
-
-	lockdep_assert_held(&priv->conf_mutex);
-	if (!rtl92fe_io_active(priv))
-		return;
-
-	priv->rrsr_rates = bss ? READ_ONCE(bss->basic_rates) & RTL92FE_LEGACY_RATES : 0;
-	WRITE_ONCE(priv->short_preamble, bss && READ_ONCE(bss->use_short_preamble));
-	WRITE_ONCE(priv->cts_prot, bss && READ_ONCE(bss->use_cts_prot));
-	rtl_w8(priv, REG_SLOT, slot);
-	rtl92fe_program_rrsr(priv);
 
 	for (ac = 0; ac < ARRAY_SIZE(default_edca); ac++) {
 		u32 word = default_edca[ac];
@@ -422,13 +410,63 @@ static void rtl92fe_apply_mac_policy(struct rtl92fe_priv *priv)
 	}
 }
 
+static void rtl92fe_apply_mac_policy(struct rtl92fe_priv *priv)
+{
+	struct rtl92fe_vif *owner = rtl92fe_policy_owner(priv);
+	struct ieee80211_bss_conf *bss = owner ? &owner->vif->bss_conf : NULL;
+	u8 slot = bss && READ_ONCE(bss->use_short_slot) ? 9 : 20;
+
+	lockdep_assert_held(&priv->conf_mutex);
+	if (!rtl92fe_io_active(priv))
+		return;
+
+	priv->rrsr_rates = bss ? READ_ONCE(bss->basic_rates) & RTL92FE_LEGACY_RATES : 0;
+	WRITE_ONCE(priv->short_preamble, bss && READ_ONCE(bss->use_short_preamble));
+	WRITE_ONCE(priv->cts_prot, bss && READ_ONCE(bss->use_cts_prot));
+	rtl_w8(priv, REG_SLOT, slot);
+	rtl92fe_program_rrsr(priv);
+	rtl92fe_program_edca(priv, owner, slot);
+}
+
+static int rtl92fe_alloc_vif_port(const struct rtl92fe_priv *priv,
+				  enum nl80211_iftype type)
+{
+	if (type == NL80211_IFTYPE_AP)
+		return priv->vifs[0] ? -1 : 0;
+	return priv->vifs[1] ? -1 : 1;
+}
+
+static int rtl92fe_program_vif_hw(struct rtl92fe_priv *priv,
+				  const struct ieee80211_vif *vif,
+				  struct rtl92fe_vif *rvif, u8 port)
+{
+	u32 msr = (vif->type == NL80211_IFTYPE_AP) ? MSR_AP : MSR_NOLINK;
+	int rc;
+
+	rtl92fe_write_mac_addr_reg(priv, port == 0 ? REG_MACID : REG_MACID1, vif->addr);
+	if (vif->type == NL80211_IFTYPE_AP)
+		rtl92fe_write_mac_addr_reg(priv, port == 0 ? REG_BSSID : REG_BSSID1,
+					   vif->addr);
+	rtl92fe_set_port_msr(priv, port, msr);
+	rc = rtl92fe_set_mbidcam(priv, port, vif->addr, true);
+	if (rc) {
+		priv->vifs[port] = NULL;
+		rvif->active = false;
+		if (rtl92fe_cam_handle_error(priv, port, rc))
+			rtl92fe_clear_vif_hw_regs(priv, port);
+		return rc;
+	}
+	if (priv->vifs[1])
+		rtl92fe_set_rcr(priv, priv->rcr | BIT_ENMBID);
+	rtl92fe_apply_mac_policy(priv);
+	return 0;
+}
+
 static int rtl92fe_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct rtl92fe_priv *priv = hw->priv;
 	struct rtl92fe_vif *rvif = (struct rtl92fe_vif *)vif->drv_priv;
-	int port = -1;
-	u32 msr;
-	int rc;
+	int port, rc;
 
 	if (vif->type == NL80211_IFTYPE_AP_VLAN)
 		return 0;
@@ -438,13 +476,7 @@ static int rtl92fe_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *
 		mutex_unlock(&priv->conf_mutex);
 		return -ENODEV;
 	}
-	if (vif->type == NL80211_IFTYPE_AP) {
-		if (!priv->vifs[0])
-			port = 0;
-	} else {
-		if (!priv->vifs[1])
-			port = 1;
-	}
+	port = rtl92fe_alloc_vif_port(priv, vif->type);
 	if (port < 0) {
 		mutex_unlock(&priv->conf_mutex);
 		return -ENOSPC;
@@ -456,36 +488,9 @@ static int rtl92fe_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *
 	rvif->active = true;
 	priv->vifs[port] = rvif;
 
-	rtl92fe_write_mac_addr_reg(priv, port == 0 ? REG_MACID : REG_MACID1, vif->addr);
-
-	switch (vif->type) {
-	case NL80211_IFTYPE_AP:
-		msr = MSR_AP;
-		rtl92fe_write_mac_addr_reg(priv, port == 0 ? REG_BSSID : REG_BSSID1,
-					   vif->addr);
-		break;
-	case NL80211_IFTYPE_STATION:
-		msr = MSR_NOLINK;
-		break;
-	default:
-		msr = MSR_NOLINK;
-		break;
-	}
-	rtl92fe_set_port_msr(priv, (u8)port, msr);
-	rc = rtl92fe_set_mbidcam(priv, (u8)port, vif->addr, true);
-	if (rc) {
-		priv->vifs[port] = NULL;
-		rvif->active = false;
-		if (rtl92fe_cam_handle_error(priv, (u8)port, rc))
-			rtl92fe_clear_vif_hw_regs(priv, (u8)port);
-		mutex_unlock(&priv->conf_mutex);
-		return rc;
-	}
-	if (priv->vifs[1])
-		rtl92fe_set_rcr(priv, priv->rcr | BIT_ENMBID);
-	rtl92fe_apply_mac_policy(priv);
+	rc = rtl92fe_program_vif_hw(priv, vif, rvif, (u8)port);
 	mutex_unlock(&priv->conf_mutex);
-	return 0;
+	return rc;
 }
 
 static void rtl92fe_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
@@ -658,6 +663,60 @@ static int rtl92fe_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	return rc;
 }
 
+static bool rtl92fe_bss_update_bssid(struct rtl92fe_priv *priv,
+				     const struct ieee80211_vif *vif,
+				     struct rtl92fe_vif *rvif,
+				     const struct ieee80211_bss_conf *info)
+{
+	u16 bssid_reg = (rvif->port == 0) ? REG_BSSID : REG_BSSID1;
+	u16 macid_reg = (rvif->port == 0) ? REG_MACID : REG_MACID1;
+	int cam_rc;
+
+	ether_addr_copy(rvif->bssid, info->bssid);
+	rtl92fe_write_mac_addr_reg(priv, bssid_reg, info->bssid);
+	rtl92fe_write_mac_addr_reg(priv, macid_reg, vif->addr);
+	cam_rc = rtl92fe_set_mbidcam(priv, rvif->port, vif->addr, true);
+	if (cam_rc && !rtl92fe_cam_handle_error(priv, rvif->port, cam_rc))
+		return false;
+	return true;
+}
+
+static void rtl92fe_bss_update_sta_assoc(struct rtl92fe_priv *priv,
+					 const struct ieee80211_vif *vif,
+					 const struct rtl92fe_vif *rvif)
+{
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return;
+	if (vif->cfg.assoc) {
+		rtl92fe_set_port_msr(priv, rvif->port, MSR_INFRA);
+		if (rvif->port == 0 && !priv->bcn_enabled)
+			rtl_w8(priv, REG_BCN_CTRL,
+			       BIT_EN_BCN_FUNCTION | BIT_DIS_TSF_UDT);
+		else if (rvif->port == 1)
+			rtl_w8(priv, REG_BCN_CTRL_1, BIT_EN_BCN_FUNCTION);
+		return;
+	}
+	rtl92fe_set_port_msr(priv, rvif->port, MSR_NOLINK);
+	if (rvif->port == 1)
+		rtl_w8(priv, REG_BCN_CTRL_1, 0);
+}
+
+static void rtl92fe_bss_update_ap_beacon(struct rtl92fe_priv *priv,
+					 struct ieee80211_vif *vif,
+					 struct rtl92fe_vif *rvif,
+					 const struct ieee80211_bss_conf *info)
+{
+	if (vif->type != NL80211_IFTYPE_AP)
+		return;
+	if (info->enable_beacon) {
+		rvif->beacon_enabled = true;
+		rtl92fe_set_port_msr(priv, rvif->port, MSR_AP);
+		rtl92fe_update_beacon(priv, vif);
+	} else {
+		rtl92fe_stop_beacon(priv, vif);
+	}
+}
+
 static void rtl92fe_bss_info_changed(struct ieee80211_hw *hw,
 				     struct ieee80211_vif *vif,
 				     struct ieee80211_bss_conf *info,
@@ -665,7 +724,6 @@ static void rtl92fe_bss_info_changed(struct ieee80211_hw *hw,
 {
 	struct rtl92fe_priv *priv = hw->priv;
 	struct rtl92fe_vif *rvif = (struct rtl92fe_vif *)vif->drv_priv;
-	u16 bssid_reg, macid_reg;
 
 	if (vif->type == NL80211_IFTYPE_AP_VLAN)
 		return;
@@ -675,58 +733,19 @@ static void rtl92fe_bss_info_changed(struct ieee80211_hw *hw,
 		mutex_unlock(&priv->conf_mutex);
 		return;
 	}
-	bssid_reg = (rvif->port == 0) ? REG_BSSID : REG_BSSID1;
-	macid_reg = (rvif->port == 0) ? REG_MACID : REG_MACID1;
-
-	if (changed & BSS_CHANGED_BSSID) {
-		int cam_rc;
-
-		ether_addr_copy(rvif->bssid, info->bssid);
-		rtl92fe_write_mac_addr_reg(priv, bssid_reg, info->bssid);
-		rtl92fe_write_mac_addr_reg(priv, macid_reg, vif->addr);
-		cam_rc = rtl92fe_set_mbidcam(priv, rvif->port, vif->addr, true);
-		if (cam_rc) {
-			if (!rtl92fe_cam_handle_error(priv, rvif->port, cam_rc)) {
-				mutex_unlock(&priv->conf_mutex);
-				return;
-			}
-		}
+	if ((changed & BSS_CHANGED_BSSID) &&
+	    !rtl92fe_bss_update_bssid(priv, vif, rvif, info)) {
+		mutex_unlock(&priv->conf_mutex);
+		return;
 	}
-
-	if (changed & BSS_CHANGED_ASSOC) {
-		if (vif->type == NL80211_IFTYPE_STATION) {
-			if (vif->cfg.assoc) {
-				rtl92fe_set_port_msr(priv, rvif->port, MSR_INFRA);
-				if (rvif->port == 0 && !priv->bcn_enabled)
-					rtl_w8(priv, REG_BCN_CTRL,
-					       BIT_EN_BCN_FUNCTION | BIT_DIS_TSF_UDT);
-				else if (rvif->port == 1)
-					rtl_w8(priv, REG_BCN_CTRL_1,
-					       BIT_EN_BCN_FUNCTION);
-			} else {
-				rtl92fe_set_port_msr(priv, rvif->port, MSR_NOLINK);
-				if (rvif->port == 1)
-					rtl_w8(priv, REG_BCN_CTRL_1, 0);
-			}
-		}
-	}
-
+	if (changed & BSS_CHANGED_ASSOC)
+		rtl92fe_bss_update_sta_assoc(priv, vif, rvif);
 	if (changed & (BSS_CHANGED_ERP_SLOT | BSS_CHANGED_ERP_PREAMBLE |
 		       BSS_CHANGED_BASIC_RATES | BSS_CHANGED_ERP_CTS_PROT |
 		       BSS_CHANGED_ASSOC | BSS_CHANGED_BEACON_ENABLED))
 		rtl92fe_apply_mac_policy(priv);
-
-	if (changed & (BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_BEACON | BSS_CHANGED_BEACON_INT)) {
-		if (vif->type == NL80211_IFTYPE_AP) {
-			if (info->enable_beacon) {
-				rvif->beacon_enabled = true;
-				rtl92fe_set_port_msr(priv, rvif->port, MSR_AP);
-				rtl92fe_update_beacon(priv, vif);
-			} else {
-				rtl92fe_stop_beacon(priv, vif);
-			}
-		}
-	}
+	if (changed & (BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_BEACON | BSS_CHANGED_BEACON_INT))
+		rtl92fe_bss_update_ap_beacon(priv, vif, rvif, info);
 	mutex_unlock(&priv->conf_mutex);
 }
 
@@ -938,10 +957,10 @@ static int rtl92fe_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *v
 	}
 }
 
-static u16 rtl92fe_tsf_reg(struct ieee80211_vif *vif)
+static u16 rtl92fe_tsf_reg(const struct ieee80211_vif *vif)
 {
 	if (vif && vif->type != NL80211_IFTYPE_AP_VLAN) {
-		struct rtl92fe_vif *rvif = (struct rtl92fe_vif *)vif->drv_priv;
+		const struct rtl92fe_vif *rvif = (const struct rtl92fe_vif *)vif->drv_priv;
 
 		if (rvif->port == 1)
 			return REG_TSFTR1;
@@ -983,7 +1002,7 @@ static void rtl92fe_reset_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	u8 mask = 0x03u;
 
 	if (vif && vif->type != NL80211_IFTYPE_AP_VLAN) {
-		struct rtl92fe_vif *rvif = (struct rtl92fe_vif *)vif->drv_priv;
+		const struct rtl92fe_vif *rvif = (const struct rtl92fe_vif *)vif->drv_priv;
 
 		mask = (rvif->port == 1) ? BIT(1) : BIT(0);
 	}
@@ -1088,10 +1107,9 @@ static int rtl92fe_r15_read_mac_cell(struct device_node *node, const char *name,
 	return ret;
 }
 
-static int rtl92fe_r15_factory_mac(struct pci_dev *pdev, u8 *addr)
+static int rtl92fe_r15_match_wifi_node(struct pci_dev *pdev)
 {
 	struct device_node *node, *host;
-	u8 base[ETH_ALEN], derived[ETH_ALEN];
 	int ret = -ENODEV;
 
 	node = of_find_node_by_path("r15-wifi2g");
@@ -1106,9 +1124,18 @@ static int rtl92fe_r15_factory_mac(struct pci_dev *pdev, u8 *addr)
 		ret = 0;
 	of_node_put(host);
 	of_node_put(node);
+	return ret;
+}
+
+static int rtl92fe_r15_factory_mac(struct pci_dev *pdev, u8 *addr)
+{
+	struct device_node *node;
+	u8 base[ETH_ALEN], derived[ETH_ALEN];
+	int ret;
+
+	ret = rtl92fe_r15_match_wifi_node(pdev);
 	if (ret)
 		return ret;
-
 
 	node = pci_device_to_OF_node(pdev);
 	/* Check the raw ODM base before an index can turn blank data into a MAC. */
@@ -1406,6 +1433,37 @@ static const struct pci_error_handlers rtl92fe_pci_err_handlers = {
 	.resume = rtl92fe_pci_resume,
 };
 
+static void __maybe_unused rtl92fe_pm_rollback_d3(struct pci_dev *pdev,
+						  struct ieee80211_hw *hw,
+						  bool was_started,
+						  bool was_pci_enabled)
+{
+	struct rtl92fe_priv *priv = hw->priv;
+	int rc_d0 = pci_set_power_state(pdev, PCI_D0);
+
+	if (rc_d0) {
+		pci_err(pdev, "PM rollback D0 restore failed: %d\n", rc_d0);
+		WRITE_ONCE(priv->hw_failed, true);
+		return;
+	}
+	if (was_pci_enabled) {
+		int rc_en;
+
+		pci_restore_state(pdev);
+		rc_en = pci_enable_device(pdev);
+		if (rc_en) {
+			pci_err(pdev, "PM rollback pci_enable_device failed: %d\n", rc_en);
+			WRITE_ONCE(priv->hw_failed, true);
+			return;
+		}
+		priv->pci_enabled = true;
+	}
+	if (was_started && priv->pci_enabled) {
+		WRITE_ONCE(priv->hw_failed, false);
+		ieee80211_restart_hw(hw);
+	}
+}
+
 static int __maybe_unused rtl92fe_pm_suspend(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
@@ -1434,26 +1492,8 @@ static int __maybe_unused rtl92fe_pm_suspend(struct device *dev)
 	}
 	rc = pci_set_power_state(pdev, PCI_D3hot);
 	if (rc) {
-		int rc_d0, rc_en = 0;
-
 		pci_err(pdev, "pci_set_power_state(D3hot) failed: %d\n", rc);
-		rc_d0 = pci_set_power_state(pdev, PCI_D0);
-		if (rc_d0)
-			pci_err(pdev, "PM rollback D0 restore failed: %d\n", rc_d0);
-		if (!rc_d0 && was_pci_enabled) {
-			pci_restore_state(pdev);
-			rc_en = pci_enable_device(pdev);
-			if (rc_en)
-				pci_err(pdev, "PM rollback pci_enable_device failed: %d\n", rc_en);
-			else
-				priv->pci_enabled = true;
-		}
-		if (rc_d0 || (was_pci_enabled && rc_en)) {
-			WRITE_ONCE(priv->hw_failed, true);
-		} else if (was_started && priv->pci_enabled) {
-			WRITE_ONCE(priv->hw_failed, false);
-			ieee80211_restart_hw(hw);
-		}
+		rtl92fe_pm_rollback_d3(pdev, hw, was_started, was_pci_enabled);
 		return rc;
 	}
 	priv->suspended = true;

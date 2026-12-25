@@ -52,11 +52,26 @@ module_param(bench_mgmt_ack_on_reclaim, bool, 0644);
 MODULE_PARM_DESC(bench_mgmt_ack_on_reclaim,
 		 "Bench only: assume ACK for successful AP join responses on DMA reclaim");
 
+static bool rtl92fe_is_join_ack_frame(const struct ieee80211_mgmt *mgmt,
+				      unsigned int len)
+{
+	__le16 fc = mgmt->frame_control;
+
+	if (ieee80211_is_auth(fc))
+		return len >= offsetof(struct ieee80211_mgmt, u.auth.variable) &&
+		       le16_to_cpu(mgmt->u.auth.auth_alg) == WLAN_AUTH_OPEN &&
+		       le16_to_cpu(mgmt->u.auth.auth_transaction) == 2 &&
+		       le16_to_cpu(mgmt->u.auth.status_code) == WLAN_STATUS_SUCCESS;
+	if (ieee80211_is_assoc_resp(fc) || ieee80211_is_reassoc_resp(fc))
+		return len >= offsetof(struct ieee80211_mgmt, u.assoc_resp.variable) &&
+		       le16_to_cpu(mgmt->u.assoc_resp.status_code) == WLAN_STATUS_SUCCESS;
+	return false;
+}
+
 static bool rtl92fe_bench_assume_join_ack(struct sk_buff *skb, u8 qid)
 {
 	const struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 	const struct ieee80211_mgmt *mgmt = (const void *)skb->data;
-	__le16 fc;
 
 	if (!READ_ONCE(bench_mgmt_ack_on_reclaim) || qid != RTL92FE_Q_MGNT ||
 	    !(info->flags & IEEE80211_TX_CTL_REQ_TX_STATUS) ||
@@ -65,16 +80,7 @@ static bool rtl92fe_bench_assume_join_ack(struct sk_buff *skb, u8 qid)
 	    is_multicast_ether_addr(mgmt->da))
 		return false;
 
-	fc = mgmt->frame_control;
-	if (ieee80211_is_auth(fc))
-		return skb->len >= offsetof(struct ieee80211_mgmt, u.auth.variable) &&
-		       le16_to_cpu(mgmt->u.auth.auth_alg) == WLAN_AUTH_OPEN &&
-		       le16_to_cpu(mgmt->u.auth.auth_transaction) == 2 &&
-		       le16_to_cpu(mgmt->u.auth.status_code) == WLAN_STATUS_SUCCESS;
-	if (ieee80211_is_assoc_resp(fc) || ieee80211_is_reassoc_resp(fc))
-		return skb->len >= offsetof(struct ieee80211_mgmt, u.assoc_resp.variable) &&
-		       le16_to_cpu(mgmt->u.assoc_resp.status_code) == WLAN_STATUS_SUCCESS;
-	return false;
+	return rtl92fe_is_join_ack_frame(mgmt, skb->len);
 }
 
 static const u16 txq_desa_regs[RTL92FE_NUM_TXQ] = {
@@ -176,10 +182,58 @@ static u16 rtl92fe_txq_free_slots(const struct rtl92fe_tx_ring *ring)
 		     RTL92FE_TX_RING_SIZE);
 }
 
+static int rtl92fe_dma_alloc_tx_rings(struct rtl92fe_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	int q;
+
+	for (q = 0; q < RTL92FE_NUM_TXQ; q++) {
+		struct rtl92fe_tx_ring *ring = &priv->txq[q];
+
+		ring->bd = dma_alloc_coherent(dev,
+					      RTL92FE_TX_RING_SIZE * sizeof(*ring->bd),
+					      &ring->bd_dma, GFP_KERNEL);
+		ring->desc = dma_alloc_coherent(dev,
+						RTL92FE_TX_RING_SIZE * sizeof(*ring->desc),
+						&ring->desc_dma, GFP_KERNEL);
+		if (!ring->bd || !ring->desc)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static int rtl92fe_dma_alloc_rx_bufs(struct rtl92fe_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	int i;
+
+	for (i = 0; i < RTL92FE_RX_RING_SIZE; i++) {
+		struct sk_buff *skb = dev_alloc_skb(RTL92FE_RX_BUF_SIZE);
+		dma_addr_t dma;
+
+		if (!skb)
+			return -ENOMEM;
+		dma = dma_map_single(dev, skb->data, RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
+		if (dma_mapping_error(dev, dma)) {
+			dev_kfree_skb_any(skb);
+			return -ENOMEM;
+		}
+		priv->rxq.skb[i] = skb;
+		priv->rxq.skb_dma[i] = dma;
+		/* 0xffff cannot be a completed 13-bit RXTAG. */
+		priv->rxq.bd[i].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
+						  (RTL92FE_RXTAG_INVALID << 16));
+		priv->rxq.bd[i].dword1 = cpu_to_le32((u32)dma);
+	}
+	/* Ensure all RX buffer descriptors are visible before enabling RX DMA. */
+	wmb();
+	return 0;
+}
+
 int rtl92fe_dma_alloc(struct rtl92fe_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
-	int q, i;
+	int q;
 
 	spin_lock_init(&priv->bcn_lock);
 	spin_lock_init(&priv->himr_lock);
@@ -193,18 +247,8 @@ int rtl92fe_dma_alloc(struct rtl92fe_priv *priv)
 		return -ENOMEM;
 	netif_napi_add(priv->napi_dev, &priv->napi, rtl92fe_napi_poll);
 
-	for (q = 0; q < RTL92FE_NUM_TXQ; q++) {
-		struct rtl92fe_tx_ring *ring = &priv->txq[q];
-
-		ring->bd = dma_alloc_coherent(dev,
-					      RTL92FE_TX_RING_SIZE * sizeof(*ring->bd),
-					      &ring->bd_dma, GFP_KERNEL);
-		ring->desc = dma_alloc_coherent(dev,
-						RTL92FE_TX_RING_SIZE * sizeof(*ring->desc),
-						&ring->desc_dma, GFP_KERNEL);
-		if (!ring->bd || !ring->desc)
-			goto err_free;
-	}
+	if (rtl92fe_dma_alloc_tx_rings(priv))
+		goto err_free;
 
 	priv->bcn_bd = dma_alloc_coherent(dev, sizeof(*priv->bcn_bd),
 					  &priv->bcn_bd_dma, GFP_KERNEL);
@@ -220,26 +264,8 @@ int rtl92fe_dma_alloc(struct rtl92fe_priv *priv)
 	if (!priv->rxq.bd)
 		goto err_free;
 
-	for (i = 0; i < RTL92FE_RX_RING_SIZE; i++) {
-		struct sk_buff *skb = dev_alloc_skb(RTL92FE_RX_BUF_SIZE);
-		dma_addr_t dma;
-
-		if (!skb)
-			goto err_free;
-		dma = dma_map_single(dev, skb->data, RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
-		if (dma_mapping_error(dev, dma)) {
-			dev_kfree_skb_any(skb);
-			goto err_free;
-		}
-		priv->rxq.skb[i] = skb;
-		priv->rxq.skb_dma[i] = dma;
-		/* 0xffff cannot be a completed 13-bit RXTAG. */
-		priv->rxq.bd[i].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
-						  (RTL92FE_RXTAG_INVALID << 16));
-		priv->rxq.bd[i].dword1 = cpu_to_le32((u32)dma);
-	}
-	/* Ensure all RX buffer descriptors are visible before enabling RX DMA. */
-	wmb();
+	if (rtl92fe_dma_alloc_rx_bufs(priv))
+		goto err_free;
 	return 0;
 
 err_free:
@@ -271,10 +297,10 @@ void rtl92fe_dma_free_tx_skbs(struct rtl92fe_priv *priv)
 	}
 }
 
-void rtl92fe_dma_free(struct rtl92fe_priv *priv)
+static void rtl92fe_dma_free_rx_ring(struct rtl92fe_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
-	int q, i;
+	int i;
 
 	for (i = 0; i < RTL92FE_RX_RING_SIZE; i++) {
 		if (priv->rxq.skb[i]) {
@@ -293,6 +319,14 @@ void rtl92fe_dma_free(struct rtl92fe_priv *priv)
 				  priv->rxq.bd, priv->rxq.bd_dma);
 		priv->rxq.bd = NULL;
 	}
+}
+
+void rtl92fe_dma_free(struct rtl92fe_priv *priv)
+{
+	struct device *dev = &priv->pdev->dev;
+	int q;
+
+	rtl92fe_dma_free_rx_ring(priv);
 
 	if (priv->bcn_buf) {
 		dma_free_coherent(dev, RTL92FE_MAX_BCN_LEN,
@@ -466,9 +500,9 @@ static void rtl92fe_init_mac_timing(struct rtl92fe_priv *priv)
 	rtl_w32(priv, REG_TRXFF_BNDY,
 		(rtl_r32(priv, REG_TRXFF_BNDY) & 0x0000ffffu) | (0x3e7fu << 16));
 
-	/* TRXDMA queue mapping */
+	/* TRXDMA queue mapping (HI=3, BE=1, BK=0, VI=2, VO=1, MGNT=2) */
 	pq_map = (2u << 4) | (1u << 7) | (2u << 10) | (1u << 13) |
-		 (0u << 16) | (3u << 19) | BIT(0);
+		 (3u << 19) | BIT(0);
 	rtl_w32(priv, REG_TXDMA_PQ_MAP, pq_map);
 
 	/* Ensure HW SEC is OFF (mac80211 SW crypto for WPA2/WPA3-SAE/MFP/11r) */
@@ -629,47 +663,16 @@ void rtl92fe_stop_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 		rtl92fe_refresh_himr0(priv);
 }
 
-void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
+/* Called with priv->bcn_lock held. */
+static bool rtl92fe_bcn_can_update(struct rtl92fe_priv *priv,
+				   const struct ieee80211_vif *vif,
+				   const struct rtl92fe_vif *rvif)
 {
-	struct rtl92fe_vif *rvif;
-	struct ieee80211_hdr *bhdr;
-	struct sk_buff *skb;
-	__le32 *txd;
-	u16 frlen, tim_offset = 0, bcn_seq;
-	u32 total_len, psb_len, dw5 = 0, dw9 = 0;
-	unsigned long flags;
-
-	lockdep_assert_held(&priv->conf_mutex);
-	if (!rtl92fe_io_active(priv))
-		return;
-
-	rvif = (struct rtl92fe_vif *)vif->drv_priv;
-	if (!rvif->beacon_enabled)
-		return;
-
-	skb = ieee80211_beacon_get_tim(priv->hw, vif, &tim_offset, NULL, 0);
-	if (!skb)
-		return;
-
-	if (skb->len > RTL92FE_MAX_BCN_LEN) {
-		dev_warn_ratelimited(&priv->pdev->dev, "beacon too long (%u > %u), dropping\n",
-				     skb->len, RTL92FE_MAX_BCN_LEN);
-		dev_kfree_skb_any(skb);
-		return;
-	}
-	frlen = (u16)skb->len;
-	bhdr = (struct ieee80211_hdr *)skb->data;
-	bcn_seq = (le16_to_cpu(bhdr->seq_ctrl) >> 4) & 0xfffu;
-
-	spin_lock_irqsave(&priv->bcn_lock, flags);
 	/* Pairs with smp_store_release(&priv->retuning) in rtl92fe_config(). */
 	if (!rtl92fe_io_active(priv) || smp_load_acquire(&priv->retuning) ||
 	    !rvif->beacon_enabled ||
-	    (priv->bcn_vif && priv->bcn_vif != vif)) {
-		spin_unlock_irqrestore(&priv->bcn_lock, flags);
-		dev_kfree_skb_any(skb);
-		return;
-	}
+	    (priv->bcn_vif && priv->bcn_vif != vif))
+		return false;
 
 	/*
 	 * A beacon interrupt is not proof that the buffer is free to edit.
@@ -677,22 +680,24 @@ void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 	 */
 	if (le32_to_cpu(READ_ONCE(priv->bcn_bd->ele[0].dword0)) & RTL92FE_BCN_OWN) {
 		atomic64_inc(&priv->bcn_desc_busy_cnt);
-		spin_unlock_irqrestore(&priv->bcn_lock, flags);
-		dev_kfree_skb_any(skb);
-		return;
+		return false;
 	}
-	dma_rmb();
-	memcpy(priv->bcn_buf, skb->data, frlen);
+	return true;
+}
 
-	txd = (__le32 *)priv->bcn_desc;
+/* Called with priv->bcn_lock held. */
+static void rtl92fe_fill_bcn_desc(struct rtl92fe_priv *priv, u32 basic_rates,
+				  bool no_cck, u16 frlen, u16 tim_offset,
+				  u16 bcn_seq)
+{
+	__le32 *txd = (__le32 *)priv->bcn_desc;
+	u32 total_len, psb_len, dw5 = 0, dw9;
+
 	memset(txd, 0, RTL92FE_TXDESC_SIZE);
 	txd[0] = cpu_to_le32((frlen & 0xffffu) | ((u32)RTL92FE_TXDESC_SIZE << 16) | BIT(24));
 	txd[1] = cpu_to_le32((u32)TXDESC_QSEL_BCN << 8);
 	txd[3] = cpu_to_le32(BIT(8) | BIT(10)); /* USERATE | DISDATAFB */
-	txd[4] = cpu_to_le32(rtl92fe_basic_tx_rate(
-		READ_ONCE(vif->bss_conf.basic_rates),
-		IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_NO_CCK_RATE));
-	dev_kfree_skb_any(skb);
+	txd[4] = cpu_to_le32(rtl92fe_basic_tx_rate(basic_rates, no_cck));
 	if (priv->cur_bw && priv->cur_primary_ch)
 		dw5 |= (priv->cur_primary_ch & 0x0fu);
 	if (priv->cal_loaded && priv->cal.tx2path)
@@ -718,11 +723,16 @@ void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 			       RTL92FE_BCN_OWN));
 	/* Order BCN_OWN descriptor handoff before beacon register writes. */
 	wmb();
+}
+
+/* Called with priv->bcn_lock held; returns true if HIMR0 needs refresh. */
+static bool rtl92fe_arm_beacon_regs(struct rtl92fe_priv *priv,
+				    struct ieee80211_vif *vif)
+{
+	u16 bi = clamp_t(u16, vif->bss_conf.beacon_int ? vif->bss_conf.beacon_int : 100,
+			 20, 1000);
 
 	if (!priv->bcn_enabled) {
-		u16 bi = clamp_t(u16, vif->bss_conf.beacon_int ? vif->bss_conf.beacon_int : 100,
-				 20, 1000);
-
 		priv->beacon_int = bi;
 		rtl_w16(priv, REG_MBSSID_BCN_SPACE, bi);
 		rtl_w32(priv, REG_TBTT_PROHIBIT, 0x00040004u);
@@ -743,24 +753,66 @@ void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 		priv->bcn_vif = vif;
 		rtl_w16(priv, REG_PCIE_CTRL, rtl_r16(priv, REG_PCIE_CTRL) & ~BIT_STOP_BCNQ);
 		rtl_w16(priv, REG_RX_RXBD_NUM, rtl_r16(priv, REG_RX_RXBD_NUM) | BIT(12));
-		spin_unlock_irqrestore(&priv->bcn_lock, flags);
-		rtl92fe_refresh_himr0(priv);
-		return;
+		return true;
 	}
 
-	{
-		u16 bi = clamp_t(u16, vif->bss_conf.beacon_int ? vif->bss_conf.beacon_int : 100,
-				 20, 1000);
-
-		if (bi != priv->beacon_int) {
-			priv->beacon_int = bi;
-			rtl_w16(priv, REG_MBSSID_BCN_SPACE, bi);
-		}
+	if (bi != priv->beacon_int) {
+		priv->beacon_int = bi;
+		rtl_w16(priv, REG_MBSSID_BCN_SPACE, bi);
 	}
-
 	rtl_w16(priv, REG_PCIE_CTRL, rtl_r16(priv, REG_PCIE_CTRL) & ~BIT_STOP_BCNQ);
 	rtl_w16(priv, REG_RX_RXBD_NUM, rtl_r16(priv, REG_RX_RXBD_NUM) | BIT(12));
+	return false;
+}
+
+void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
+{
+	const struct rtl92fe_vif *rvif;
+	const struct ieee80211_hdr *bhdr;
+	struct sk_buff *skb;
+	u16 frlen, tim_offset = 0, bcn_seq;
+	bool no_cck, refresh;
+	unsigned long flags;
+
+	lockdep_assert_held(&priv->conf_mutex);
+	if (!rtl92fe_io_active(priv))
+		return;
+
+	rvif = (const struct rtl92fe_vif *)vif->drv_priv;
+	if (!rvif->beacon_enabled)
+		return;
+
+	skb = ieee80211_beacon_get_tim(priv->hw, vif, &tim_offset, NULL, 0);
+	if (!skb)
+		return;
+
+	if (skb->len > RTL92FE_MAX_BCN_LEN) {
+		dev_warn_ratelimited(&priv->pdev->dev, "beacon too long (%u > %u), dropping\n",
+				     skb->len, RTL92FE_MAX_BCN_LEN);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	frlen = (u16)skb->len;
+	bhdr = (const struct ieee80211_hdr *)skb->data;
+	bcn_seq = (le16_to_cpu(bhdr->seq_ctrl) >> 4) & 0xfffu;
+	no_cck = !!(IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_NO_CCK_RATE);
+
+	spin_lock_irqsave(&priv->bcn_lock, flags);
+	if (!rtl92fe_bcn_can_update(priv, vif, rvif)) {
+		spin_unlock_irqrestore(&priv->bcn_lock, flags);
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	dma_rmb();
+	memcpy(priv->bcn_buf, skb->data, frlen);
+	dev_kfree_skb_any(skb);
+	rtl92fe_fill_bcn_desc(priv, READ_ONCE(vif->bss_conf.basic_rates),
+			      no_cck, frlen, tim_offset, bcn_seq);
+	refresh = rtl92fe_arm_beacon_regs(priv, vif);
 	spin_unlock_irqrestore(&priv->bcn_lock, flags);
+
+	if (refresh)
+		rtl92fe_refresh_himr0(priv);
 }
 
 struct rtl92fe_tx_params {
@@ -1208,14 +1260,119 @@ void rtl92fe_request_rx_recovery(struct rtl92fe_priv *priv)
 		ieee80211_restart_hw(priv->hw);
 }
 
+struct rtl92fe_tx_done {
+	struct sk_buff *skb;
+	dma_addr_t dma;
+};
+
+/*
+ * Detach up to max_batch completions and advance ring->hw_idx atomically under
+ * ring->lock so callers re-sample raw_rwptr each round without stale snapshots.
+ */
+static int rtl92fe_tx_detach_batch(struct rtl92fe_priv *priv,
+				   struct rtl92fe_tx_ring *ring, u8 qid,
+				   struct rtl92fe_tx_done *batch, int max_batch)
+{
+	unsigned long flags;
+	u32 raw_rwptr;
+	u16 hw_idx, pending, adv;
+	int count = 0;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	if (!rtl92fe_io_active(priv)) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		return -1;
+	}
+	raw_rwptr = rtl_r32(priv, ring->reg_rwptr);
+	if (raw_rwptr == 0xffffffffu) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		return -1;
+	}
+	hw_idx = (raw_rwptr >> 16) & 0xfffu;
+	if (hw_idx >= RTL92FE_TX_RING_SIZE) {
+		priv->tx_bd_err_cnt++;
+		spin_unlock_irqrestore(&ring->lock, flags);
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "TX q%u invalid HW idx %u (raw=0x%08x)\n",
+				     qid, hw_idx, raw_rwptr);
+		rtl92fe_request_rx_recovery(priv);
+		return -1;
+	}
+
+	pending = (ring->host_idx - ring->hw_idx) & (RTL92FE_TX_RING_SIZE - 1u);
+	adv = (hw_idx - ring->hw_idx) & (RTL92FE_TX_RING_SIZE - 1u);
+	if (adv > pending) {
+		priv->tx_bd_err_cnt++;
+		spin_unlock_irqrestore(&ring->lock, flags);
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "TX q%u HW idx %u ahead of host (hw=%u host=%u)\n",
+				     qid, hw_idx, ring->hw_idx, ring->host_idx);
+		rtl92fe_request_rx_recovery(priv);
+		return -1;
+	}
+
+	while (ring->hw_idx != hw_idx && count < max_batch) {
+		u16 idx = ring->hw_idx;
+
+		batch[count].skb = ring->skb[idx];
+		batch[count].dma = ring->skb_dma[idx];
+		ring->skb[idx] = NULL;
+		ring->skb_dma[idx] = 0;
+		ring->hw_idx = (idx + 1u) % RTL92FE_TX_RING_SIZE;
+		count++;
+	}
+	if (count)
+		ring->last_progress_jiffies = jiffies;
+	spin_unlock_irqrestore(&ring->lock, flags);
+	return count;
+}
+
+static void rtl92fe_tx_complete_skb(struct rtl92fe_priv *priv,
+				    const struct rtl92fe_tx_done *done, u8 qid)
+{
+	struct sk_buff *skb = done->skb;
+
+	if (!skb)
+		return;
+
+	dma_unmap_single(&priv->pdev->dev, done->dma, skb->len, DMA_TO_DEVICE);
+	atomic64_inc(&priv->tx_dma_reclaimed_cnt);
+	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_NO_ACK)
+		atomic64_inc(&priv->tx_dma_noack_requested_cnt);
+	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_REQ_TX_STATUS)
+		atomic64_inc(&priv->tx_dma_status_requested_cnt);
+
+	/* FIFO DMA reclaim proves neither air TX nor peer ACK. */
+	if (rtl92fe_bench_assume_join_ack(skb, qid)) {
+		struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+
+		ieee80211_tx_info_clear_status(info);
+		info->status.rates[0].idx = -1; /* No measured rate or retries. */
+		info->flags |= IEEE80211_TX_STAT_ACK;
+		atomic64_inc(&priv->tx_bench_assumed_ack_cnt);
+		ieee80211_tx_status_irqsafe(priv->hw, skb);
+	} else {
+		ieee80211_free_txskb(priv->hw, skb);
+	}
+}
+
+static void rtl92fe_tx_maybe_wake_queue(struct rtl92fe_priv *priv,
+					struct rtl92fe_tx_ring *ring, u8 qid)
+{
+	unsigned long flags;
+
+	if (qid < RTL92FE_Q_VO || qid > RTL92FE_Q_BK)
+		return;
+	spin_lock_irqsave(&ring->lock, flags);
+	if (rtl92fe_io_active(priv) && rtl92fe_txq_free_slots(ring) >= 8)
+		ieee80211_wake_queue(priv->hw, qid - RTL92FE_Q_VO);
+	spin_unlock_irqrestore(&ring->lock, flags);
+}
+
 static void rtl92fe_tx_reclaim_ring(struct rtl92fe_priv *priv, u8 qid)
 {
 	struct rtl92fe_tx_ring *ring = &priv->txq[qid];
-	struct {
-		struct sk_buff *skb;
-		dma_addr_t dma;
-	} batch[16];
-	unsigned long flags;
+	struct rtl92fe_tx_done batch[16];
 	bool wake = false;
 	int round;
 
@@ -1223,105 +1380,65 @@ static void rtl92fe_tx_reclaim_ring(struct rtl92fe_priv *priv, u8 qid)
 		return;
 
 	for (round = 0; round < DIV_ROUND_UP(RTL92FE_TX_RING_SIZE, 16); round++) {
-		u32 raw_rwptr;
-		u16 hw_idx, pending, adv;
-		int count = 0, i;
+		int count, i;
 
-		spin_lock_irqsave(&ring->lock, flags);
-		if (!rtl92fe_io_active(priv)) {
-			spin_unlock_irqrestore(&ring->lock, flags);
+		count = rtl92fe_tx_detach_batch(priv, ring, qid, batch,
+						ARRAY_SIZE(batch));
+		if (count < 0)
 			return;
-		}
-		raw_rwptr = rtl_r32(priv, ring->reg_rwptr);
-		if (raw_rwptr == 0xffffffffu) {
-			spin_unlock_irqrestore(&ring->lock, flags);
-			return;
-		}
-		hw_idx = (raw_rwptr >> 16) & 0xfffu;
-		if (hw_idx >= RTL92FE_TX_RING_SIZE) {
-			priv->tx_bd_err_cnt++;
-			spin_unlock_irqrestore(&ring->lock, flags);
-			dev_warn_ratelimited(&priv->pdev->dev,
-					     "TX q%u invalid HW idx %u (raw=0x%08x)\n",
-					     qid, hw_idx, raw_rwptr);
-			rtl92fe_request_rx_recovery(priv);
-			return;
-		}
-
-		pending = (ring->host_idx - ring->hw_idx) & (RTL92FE_TX_RING_SIZE - 1u);
-		adv = (hw_idx - ring->hw_idx) & (RTL92FE_TX_RING_SIZE - 1u);
-		if (adv > pending) {
-			priv->tx_bd_err_cnt++;
-			spin_unlock_irqrestore(&ring->lock, flags);
-			dev_warn_ratelimited(&priv->pdev->dev,
-					     "TX q%u HW idx %u ahead of host (hw=%u host=%u)\n",
-					     qid, hw_idx, ring->hw_idx, ring->host_idx);
-			rtl92fe_request_rx_recovery(priv);
-			return;
-		}
-
-		/*
-		 * Detach up to 16 completions and advance ring->hw_idx atomically
-		 * under ring->lock, then re-sample raw_rwptr next round so no
-		 * stale snapshot survives across lock release.
-		 */
-		while (ring->hw_idx != hw_idx && count < ARRAY_SIZE(batch)) {
-			u16 idx = ring->hw_idx;
-
-			batch[count].skb = ring->skb[idx];
-			batch[count].dma = ring->skb_dma[idx];
-			ring->skb[idx] = NULL;
-			ring->skb_dma[idx] = 0;
-			ring->hw_idx = (idx + 1u) % RTL92FE_TX_RING_SIZE;
-			count++;
-			wake = true;
-		}
-		if (count)
-			ring->last_progress_jiffies = jiffies;
-		spin_unlock_irqrestore(&ring->lock, flags);
-
 		if (!count)
 			break;
-
-		for (i = 0; i < count; i++) {
-			struct sk_buff *skb = batch[i].skb;
-
-			if (!skb)
-				continue;
-
-			dma_unmap_single(&priv->pdev->dev, batch[i].dma,
-					 skb->len, DMA_TO_DEVICE);
-			atomic64_inc(&priv->tx_dma_reclaimed_cnt);
-			if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_NO_ACK)
-				atomic64_inc(&priv->tx_dma_noack_requested_cnt);
-
-			if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_REQ_TX_STATUS)
-				atomic64_inc(&priv->tx_dma_status_requested_cnt);
-
-			/* FIFO DMA reclaim proves neither air TX nor peer ACK. */
-			if (rtl92fe_bench_assume_join_ack(skb, qid)) {
-				struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-
-				ieee80211_tx_info_clear_status(info);
-				info->status.rates[0].idx = -1; /* No measured rate or retries. */
-				info->flags |= IEEE80211_TX_STAT_ACK;
-				atomic64_inc(&priv->tx_bench_assumed_ack_cnt);
-				ieee80211_tx_status_irqsafe(priv->hw, skb);
-			} else {
-				ieee80211_free_txskb(priv->hw, skb);
-			}
-		}
-
-		if (count < ARRAY_SIZE(batch))
+		wake = true;
+		for (i = 0; i < count; i++)
+			rtl92fe_tx_complete_skb(priv, &batch[i], qid);
+		if (count < (int)ARRAY_SIZE(batch))
 			break;
 	}
 
-	if (wake && qid >= RTL92FE_Q_VO && qid <= RTL92FE_Q_BK) {
-		spin_lock_irqsave(&ring->lock, flags);
-		if (rtl92fe_io_active(priv) && rtl92fe_txq_free_slots(ring) >= 8)
-			ieee80211_wake_queue(priv->hw, qid - RTL92FE_Q_VO);
-		spin_unlock_irqrestore(&ring->lock, flags);
+	if (wake)
+		rtl92fe_tx_maybe_wake_queue(priv, ring, qid);
+}
+
+static void rtl92fe_fill_rx_phystats_p1(struct ieee80211_rx_status *rxs,
+					u8 rx_rate, u8 phy_len,
+					const u8 *phy_info)
+{
+	u8 pwdb = max_t(u8, phy_info[1] & 0x7fu, phy_info[2] & 0x7fu);
+
+	rxs->signal = (s8)pwdb - 110;
+	if (phy_info[7] & BIT(5))
+		rxs->enc_flags |= RX_ENC_FLAG_LDPC;
+	if (phy_info[7] & BIT(6))
+		rxs->enc_flags |= (1u << RX_ENC_FLAG_STBC_SHIFT) &
+				  RX_ENC_FLAG_STBC_MASK;
+	if (phy_len >= 16) {
+		u8 rf_mode = (phy_info[15] >> 4) & 0x03u;
+		u8 rxsc = (rx_rate >= HW_RATE_MCS0) ?
+			  ((phy_info[5] >> 4) & 0x0fu) :
+			  (phy_info[5] & 0x0fu);
+
+		if (rf_mode != 0 && rxsc != 1 && rxsc != 2)
+			rxs->bw = RATE_INFO_BW_40;
 	}
+}
+
+static void rtl92fe_fill_rx_phystats(struct ieee80211_rx_status *rxs,
+				     u8 rx_rate, u8 phy_len,
+				     const u8 *phy_info)
+{
+	u8 page;
+
+	if (phy_len < 8 || !phy_info) {
+		rxs->flag |= RX_FLAG_NO_SIGNAL_VAL;
+		return;
+	}
+	page = phy_info[0] & 0x0fu;
+	if (page == 0)
+		rxs->signal = (s8)(phy_info[1] & 0x7fu) - 110;
+	else if (page == 1)
+		rtl92fe_fill_rx_phystats_p1(rxs, rx_rate, phy_len, phy_info);
+	else
+		rxs->flag |= RX_FLAG_NO_SIGNAL_VAL;
 }
 
 static void rtl92fe_fill_rx_status(struct rtl92fe_priv *priv,
@@ -1337,35 +1454,7 @@ static void rtl92fe_fill_rx_status(struct rtl92fe_priv *priv,
 	if (crc32)
 		rxs->flag |= RX_FLAG_FAILED_FCS_CRC;
 
-	if (phy_len >= 8 && phy_info) {
-		u8 page = phy_info[0] & 0x0fu;
-
-		if (page == 0) {
-			rxs->signal = (s8)(phy_info[1] & 0x7fu) - 110;
-		} else if (page == 1) {
-			u8 pwdb = max_t(u8, phy_info[1] & 0x7fu, phy_info[2] & 0x7fu);
-
-			rxs->signal = (s8)pwdb - 110;
-			if (phy_info[7] & BIT(5))
-				rxs->enc_flags |= RX_ENC_FLAG_LDPC;
-			if (phy_info[7] & BIT(6))
-				rxs->enc_flags |= (1u << RX_ENC_FLAG_STBC_SHIFT) &
-						  RX_ENC_FLAG_STBC_MASK;
-			if (phy_len >= 16) {
-				u8 rf_mode = (phy_info[15] >> 4) & 0x03u;
-				u8 rxsc = (rx_rate >= HW_RATE_MCS0) ?
-					  ((phy_info[5] >> 4) & 0x0fu) :
-					  (phy_info[5] & 0x0fu);
-
-				if (rf_mode != 0 && rxsc != 1 && rxsc != 2)
-					rxs->bw = RATE_INFO_BW_40;
-			}
-		} else {
-			rxs->flag |= RX_FLAG_NO_SIGNAL_VAL;
-		}
-	} else {
-		rxs->flag |= RX_FLAG_NO_SIGNAL_VAL;
-	}
+	rtl92fe_fill_rx_phystats(rxs, rx_rate, phy_len, phy_info);
 
 	if (rx_rate >= HW_RATE_MCS0 && rx_rate <= HW_RATE_MCS15) {
 		rxs->encoding = RX_ENC_HT;

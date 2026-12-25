@@ -44,12 +44,12 @@ u32 rtl92fe_get_rf_reg(struct rtl92fe_priv *priv, u8 path, u8 addr, u32 mask)
 void rtl92fe_set_rf_reg(struct rtl92fe_priv *priv, u8 path, u8 addr, u32 mask, u32 val)
 {
 	u16 pi_reg = (path == 0) ? REG_FPGA0_XA_LSSI_PARA : REG_FPGA0_XB_LSSI_PARA;
-	u32 orig, shift;
 
 	mask &= 0x000fffffu;
 	if (mask != 0x000fffffu) {
-		orig = rtl92fe_get_rf_reg(priv, path, addr, 0x000fffffu);
-		shift = __ffs(mask);
+		u32 orig = rtl92fe_get_rf_reg(priv, path, addr, 0x000fffffu);
+		u32 shift = __ffs(mask);
+
 		val = (orig & ~mask) | ((val << shift) & mask);
 	}
 	rtl_w32(priv, pi_reg, ((u32)(addr & 0xffu) << 20) | (val & 0x000fffffu));
@@ -99,10 +99,24 @@ static void rtl92fe_write_txagc_rates(struct rtl92fe_priv *priv,
 	rtl_w32(priv, high_reg, rtl92fe_txagc_word(base, offsets + 4, cap));
 }
 
+static void rtl92fe_ramp_xcap(struct rtl92fe_priv *priv, int org, u8 target_xcap)
+{
+	int step = (org > target_xcap) ? -1 : 1;
+	int cur;
+
+	for (cur = org; ; cur += step) {
+		rtl92fe_set_bb_reg(priv, REG_AFE_CTRL1, 0x7e000000u, (u32)cur & 0x3fu);
+		rtl92fe_set_bb_reg(priv, REG_AFE_CTRL2, 0x0000007eu, (u32)cur & 0x3fu);
+		usleep_range(10, 20);
+		if (cur == target_xcap)
+			break;
+	}
+}
+
 static int rtl92fe_program_xcap(struct rtl92fe_priv *priv, u8 target_xcap)
 {
-	int org, cur;
 	u32 raw1, raw2, rb1, rb2;
+	int org;
 
 	if (pci_channel_offline(priv->pdev))
 		return -EIO;
@@ -111,19 +125,7 @@ static int rtl92fe_program_xcap(struct rtl92fe_priv *priv, u8 target_xcap)
 	if (raw1 == 0xffffffffu)
 		return -EIO;
 	org = (raw1 & 0x7e000000u) >> 25;
-	if (org > target_xcap) {
-		for (cur = org; cur >= target_xcap; cur--) {
-			rtl92fe_set_bb_reg(priv, REG_AFE_CTRL1, 0x7e000000u, (u32)cur & 0x3fu);
-			rtl92fe_set_bb_reg(priv, REG_AFE_CTRL2, 0x0000007eu, (u32)cur & 0x3fu);
-			usleep_range(10, 20);
-		}
-	} else {
-		for (cur = org; cur <= target_xcap; cur++) {
-			rtl92fe_set_bb_reg(priv, REG_AFE_CTRL1, 0x7e000000u, (u32)cur & 0x3fu);
-			rtl92fe_set_bb_reg(priv, REG_AFE_CTRL2, 0x0000007eu, (u32)cur & 0x3fu);
-			usleep_range(10, 20);
-		}
-	}
+	rtl92fe_ramp_xcap(priv, org, target_xcap);
 
 	raw1 = rtl_r32(priv, REG_AFE_CTRL1);
 	raw2 = rtl_r32(priv, REG_AFE_CTRL2);
@@ -309,132 +311,143 @@ static void rtl92fe_spur_csi_mask(struct rtl92fe_priv *priv, u8 ch, u8 bw)
 	}
 }
 
+static bool rtl92fe_bar_ready(struct rtl92fe_priv *priv)
+{
+	return rtl_r32(priv, 0x05f8) != 0xffffffffu && !pci_channel_offline(priv->pdev);
+}
+
+static void rtl92fe_restore_txpause(struct rtl92fe_priv *priv, u8 txpause)
+{
+	u8 restore = txpause & (u8)~BIT(6);
+
+	if (priv->scanning || (txpause & BIT(6)))
+		restore |= BIT(6);
+	rtl_w8(priv, REG_TXPAUSE, restore);
+}
+
+static int rtl92fe_pause_and_drain_tx(struct rtl92fe_priv *priv, u8 ch,
+				      u8 *txpause_out)
+{
+	u8 txpause = rtl_r8(priv, REG_TXPAUSE);
+	u32 pend = 0;
+	int i;
+
+	if (txpause == 0xffu && rtl_r32(priv, 0x05f8) == 0xffffffffu)
+		return -EIO;
+	rtl_w8(priv, REG_TXPAUSE, txpause | 0x5fu);
+	for (i = 0; i < 100; i++) {
+		pend = rtl_r32(priv, 0x05f8);
+		if (!pend)
+			break;
+		if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
+			return -EIO;
+		udelay(20);
+	}
+	if (pend) {
+		if (!rtl92fe_bar_ready(priv))
+			return -EIO;
+		rtl92fe_restore_txpause(priv, txpause);
+		priv->tx_drain_timeout_cnt++;
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "channel %u switch drain timeout (0x05f8=0x%08x)\n",
+				     ch, pend);
+		return -ETIMEDOUT;
+	}
+	*txpause_out = txpause;
+	return 0;
+}
+
+static void rtl92fe_program_rf_bw(struct rtl92fe_priv *priv, u8 ch,
+				  bool bw_mode, u8 pri_ch)
+{
+	u32 rf18 = rtl92fe_get_rf_reg(priv, 0, 0x18, 0x000fffffu);
+	u32 bw_bit = bw_mode ? 0x1u : 0x0u;
+
+	rf18 = (rf18 & ~0x3ffu) | (ch & 0x0fu);
+	rtl_w8(priv, REG_USTIME_TSF, 0x50);
+	rtl_w8(priv, REG_USTIME_EDCA, 0x50);
+
+	rtl92fe_set_bb_reg(priv, 0x0ce4, BIT(31) | BIT(30), 0x0u);
+	rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(0), bw_bit);
+	rtl92fe_set_bb_reg(priv, 0x0900, BIT(0), bw_bit);
+	rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(10) | BIT(9) | BIT(8), 0x4u);
+	rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(13) | BIT(12), 0x2u);
+	rtl92fe_set_bb_reg(priv, 0x0ca4, BIT(27) | BIT(26), 0x2u);
+	if (bw_mode)
+		rtl92fe_set_bb_reg(priv, 0x0a00, BIT(4), (pri_ch == 1) ? 0x1u : 0x0u);
+	rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(24), 0x1u);
+
+	/* DFIR stage 0 = 3, disable stage 1 for BW40 */
+	rtl92fe_set_bb_reg(priv, 0x0e24, BIT(21) | BIT(20), 0x2u);
+	rtl92fe_set_bb_reg(priv, 0x0c10, BIT(29) | BIT(28), 0x2u);
+	if (bw_mode) {
+		u8 sc_reg = rtl_r8(priv, REG_DATA_SC) & 0xf0u;
+
+		rf18 &= ~(BIT(11) | BIT(10));
+		rf18 |= BIT(11);
+		rtl92fe_set_bb_reg(priv, 0x0948, BIT(8), 0x0u);
+		rtl92fe_set_bb_reg(priv, 0x0948, 0xffu, 0x03u);
+		rtl_w8(priv, REG_DATA_SC, sc_reg | (pri_ch & 0x0fu));
+	} else {
+		rf18 |= (BIT(11) | BIT(10));
+		rtl92fe_set_bb_reg(priv, 0x0948, BIT(8), 0x1u);
+		rtl92fe_set_bb_reg(priv, 0x0948, 0xffu, 0xa3u);
+		rtl_w8(priv, REG_DATA_SC, rtl_r8(priv, REG_DATA_SC) & 0xf0u);
+	}
+
+	rtl92fe_set_rf_reg(priv, 0, 0x18, 0x000fffffu, rf18);
+	rtl92fe_set_rf_reg(priv, 1, 0x18, 0x000fffffu, rf18);
+}
+
+static void rtl92fe_apply_rf_channel(struct rtl92fe_priv *priv, u8 ch,
+				     bool bw_mode, u8 pri_ch)
+{
+	if (priv->hw_started && bw_mode == !!priv->cur_bw && pri_ch == priv->cur_primary_ch) {
+		/* Match OEM SwChnl: update RF 0x18[7:0] only when BW/pri_ch unchanged. */
+		rtl92fe_set_rf_reg(priv, 0, 0x18, 0xffu, ch);
+		rtl92fe_set_rf_reg(priv, 1, 0x18, 0xffu, ch);
+		return;
+	}
+	rtl92fe_program_rf_bw(priv, ch, bw_mode, pri_ch);
+}
+
 int rtl92fe_set_channel_bw(struct rtl92fe_priv *priv, u8 channel, u8 bw, u8 pri_ch, u8 pri_rx_ch)
 {
 	u8 ch = clamp_t(u8, channel, 1, 13);
 	u8 rx_ch = clamp_t(u8, pri_rx_ch ? pri_rx_ch : ch, 1, 13);
 	bool bw_mode = !!bw;
 	bool pause = priv->hw_started;
-	u32 rf18, pend = 0;
-	u8 sc_reg, txpause = 0;
-	int i;
+	u8 txpause = 0;
 
 	if (pci_channel_offline(priv->pdev))
 		return -ENODEV;
 
 	/* Verify BAR accessibility before reading/writing REG_TXPAUSE. */
-	if (rtl_r32(priv, 0x05f8) == 0xffffffffu || pci_channel_offline(priv->pdev))
+	if (!rtl92fe_bar_ready(priv))
 		return -EIO;
 
 	if (pause) {
-		txpause = rtl_r8(priv, REG_TXPAUSE);
-		if (txpause == 0xffu && rtl_r32(priv, 0x05f8) == 0xffffffffu)
-			return -EIO;
-		rtl_w8(priv, REG_TXPAUSE, txpause | 0x5fu);
-		for (i = 0; i < 100; i++) {
-			pend = rtl_r32(priv, 0x05f8);
-			if (!pend)
-				break;
-			if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
-				return -EIO;
-			udelay(20);
-		}
-		if (pend) {
-			u8 restore = txpause & (u8)~BIT(6);
+		int rc = rtl92fe_pause_and_drain_tx(priv, ch, &txpause);
 
-			if (priv->scanning || (txpause & BIT(6)))
-				restore |= BIT(6);
-			if (rtl_r32(priv, 0x05f8) == 0xffffffffu ||
-			    pci_channel_offline(priv->pdev))
-				return -EIO;
-			rtl_w8(priv, REG_TXPAUSE, restore);
-			priv->tx_drain_timeout_cnt++;
-			dev_warn_ratelimited(&priv->pdev->dev,
-					     "channel %u switch drain timeout (0x05f8=0x%08x)\n",
-					     ch, pend);
-			return -ETIMEDOUT;
-		}
+		if (rc)
+			return rc;
 	}
-
-	if (rtl_r32(priv, 0x05f8) == 0xffffffffu || pci_channel_offline(priv->pdev))
+	if (!rtl92fe_bar_ready(priv))
 		return -EIO;
 
-	if (priv->hw_started && bw_mode == !!priv->cur_bw && pri_ch == priv->cur_primary_ch) {
-		/* Match OEM SwChnl: update RF 0x18[7:0] only when BW/pri_ch unchanged. */
-		rtl92fe_set_rf_reg(priv, 0, 0x18, 0xffu, ch);
-		rtl92fe_set_rf_reg(priv, 1, 0x18, 0xffu, ch);
-		goto out_tables;
-	}
+	rtl92fe_apply_rf_channel(priv, ch, bw_mode, pri_ch);
 
-	rf18 = rtl92fe_get_rf_reg(priv, 0, 0x18, 0x000fffffu);
-	rf18 = (rf18 & ~0x3ffu) | (ch & 0x0fu);
-
-	rtl_w8(priv, REG_USTIME_TSF, 0x50);
-	rtl_w8(priv, REG_USTIME_EDCA, 0x50);
-
-	if (bw_mode) {
-		/* 40 MHz */
-		rtl92fe_set_bb_reg(priv, 0x0ce4, BIT(31) | BIT(30), 0x0u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(0), 0x1u);
-		rtl92fe_set_bb_reg(priv, 0x0900, BIT(0), 0x1u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(10) | BIT(9) | BIT(8), 0x4u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(13) | BIT(12), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0ca4, BIT(27) | BIT(26), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0a00, BIT(4), (pri_ch == 1) ? 0x1u : 0x0u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(24), 0x1u);
-
-		rf18 &= ~(BIT(11) | BIT(10));
-		rf18 |= BIT(11);
-
-		/* DFIR stage 0 = 3, disable stage 1 for BW40 */
-		rtl92fe_set_bb_reg(priv, 0x0e24, BIT(21) | BIT(20), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0c10, BIT(29) | BIT(28), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0948, BIT(8), 0x0u);
-		rtl92fe_set_bb_reg(priv, 0x0948, 0xffu, 0x03u);
-
-		sc_reg = rtl_r8(priv, REG_DATA_SC) & 0xf0u;
-		sc_reg |= (pri_ch & 0x0fu);
-		rtl_w8(priv, REG_DATA_SC, sc_reg);
-	} else {
-		/* 20 MHz */
-		rtl92fe_set_bb_reg(priv, 0x0ce4, BIT(31) | BIT(30), 0x0u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(0), 0x0u);
-		rtl92fe_set_bb_reg(priv, 0x0900, BIT(0), 0x0u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(10) | BIT(9) | BIT(8), 0x4u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(13) | BIT(12), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0ca4, BIT(27) | BIT(26), 0x2u);
-		rtl92fe_set_bb_reg(priv, REG_FPGA0_RFMOD, BIT(24), 0x1u);
-
-		rf18 |= (BIT(11) | BIT(10));
-
-		rtl92fe_set_bb_reg(priv, 0x0e24, BIT(21) | BIT(20), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0c10, BIT(29) | BIT(28), 0x2u);
-		rtl92fe_set_bb_reg(priv, 0x0948, BIT(8), 0x1u);
-		rtl92fe_set_bb_reg(priv, 0x0948, 0xffu, 0xa3u);
-
-		rtl_w8(priv, REG_DATA_SC, rtl_r8(priv, REG_DATA_SC) & 0xf0u);
-	}
-
-	rtl92fe_set_rf_reg(priv, 0, 0x18, 0x000fffffu, rf18);
-	rtl92fe_set_rf_reg(priv, 1, 0x18, 0x000fffffu, rf18);
-
-out_tables:
 	priv->cur_channel = ch;
-	priv->cur_bw = bw_mode ? 1 : 0;
+	priv->cur_bw = (u8)bw_mode;
 	priv->cur_primary_ch = pri_ch;
-	rtl92fe_spur_csi_mask(priv, ch, bw_mode);
-	rtl92fe_program_txagc_etsi(priv, ch, bw_mode);
+	rtl92fe_spur_csi_mask(priv, ch, (u8)bw_mode);
+	rtl92fe_program_txagc_etsi(priv, ch, (u8)bw_mode);
 	/* Publish RX primary channel before releasing TXPAUSE / re-arming IRQs. */
 	WRITE_ONCE(priv->cur_rx_ch, rx_ch);
-	if (rtl_r32(priv, 0x05f8) == 0xffffffffu || pci_channel_offline(priv->pdev))
+	if (!rtl92fe_bar_ready(priv))
 		return -EIO;
-	if (pause) {
-		u8 restore = txpause & (u8)~BIT(6);
-
-		if (priv->scanning || (txpause & BIT(6)))
-			restore |= BIT(6);
-		rtl_w8(priv, REG_TXPAUSE, restore);
-	}
+	if (pause)
+		rtl92fe_restore_txpause(priv, txpause);
 	return 0;
 }
 
@@ -508,27 +521,11 @@ void rtl92fe_thermal_reset(struct rtl92fe_priv *priv)
 	priv->ther_ofs_ofdm[1] = 0;
 }
 
-void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
+static u8 rtl92fe_thermal_avg(struct rtl92fe_priv *priv, u8 val)
 {
 	u32 avg_sum = 0, avg_cnt = 0;
-	s8 new_cck[2], new_ofdm[2];
-	int i, delta, idx;
-	u8 val, avg, ch;
-
-	if (!priv->running || !priv->hw_started || priv->scanning ||
-	    !priv->cal_loaded || !priv->cal.ther)
-		return;
-
-	if (!priv->ther_triggered) {
-		rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
-		priv->ther_triggered = true;
-		return;
-	}
-
-	val = (u8)rtl92fe_get_rf_reg(priv, 0, 0x42, 0xfc00u);
-	rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
-	if (!val)
-		return;
+	u8 avg;
+	int i;
 
 	priv->ther_avg[priv->ther_avg_idx] = val;
 	priv->ther_avg_idx = (priv->ther_avg_idx + 1u) & 3u;
@@ -540,9 +537,16 @@ void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
 	}
 	avg = (u8)((avg_sum + (u32)val * 4u) / (avg_cnt + 4u));
 	priv->ther_cur = avg;
+	return avg;
+}
 
-	delta = abs((int)avg - (int)priv->cal.ther);
-	idx = min_t(int, delta, 29);
+static void rtl92fe_thermal_update_offsets(struct rtl92fe_priv *priv, u8 avg)
+{
+	int delta = abs((int)avg - (int)priv->cal.ther);
+	int idx = min_t(int, delta, 29);
+	s8 new_cck[2], new_ofdm[2];
+	u8 ch;
+
 	if (avg >= priv->cal.ther) {
 		new_ofdm[0] = (s8)rfe3_delta_2ga_p[idx];
 		new_ofdm[1] = (s8)rfe3_delta_2gb_p[idx];
@@ -563,6 +567,29 @@ void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
 	memcpy(priv->ther_ofs_ofdm, new_ofdm, sizeof(new_ofdm));
 	ch = priv->cur_channel ? clamp_t(u8, priv->cur_channel, 1, 13) : 6;
 	rtl92fe_program_txagc_etsi(priv, ch, priv->cur_bw);
+}
+
+void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
+{
+	u8 val, avg;
+
+	if (!priv->running || !priv->hw_started || priv->scanning ||
+	    !priv->cal_loaded || !priv->cal.ther)
+		return;
+
+	if (!priv->ther_triggered) {
+		rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
+		priv->ther_triggered = true;
+		return;
+	}
+
+	val = (u8)rtl92fe_get_rf_reg(priv, 0, 0x42, 0xfc00u);
+	rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
+	if (!val)
+		return;
+
+	avg = rtl92fe_thermal_avg(priv, val);
+	rtl92fe_thermal_update_offsets(priv, avg);
 }
 
 static void rtl92fe_load_rf_table(struct rtl92fe_priv *priv, u8 path,

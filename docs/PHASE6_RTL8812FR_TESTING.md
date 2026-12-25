@@ -177,7 +177,16 @@ On CI image `51759454801` (`7508a3b`), live testing improved both bands on `HT20
 - **2.4 GHz `HT20`:** **`3.5 ms`** ping, **`-30 dBm`** signal, **`0`** drops.
 - **`HT40+`/`VHT80`:** RX **`+50`** OK, but TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
 
-Use [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) for repeatable SSH bench runs (`status`, `pon-safety`, `ab-widths`, `iperf-seq`, `iperf-simul`, `soak`; add `--dry-run` to preview commands). On `60fe22f` (`cc55343`), `rtl8812fe` also exports read-only `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/stats` and wires `PHYSTS` RX metadata (pending live check on the next CI image).
+On CI image `51764950633` (`c5b7170`), simultaneous dual-band operation with LuCI loaded on both bands completed cleanly (`MemAvailable: 60392 kB` under load, `64692 kB` idle, `54 °C`, `laser=0`):
+
+| Band | Client / IP | Link & counters | `iperf3 -P 4 -t 10` / Notes |
+|---|---|---|---|
+| **5 GHz `VHT80` CH 36** | `OnePlus-Pad` (`192.168.5.203`) | `866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2`, `bcn_ok=11995`, `bcn_err=67`, `rx_ok=35850 rx_err=0`, `tx_ok=12752`, `rx_drop_misc=520`, `last_rx_rssi=0`, `last_rx_bw=20`, `last_data_dw4=0x0400843f`, `last_data_dw5=0x03000050` | UL `18.1 Mbps` sent / `3.57 Mbps` received (`0.00 Bytes` stalled seconds, `21.6 MB` sent / `6.25 MB` rcvd); DL flat `4.61 Mbps` (`1.05 Mbps × 4` = `6 Mbps` OFDM fallback + no NAPI/A-MPDU + 64-slot ring without `stop_queue`) |
+| **2.4 GHz `HT20` CH 6** | `realme-GT-5G` (`192.168.5.130`) | `117.0 MBit/s` RX MCS 14, `last_data_tx_rate=0x13` (MCS 7), `rx_ok=45548 rx_err=0 rx_rdu=8`, `bcn_ok=12002 bcn_err=0`, `tx_bd_err=0`, `tx_stall=0` | `96.3 MB` total (`45.1 MB` RX / `51.2 MB` TX) in 59 s; 1 `agg-tx.c:626` warning |
+
+`/proc/interrupts` during `51764950633`: `eth0` on `CPU1`, **both** `rtl8192fe` (`75,617`) and `rtl8812fe` (`64,344`) on `CPU0`.
+
+Use [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) for repeatable SSH bench runs (`status`, `irq-check`, `pon-safety`, `ab-widths`, `iperf-srv`, `iperf-stop`, `iperf-lan`, `iperf-seq`, `iperf-simul`, `soak`; add `--dry-run` to preview commands). On `60fe22f` (`cc55343`), `rtl8812fe` exports read-only `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/stats` and wires `PHYSTS` RX metadata.
 
 ### Channel width comparison
 

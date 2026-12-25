@@ -1,7 +1,11 @@
 #!/bin/sh /etc/rc.common
-# Pin eth0 GMAC IRQ to CPU1, disable RPS, apply saved PON mode/epon_mac (without
+# Spread network IRQs, disable eth0 RPS, apply saved PON mode/epon_mac (without
 # logging MACs or enabling TX laser), and bring standalone pon0 UP isolated from br-lan.
 
+# OpenWrt runs this script under BusyBox ash, which supports local.
+# shellcheck disable=SC3043
+# START is read by /etc/rc.common.
+# shellcheck disable=SC2034
 START=99
 
 _valid_unicast_mac() {
@@ -16,15 +20,60 @@ _valid_unicast_mac() {
 	return 1
 }
 
-start() {
-	local irq lan_mac cur_mac target_mac epon_mac wan_mac pon_mtu pon_mode dbg="/sys/kernel/debug/rtl9603d-pon"
+_pin_irq() {
+	local name="$1" cpu="$2" irq affinity
 
-	# Pin eth0 GMAC IRQ to CPU1 (verified live on RTL9607C: C1 increments, ERR=0).
-	irq=$(awk -F: '/eth0$/ {gsub(/ /,"",$1); print $1; exit}' /proc/interrupts)
-	if [ -n "$irq" ] && [ -w "/proc/irq/${irq}/smp_affinity" ]; then
-		echo 2 > "/proc/irq/${irq}/smp_affinity" 2>/dev/null && \
-			logger -t hg323dac-tune "pinned eth0 IRQ ${irq} to CPU1"
+	# A shared Wi-Fi IRQ would move unrelated handlers too.
+	irq=$(awk -v name="$name" -v target="CPU$cpu" '
+		$1 ~ /^CPU[0-9]+$/ {
+			for (i = 1; i <= NF; i++)
+				if ($i == target) next
+			exit
+		}
+		$1 ~ /^[0-9]+:$/ && $NF == name && (name == "eth0" || !/,/) {
+			sub(/:$/, "", $1)
+			print $1
+			exit
+		}' /proc/interrupts 2>/dev/null) || return 0
+	[ -n "$irq" ] || return 0
+	affinity="/proc/irq/$irq/smp_affinity"
+	[ -w "$affinity" ] || return 0
+	if printf '%x\n' "$((1 << cpu))" 2>/dev/null > "$affinity"; then
+		logger -t hg323dac-tune "pinned $name IRQ $irq to CPU$cpu" || true
 	fi
+}
+
+_tune_irqs() {
+	local online count cpu24 cpu5
+
+	# Keep eth0 GMAC on CPU1 (verified live on RTL9607C: C1 increments, ERR=0).
+	_pin_irq eth0 1 || true
+
+	# Prefer CPU IDs over a count so offline VPEs are never selected.
+	if ! IFS= read -r online 2>/dev/null < /sys/devices/system/cpu/online; then
+		count=$(nproc 2>/dev/null) || return 0
+		case "$count" in
+			[2-9]|[1-9][0-9]) online="0-$((count - 1))" ;;
+			*) return 0 ;;
+		esac
+	fi
+	case "$online" in
+		0-1|0,1) cpu24=0; cpu5=1 ;;
+		0,2) cpu24=0; cpu5=2 ;;
+		0,3) cpu24=0; cpu5=3 ;;
+		0-2|0,1,2) cpu24=2; cpu5=0 ;;
+		0-1,3) cpu24=3; cpu5=0 ;;
+		0-[3-9]|0-[1-9][0-9]|0,1,2,3|0,2-3) cpu24=2; cpu5=3 ;;
+		*) return 0 ;;
+	esac
+	_pin_irq rtl8192fe "$cpu24" || true
+	_pin_irq rtl8812fe "$cpu5" || true
+}
+
+start() {
+	local epon_mac wan_mac pon_mtu pon_mode
+
+	_tune_irqs
 	if [ -w /sys/class/net/eth0/queues/rx-0/rps_cpus ]; then
 		echo 0 > /sys/class/net/eth0/queues/rx-0/rps_cpus 2>/dev/null || true
 	fi
@@ -33,6 +82,25 @@ start() {
 	epon_mac=$(uci -q get hg323dac.pon.epon_mac 2>/dev/null | tr 'A-F' 'a-f')
 	wan_mac=$(uci -q get hg323dac.pon.wan_mac 2>/dev/null | tr 'A-F' 'a-f')
 	pon_mtu=$(uci -q get hg323dac.pon.mtu 2>/dev/null)
+
+	_apply_pon_settings "$pon_mode" "$epon_mac"
+
+	[ -d /sys/class/net/pon0 ] || return 0
+	_set_pon_address "$wan_mac" "$epon_mac"
+
+	case "$pon_mtu" in
+	''|*[!0-9]*) ;;
+	*)
+		[ "$pon_mtu" -ge 1500 ] && [ "$pon_mtu" -le 1572 ] && \
+			ip link set dev pon0 mtu "$pon_mtu" 2>/dev/null || true
+		;;
+	esac
+
+	ip link set dev pon0 up 2>/dev/null || true
+}
+
+_apply_pon_settings() {
+	local pon_mode="$1" epon_mac="$2" cur_mac dbg="/sys/kernel/debug/rtl9603d-pon"
 
 	# Apply saved PON mode and EPON LLID0 MAC if present (never enables laser).
 	if [ -d "$dbg" ] && [ -f /etc/config/hg323dac ]; then
@@ -46,8 +114,11 @@ start() {
 			fi
 		fi
 	fi
+}
 
-	[ -d /sys/class/net/pon0 ] || return 0
+_set_pon_address() {
+	local wan_mac="$1" epon_mac="$2" lan_mac cur_mac target_mac
+
 	lan_mac=$(cat /sys/class/net/lan1/address /sys/class/net/br-lan/address 2>/dev/null | head -n1 | tr 'A-F' 'a-f')
 	cur_mac=$(cat /sys/class/net/pon0/address 2>/dev/null | tr 'A-F' 'a-f')
 	target_mac=""
@@ -57,6 +128,7 @@ start() {
 	elif _valid_unicast_mac "$epon_mac" && [ "$epon_mac" != "$lan_mac" ]; then
 		target_mac="$epon_mac"
 	elif _valid_unicast_mac "$lan_mac" && [ -r /lib/functions/system.sh ]; then
+		# shellcheck source=/dev/null
 		. /lib/functions/system.sh
 		target_mac=$(macaddr_setbit_la "$(macaddr_add "$lan_mac" 1)" 2>/dev/null | tr 'A-F' 'a-f')
 	fi
@@ -66,14 +138,4 @@ start() {
 		ip link set dev pon0 address "$target_mac" 2>/dev/null && \
 			logger -t hg323dac-tune "pon0 MAC set (isolated from br-lan)"
 	fi
-
-	case "$pon_mtu" in
-	''|*[!0-9]*) ;;
-	*)
-		[ "$pon_mtu" -ge 1500 ] && [ "$pon_mtu" -le 1572 ] && \
-			ip link set dev pon0 mtu "$pon_mtu" 2>/dev/null || true
-		;;
-	esac
-
-	ip link set dev pon0 up 2>/dev/null || true
 }

@@ -882,7 +882,7 @@ static void rtl92fe_tx_fill_sta(const struct ieee80211_tx_info *info,
 		p->macid = rsta->macid;
 	p->ampdu_density = sta->deflink.ht_cap.ampdu_density & 0x07u;
 	if ((info->flags & IEEE80211_TX_CTL_AMPDU) && !p->is_mcast &&
-	    (READ_ONCE(rsta->ampdu_tid_mask) & BIT(tid))) {
+	    (smp_load_acquire(&rsta->ampdu_tid_mask) & BIT(tid))) {
 		p->agg = true;
 		p->max_agg = clamp_t(u8, rsta->ampdu_max_agg[tid], 1, 31);
 	}
@@ -1553,7 +1553,9 @@ static bool rtl92fe_rx_swap_and_deliver(struct rtl92fe_priv *priv,
 		priv->rx_drop_cnt++;
 		return false;
 	}
-	dma_unmap_single(dev, rxq->skb_dma[cur], RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
+	/* CPU cache was already invalidated by dma_sync_single_for_cpu(). */
+	dma_unmap_single_attrs(dev, rxq->skb_dma[cur], RTL92FE_RX_BUF_SIZE,
+			       DMA_FROM_DEVICE, DMA_ATTR_SKIP_CPU_SYNC);
 	rxq->skb[cur] = new_skb;
 	rxq->skb_dma[cur] = new_dma;
 	rxq->bd[cur].dword1 = cpu_to_le32((u32)new_dma);
@@ -1685,116 +1687,147 @@ resync:
 				   RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
 }
 
-static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
-			      bool discard)
+static bool rtl92fe_rx_read_hw_idx(struct rtl92fe_priv *priv, u16 *hw_idx_out)
 {
-	struct rtl92fe_rx_ring *rxq = &priv->rxq;
-	struct device *dev = &priv->pdev->dev;
-	int done = 0;
-	u16 raw_hw, hw_idx;
+	u16 raw_hw = rtl_r16(priv, REG_RXQ_RXBD_IDX + 2);
+	u16 hw_idx;
 
-	if (!rtl92fe_io_active(priv))
-		return 0;
-
-	raw_hw = rtl_r16(priv, REG_RXQ_RXBD_IDX + 2);
 	if (raw_hw == 0xffffu) {
 		priv->rx_err_cnt++;
 		rtl92fe_request_rx_recovery(priv);
-		return 0;
+		return false;
 	}
 	hw_idx = raw_hw & 0xfffu;
 	if (hw_idx >= RTL92FE_RX_RING_SIZE) {
 		priv->rx_err_cnt++;
 		rtl92fe_request_rx_recovery(priv);
-		dev_warn_ratelimited(dev, "invalid RX HW index %u (raw=0x%04x)\n",
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "invalid RX HW index %u (raw=0x%04x)\n",
 				     hw_idx, raw_hw);
-		return 0;
+		return false;
 	}
+	*hw_idx_out = hw_idx;
+	return true;
+}
+
+static bool rtl92fe_rx_wait_tag(struct rtl92fe_priv *priv,
+				struct rtl92fe_rx_ring *rxq,
+				u16 cur, u32 *dw0_out)
+{
+	u32 dw0 = 0;
+	u16 tag = 0;
+	int poll;
+
+	for (poll = 0; poll < 100; poll++) {
+		dw0 = le32_to_cpu(READ_ONCE(rxq->bd[cur].dword0));
+		tag = (u16)((dw0 >> 16) & 0xffffu);
+		if (tag == rxq->rx_tag)
+			break;
+		udelay(1);
+	}
+	if (poll >= 100) {
+		priv->rx_tag_mismatch++;
+		priv->rx_err_cnt++;
+		rtl92fe_request_rx_recovery(priv);
+		dev_warn_ratelimited(&priv->pdev->dev,
+				     "RX tag mismatch at slot=%u exp=0x%04x got=0x%04x\n",
+				     cur, rxq->rx_tag, tag);
+		return false;
+	}
+	/* DMA writes the packet before publishing the matching tag. */
+	dma_rmb();
+	rxq->rx_tag = (rxq->rx_tag + 1u) & RTL92FE_RXTAG_MASK;
+	*dw0_out = dw0;
+	return true;
+}
+
+static void rtl92fe_rx_drop_bad_slot(struct rtl92fe_priv *priv,
+				     struct rtl92fe_rx_ring *rxq, u16 cur,
+				     const struct sk_buff *skb)
+{
+	if (rxq->frag_skb) {
+		dev_kfree_skb_any(rxq->frag_skb);
+		rxq->frag_skb = NULL;
+	}
+	rxq->frag_c2h = false;
+	priv->rx_drop_cnt++;
+	if (skb && (unsigned long)skb->data >= PAGE_OFFSET)
+		dma_sync_single_for_device(&priv->pdev->dev, rxq->skb_dma[cur],
+					   RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
+}
+
+static void rtl92fe_rx_handle_slot(struct rtl92fe_priv *priv,
+				   struct rtl92fe_rx_ring *rxq, u16 cur,
+				   u32 dw0, bool discard)
+{
+	struct sk_buff *skb = rxq->skb[cur];
+	bool fs = !!(dw0 & BIT(15));
+	bool ls = !!(dw0 & BIT(14));
+
+	if (discard) {
+		/* The CPU did not touch the RX buffer; just recycle its slot. */
+		if (fs)
+			priv->rx_drop_cnt++;
+		return;
+	}
+	if (!skb || (unsigned long)skb->data < PAGE_OFFSET ||
+	    skb_tailroom(skb) < RTL92FE_RX_BUF_SIZE) {
+		rtl92fe_rx_drop_bad_slot(priv, rxq, cur, skb);
+		return;
+	}
+	dma_sync_single_for_cpu(&priv->pdev->dev, rxq->skb_dma[cur],
+				RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
+	if (fs)
+		rtl92fe_rx_slot_first(priv, rxq, cur, skb, ls);
+	else
+		rtl92fe_rx_slot_cont(priv, rxq, cur, skb, ls);
+}
+
+static void rtl92fe_rx_flush_doorbell(struct rtl92fe_priv *priv,
+				      const struct rtl92fe_rx_ring *rxq,
+				      u16 *pending, bool force)
+{
+	if (!*pending || (!force && *pending < RTL92FE_RX_REPLENISH_BATCH))
+		return;
+	if (!rtl92fe_io_active(priv)) {
+		*pending = 0;
+		return;
+	}
+	/* Publish recycled RXBDs before advancing RXQ_RXBD_IDX. */
+	wmb();
+	rtl_w16(priv, REG_RXQ_RXBD_IDX, rxq->host_idx & 0xfffu);
+	*pending = 0;
+}
+
+static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
+			      bool discard)
+{
+	struct rtl92fe_rx_ring *rxq = &priv->rxq;
+	int done = 0;
+	u16 hw_idx, pending = 0;
+
+	if (!rtl92fe_io_active(priv) || !rtl92fe_rx_read_hw_idx(priv, &hw_idx))
+		return 0;
 
 	while (rxq->host_idx != hw_idx && done < budget) {
 		u16 cur = rxq->host_idx;
-		u32 dw0 = 0;
-		u16 tag = 0;
-		int poll;
-		struct sk_buff *skb;
-		bool fs, ls;
+		u32 dw0;
 
-		if (unlikely(!rtl92fe_io_active(priv)))
+		if (unlikely(!rtl92fe_io_active(priv)) ||
+		    !rtl92fe_rx_wait_tag(priv, rxq, cur, &dw0))
 			break;
-
-		for (poll = 0; poll < 100; poll++) {
-			dw0 = le32_to_cpu(READ_ONCE(rxq->bd[cur].dword0));
-			tag = (u16)((dw0 >> 16) & 0xffffu);
-			if (tag == rxq->rx_tag)
-				break;
-			udelay(1);
-		}
-		if (poll >= 100) {
-			priv->rx_tag_mismatch++;
-			priv->rx_err_cnt++;
-			rtl92fe_request_rx_recovery(priv);
-			dev_warn_ratelimited(dev,
-					     "RX tag mismatch at slot=%u exp=0x%04x got=0x%04x\n",
-					     cur, rxq->rx_tag, tag);
-			break;
-		}
-		/* DMA writes the packet before publishing the matching tag. */
-		dma_rmb();
-		rxq->rx_tag = (rxq->rx_tag + 1u) & RTL92FE_RXTAG_MASK;
-
-		skb = rxq->skb[cur];
-		fs = !!(dw0 & BIT(15));
-		ls = !!(dw0 & BIT(14));
-
-		if (discard) {
-			/* The CPU did not touch the RX buffer; just recycle its slot. */
-			if (fs)
-				priv->rx_drop_cnt++;
-		} else if (skb && (unsigned long)skb->data >= PAGE_OFFSET &&
-			   skb_tailroom(skb) >= RTL92FE_RX_BUF_SIZE) {
-			dma_sync_single_for_cpu(dev, rxq->skb_dma[cur],
-						RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
-			if (fs)
-				rtl92fe_rx_slot_first(priv, rxq, cur, skb, ls);
-			else
-				rtl92fe_rx_slot_cont(priv, rxq, cur, skb, ls);
-		} else {
-			if (rxq->frag_skb) {
-				dev_kfree_skb_any(rxq->frag_skb);
-				rxq->frag_skb = NULL;
-			}
-			rxq->frag_c2h = false;
-			priv->rx_drop_cnt++;
-			if (skb && (unsigned long)skb->data >= PAGE_OFFSET)
-				dma_sync_single_for_device(dev, rxq->skb_dma[cur],
-							   RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
-		}
-
+		rtl92fe_rx_handle_slot(priv, rxq, cur, dw0, discard);
 		rxq->bd[cur].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
 						  (dw0 & 0xffff0000u));
-		/* Publish recycled RXBD before advancing RXQ_RXBD_IDX. */
-		wmb();
-
 		rxq->host_idx = (cur + 1u) % RTL92FE_RX_RING_SIZE;
-		rtl_w16(priv, REG_RXQ_RXBD_IDX, rxq->host_idx & 0xfffu);
 		done++;
-		if (rxq->host_idx == hw_idx) {
-			raw_hw = rtl_r16(priv, REG_RXQ_RXBD_IDX + 2);
-			if (raw_hw == 0xffffu) {
-				priv->rx_err_cnt++;
-				rtl92fe_request_rx_recovery(priv);
-				break;
-			}
-			hw_idx = raw_hw & 0xfffu;
-			if (hw_idx >= RTL92FE_RX_RING_SIZE) {
-				priv->rx_err_cnt++;
-				rtl92fe_request_rx_recovery(priv);
-				dev_warn_ratelimited(dev, "invalid RX HW index %u (raw=0x%04x)\n",
-						     hw_idx, raw_hw);
-				break;
-			}
-		}
+		pending++;
+		rtl92fe_rx_flush_doorbell(priv, rxq, &pending, false);
+		if (rxq->host_idx == hw_idx &&
+		    !rtl92fe_rx_read_hw_idx(priv, &hw_idx))
+			break;
 	}
+	rtl92fe_rx_flush_doorbell(priv, rxq, &pending, true);
 	return done;
 }
 
@@ -1900,10 +1933,24 @@ void rtl92fe_check_tx_stalls(struct rtl92fe_priv *priv)
 	}
 }
 
+static void rtl92fe_napi_rearm(struct rtl92fe_priv *priv, u32 epoch)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->himr_lock, flags);
+	/* Poll completion can release NAPI before this rearm is reached. */
+	if (priv->irq_epoch == epoch && !READ_ONCE(priv->retuning) &&
+	    rtl92fe_io_active(priv)) {
+		priv->irq_masked = false;
+		rtl_w32(priv, REG_HIMR0, priv->himr0);
+	}
+	spin_unlock_irqrestore(&priv->himr_lock, flags);
+}
+
 int rtl92fe_napi_poll(struct napi_struct *napi, int budget)
 {
 	struct rtl92fe_priv *priv = container_of(napi, struct rtl92fe_priv, napi);
-	int q, work_done;
+	int q, work_done = 0;
 	u32 epoch;
 
 	if (unlikely(!rtl92fe_io_active(priv) || smp_load_acquire(&priv->retuning))) {
@@ -1913,25 +1960,16 @@ int rtl92fe_napi_poll(struct napi_struct *napi, int budget)
 	}
 
 	epoch = READ_ONCE(priv->irq_epoch);
+	/* Replenish RX descriptors before freeing completed TX rings under load. */
+	if (budget)
+		work_done = rtl92fe_rx_process(priv, budget, false);
 	for (q = 0; q < RTL92FE_NUM_TXQ; q++)
 		rtl92fe_tx_reclaim_ring(priv, q);
-
 	if (!budget)
 		return 0;
 
-	work_done = rtl92fe_rx_process(priv, budget, false);
-	if (work_done < budget && napi_complete_done(napi, work_done)) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&priv->himr_lock, flags);
-		/* Poll completion can release NAPI before this rearm is reached. */
-		if (priv->irq_epoch == epoch && !READ_ONCE(priv->retuning) &&
-		    rtl92fe_io_active(priv)) {
-			priv->irq_masked = false;
-			rtl_w32(priv, REG_HIMR0, priv->himr0);
-		}
-		spin_unlock_irqrestore(&priv->himr_lock, flags);
-	}
+	if (work_done < budget && napi_complete_done(napi, work_done))
+		rtl92fe_napi_rearm(priv, epoch);
 	return work_done;
 }
 

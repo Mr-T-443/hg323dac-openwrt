@@ -133,11 +133,9 @@ jobs:
             openwrt/staging_dir/host
             openwrt/staging_dir/hostpkg
             openwrt/staging_dir/toolchain-*
-            openwrt/build_dir/host
-            openwrt/build_dir/hostpkg
-          key: hg323-tc-v1-${{ env.OPENWRT_COMMIT }}
+          key: hg323-tc-v2-${{ env.OPENWRT_COMMIT }}
           restore-keys: |
-            hg323-tc-v1-
+            hg323-tc-v2-
 
       - name: Restore ccache
         id: restore_ccache
@@ -269,9 +267,7 @@ jobs:
             openwrt/staging_dir/host
             openwrt/staging_dir/hostpkg
             openwrt/staging_dir/toolchain-*
-            openwrt/build_dir/host
-            openwrt/build_dir/hostpkg
-          key: hg323-tc-v1-${{ env.OPENWRT_COMMIT }}
+          key: hg323-tc-v2-${{ env.OPENWRT_COMMIT }}
 
       - name: Stop lingering compilers before ccache archive (cancelled runs)
         if: cancelled()
@@ -292,7 +288,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v1- hg323-ccache-v1-; do
+          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v2- hg323-ccache-v1-; do
             gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do

@@ -2,9 +2,9 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Wi-Fi status** — Both APs started automatically in about 30 seconds on `hg323dac-dualband-router.config` (CI `51748868730`, `1c1ad13`). A phone completed WPA2 and DHCP and exchanged traffic on each band at **HT20**. The [live results](docs/PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof) include 4/4 ping replies over 5 GHz. Wide-channel reliability and throughput testing remain open.
+> **Wi-Fi status** — On `hg323dac-dualband-router.config` (CI `51764950633`, `c5b7170`), both bands ran **simultaneously** with LuCI loaded (`MemAvailable: 60392 kB` under load, `64692 kB` idle, `54 °C`, `laser=0`). 5 GHz `VHT80` CH 36 negotiated **`866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2`** (`bcn_ok=11995`, `bcn_err=67`, `rx_ok=35850 rx_err=0`, `tx_ok=12752`, `iperf3` DL flat `4.61 Mbps` pending H2C/RA, NAPI, and A-MPDU). 2.4 GHz `HT20` CH 6 passed `96.3 MB` in 59 s (`rx_ok=45548 rx_err=0`, `bcn_ok=12002 bcn_err=0`). See [live results](docs/PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof).
 >
-> [5 GHz and dual-band setup](docs/WIFI5_SETUP.md) · [Optimization backlog](docs/OPTIMIZATION_BACKLOG.md) · [Live FTTH checklist](docs/LIVE_FTTH_CHECKLIST.md) · [Task tracker](TASK.md)
+> [5 GHz and dual-band setup](docs/WIFI5_SETUP.md) · [Optimization backlog](docs/OPTIMIZATION_BACKLOG.md) · [RAM/CPU audit](docs/RAM_CPU_AUDIT.md) · [VoIP/SIP QoS](docs/VOIP_SIP_SETUP.md) · [Live FTTH checklist](docs/LIVE_FTTH_CHECKLIST.md) · [Task tracker](TASK.md)
 
 ## Hardware Snapshot
 
@@ -76,7 +76,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 7. **Phase 5.5 (Offline Proof Done; WAN Deferred)** — `GN25L95` `PW2` unlock and `+2.43 dBm` pure-driver TX verified offline; live EPON registration (`epon_mac`, opt-in `laser=1`, `oamd`), PPPoE 2nd-floor test, and raw vs. SQM speed tests remain deferred ([`docs/LIVE_FTTH_CHECKLIST.md`](docs/LIVE_FTTH_CHECKLIST.md)).
 8. **Phase 6 (Wi-Fi)** — [`wifi24-router`](docs/WIFI24_SETUP.md) provides 2.4 GHz. Commit `f9a4bcd` wired `dualband-router` into PCIe0 overlay staging and weekly release builds. Both APs passed HT20 client checks. Next, [tune 40/80 MHz operation](docs/PHASE6_RTL8812FR_BRINGUP.md#next-steps), implement hardware ACK feedback and rate control, and measure both bands with `iperf3`.
 9. **Phase 7 (`weekly-release.yml` Dry-Run PASSED)** — Release editions (`wired-router`, `minimal-onu`) verified green in `workflow_dispatch` run `51683353432` (`prune-caches` green, `release` skipped, `22m42s`), [`docs/INSTALLATION.md`](docs/INSTALLATION.md) + rollback docs, [`docs/CI_BUILD_SPEED.md`](docs/CI_BUILD_SPEED.md), and `CONFIG_KERNEL_DEBUG_INFO*` disabled across GUI/Wi-Fi configs.
-10. **Deferred (Last Priority)** — VoIP (`siproxd`) and FXS (`IC12` MaxLinear `SLLU4` / `DUSLIC XS` / `rtkfxs`). No USB drivers (v4.1 has no populated USB connector).
+10. **Deferred (Last of Last Priority)** — FXS (`IC12` MaxLinear `SLLU4` / `DUSLIC XS` / `rtkfxs`). SIP/VoIP over LAN/Wi-Fi QoS is documented in [`docs/VOIP_SIP_SETUP.md`](docs/VOIP_SIP_SETUP.md). No USB drivers (v4.1 has no populated USB connector).
 
 ## License & Credits
 

@@ -40,6 +40,14 @@ struct rtl8812fe_rx_metadata {
 	int8_t rssi_dbm;
 	bool physt;
 	bool has_rssi;
+	/* Additive Jaguar3 PHYSTS and RXDESC DW1/DW2 fields (0 when absent). */
+	u8 rxsc;
+	bool has_bw;
+	bool is_agg;
+	bool is_amsdu;
+	bool more_frag;
+	bool is_c2h;
+	bool fcs_ok;
 };
 
 /* The RXBD byte count includes RXDESC, driver info and alignment padding.
@@ -48,11 +56,14 @@ struct rtl8812fe_rx_metadata {
 bool rtl8812fe_rx_parse(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_len,
 			struct rtl8812fe_rx_completion *out);
 
-/* Extract RXDESC rate/BW and optional Jaguar3 PHYSTS RSSI metadata from a
- * complete RX buffer without altering rtl8812fe_rx_parse(). Never reads past
- * the validated RXBD byte count or buf_len. Sets has_rssi=false and rssi_dbm=0
- * when PHYST=0, drv_info < 8, or PHYSTS page/PWDB bytes are unsupported or
- * invalid.
+/* Extract RXDESC rate/flags and optional Jaguar3 PHYSTS RSSI/BW metadata from
+ * a complete RX buffer without altering rtl8812fe_rx_parse(). Never reads past
+ * the validated RXBD byte count or buf_len. On RTL8812F, DW4[5:4] is not BW;
+ * BW is decoded from Jaguar3 PHYSTS byte 5 (l_rxsc/ht_rxsc) when PHYST=1,
+ * C2H=0, drv_info >= 8, and page is 0..5. When rxsc == 0 (full channel BW),
+ * has_bw is false and bw_mhz defaults to 20 MHz so callers may substitute
+ * their active channel width. Sets has_rssi=false and rssi_dbm=0 when PHYST=0,
+ * C2H=1, drv_info < 8, or PHYSTS page/PWDB bytes are unsupported or invalid.
  */
 bool rtl8812fe_rx_meta(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_len,
 		       struct rtl8812fe_rx_metadata *out);

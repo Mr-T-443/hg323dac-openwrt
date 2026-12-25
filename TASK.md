@@ -97,6 +97,12 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
   - 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8).
   - 2.4 GHz achieved **`3.5 ms`** ping, **`-30 dBm`** signal, and **`0`** drops.
   - `HT40+`/`VHT80` logged RX **`+50`** OK, but TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+- [x] Verify CI `51764950633` (`c5b7170`) simultaneous dual-band live proof on `192.168.5.1`:
+  - Simultaneous dual-band connected + LuCI loaded on both bands (`MemAvailable: 60392 kB` under load, `64692 kB` idle, `54 °C`, `laser=0`).
+  - 5 GHz `VHT80` CH 36 (`OnePlus-Pad`, `192.168.5.203`): **`866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2`**, `bcn_ok=11995`, `bcn_err=67`, `rx_ok=35850 rx_err=0`, `tx_ok=12752`, `rx_drop_misc=520`, `last_rx_rssi=0`, `last_rx_bw=20`, `last_data_dw4=0x0400843f`, `last_data_dw5=0x03000050`, `iperf3 -P 4 -t 10` UL `18.1 Mbps` sent / `3.57 Mbps` received (`0.00 Bytes` stalled seconds, `21.6 MB` sent / `6.25 MB` rcvd), DL flat `4.61 Mbps` (`1.05 Mbps × 4` = `6 Mbps` OFDM fallback + no NAPI/A-MPDU + 64-slot ring without `stop_queue`).
+  - 2.4 GHz `HT20` CH 6 (`realme-GT-5G`, `192.168.5.130`): `96.3 MB` total (`45.1 MB` RX / `51.2 MB` TX) in 59 s, `117.0 MBit/s` RX MCS 14, `last_data_tx_rate=0x13` (MCS 7), `rx_ok=45548 rx_err=0 rx_rdu=8`, `bcn_ok=12002 bcn_err=0`, `tx_bd_err=0`, `tx_stall=0`, 1 `agg-tx.c:626` warning.
+  - `/proc/interrupts`: `eth0` on `CPU1`, both `rtl8192fe` (`75,617`) and `rtl8812fe` (`64,344`) on `CPU0`.
+  - Release kit tools added: [`tools/check_release_configs.sh`](tools/check_release_configs.sh) + expanded [`tools/bench_wifi.sh`](tools/bench_wifi.sh) (`irq-check`, `iperf-srv`, `iperf-stop`, `iperf-lan`, `soak` summary).
 
 ### Round P6–P8 merged (`60fe22f`)
 
@@ -123,10 +129,10 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
   - Run `51683298213`: cache restores `dl` 4s / `feeds` 1s / `tc` 41s / `ccache` 3s; `23m13s` compile (`25m54s` total) because baking `=y` Wi-Fi + `wireless-regdb` + `CONFIG_KERNEL_DEBUG_INFO=n` changed kernel config (next warm run will show steady-state)
 - [x] Dry-run `workflow_dispatch` on `weekly-release.yml` (`publish_release=false`) to confirm `wired-router` and `minimal-onu` compile green
   - Run `51683353432`: `minimal-onu` = SUCCESS, `wired-router` = SUCCESS, `prune-caches` = SUCCESS, `release` = skipped (`22m42s`)
-- [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` (check `du -sh` in next CI run)
+- [ ] Evaluate dropping `build_dir/host*` from `hg323-tc-v1` — exact `du -sh` telemetry (`c5b7170`): `build_dir/host=3.8G`, `build_dir/hostpkg=698M`, `staging_dir/host=1.2G`, `staging_dir/hostpkg=83M`, `staging_dir/toolchain=312M`, `dl=1.5G`, `.ccache=513M`.
 - [x] Merge `feat/p6-wifi-8192fr` -> `main` (retiring the 2.4 GHz branch name; `[skip ci]` before dispatching `hg323dac-wifi5-test.config`)
 
 ## Deferred — Last Priority
 - [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)
 - [ ] **Live 2nd-floor BSNL FTTH test:** reconnect fiber, verify `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack IPv4/IPv6 PPPoE + raw vs SQM/CAKE throughput + daily/weekly NTP/reconnect checks
-- [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** **Deferred — Last of Last Priority.** SLIC bring-up + `rtkfxs` + `baresip` (plan in [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md); only after Phases 6–7 & live PPPoE are finalized).
+- [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** **Deferred — Last of Last Priority.** SLIC bring-up + `rtkfxs` + `baresip` (plan in [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md); SIP/VoIP over LAN/Wi-Fi QoS documented in [`docs/VOIP_SIP_SETUP.md`](docs/VOIP_SIP_SETUP.md); only after Phases 6–7 & live PPPoE are finalized).

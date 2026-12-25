@@ -839,64 +839,100 @@ out:
 	return ret;
 }
 
+static int rtl92fe_ampdu_tx_start(struct rtl92fe_priv *priv,
+				  const struct ieee80211_ampdu_params *params,
+				  const struct rtl92fe_sta *rsta)
+{
+	if (params->tid >= IEEE80211_FIRST_TSPEC_TSID || !rsta ||
+	    !READ_ONCE(rsta->valid) || !params->sta->deflink.ht_cap.ht_supported)
+		return -EINVAL;
+	if (!rtl92fe_io_active(priv))
+		return -ENODEV;
+	/* Immediate start marks DRV_READY in mac80211; never call start_tx_ba_cb. */
+	return IEEE80211_AMPDU_TX_START_IMMEDIATE;
+}
+
+static int rtl92fe_ampdu_tx_operational(struct rtl92fe_priv *priv,
+					const struct ieee80211_ampdu_params *params,
+					struct rtl92fe_sta *rsta)
+{
+	u16 tid = params->tid;
+	u8 factor, max_agg;
+
+	if (tid >= IEEE80211_FIRST_TSPEC_TSID || !rsta || !READ_ONCE(rsta->valid))
+		return -EINVAL;
+	factor = min_t(u8, params->sta->deflink.ht_cap.ampdu_factor, 3);
+	max_agg = (u8)min_t(u32, (1u << (3u + factor)) - 1u, 31u);
+	if (params->buf_size)
+		max_agg = min_t(u8, max_agg, min_t(u16, params->buf_size, 31));
+	WRITE_ONCE(rsta->ampdu_max_agg[tid], max_t(u8, max_agg, 1));
+	/* Publish per-TID max_agg before enabling A-MPDU for lockless TX. */
+	smp_store_release(&rsta->ampdu_tid_mask,
+			  READ_ONCE(rsta->ampdu_tid_mask) | BIT(tid));
+
+	mutex_lock(&priv->conf_mutex);
+	if (rtl92fe_io_active(priv)) {
+		rtl_w8(priv, REG_AMPDU_MAX_TIME, 0x70u);
+		rtl_w32(priv, REG_AMPDU_MAX_LENGTH, 0xb972a841u);
+	}
+	mutex_unlock(&priv->conf_mutex);
+	return 0;
+}
+
+static int rtl92fe_ampdu_tx_stop_flush(struct rtl92fe_priv *priv,
+				       struct rtl92fe_sta *rsta, u16 tid)
+{
+	int flush_rc;
+
+	if (tid < IEEE80211_FIRST_TSPEC_TSID && rsta)
+		smp_store_release(&rsta->ampdu_tid_mask,
+				  READ_ONCE(rsta->ampdu_tid_mask) & ~BIT(tid));
+	mutex_lock(&priv->conf_mutex);
+	flush_rc = rtl92fe_tx_flush_rings(priv);
+	mutex_unlock(&priv->conf_mutex);
+	/* A failed flush cannot confirm old BA traffic was drained. */
+	if (flush_rc == -EIO || flush_rc == -ETIMEDOUT)
+		rtl92fe_request_rx_recovery(priv);
+	return 0;
+}
+
+static int rtl92fe_ampdu_tx_stop_cont(struct ieee80211_vif *vif,
+				      const struct ieee80211_ampdu_params *params,
+				      struct rtl92fe_sta *rsta)
+{
+	u16 tid = params->tid;
+
+	if (tid < IEEE80211_FIRST_TSPEC_TSID && rsta)
+		smp_store_release(&rsta->ampdu_tid_mask,
+				  READ_ONCE(rsta->ampdu_tid_mask) & ~BIT(tid));
+	if (tid < IEEE80211_FIRST_TSPEC_TSID && params->sta)
+		ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr, tid);
+	return 0;
+}
+
 static int rtl92fe_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				struct ieee80211_ampdu_params *params)
 {
 	struct rtl92fe_priv *priv = hw->priv;
-	struct rtl92fe_sta *rsta = params->sta ?
-		(struct rtl92fe_sta *)params->sta->drv_priv : NULL;
-	u16 tid = params->tid;
+	struct rtl92fe_sta *rsta;
+
+	if (!params)
+		return -EINVAL;
+	if (params->action == IEEE80211_AMPDU_RX_START ||
+	    params->action == IEEE80211_AMPDU_RX_STOP)
+		return 0;
+	rsta = params->sta ? (struct rtl92fe_sta *)params->sta->drv_priv : NULL;
 
 	switch (params->action) {
-	case IEEE80211_AMPDU_RX_START:
-	case IEEE80211_AMPDU_RX_STOP:
-		return 0;
 	case IEEE80211_AMPDU_TX_START:
-		if (tid >= 8 || !rsta)
-			return -EINVAL;
-		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
-	case IEEE80211_AMPDU_TX_OPERATIONAL: {
-		u8 factor, max_agg;
-
-		if (tid >= 8 || !rsta)
-			return -EINVAL;
-		factor = min_t(u8, params->sta->deflink.ht_cap.ampdu_factor, 3);
-		max_agg = (u8)min_t(u32, (1u << (3u + factor)) - 1u, 31u);
-		if (params->buf_size)
-			max_agg = min_t(u8, max_agg, min_t(u16, params->buf_size, 31));
-		rsta->ampdu_max_agg[tid] = max_t(u8, max_agg, 1);
-		WRITE_ONCE(rsta->ampdu_tid_mask, rsta->ampdu_tid_mask | BIT(tid));
-
-		mutex_lock(&priv->conf_mutex);
-		if (rtl92fe_io_active(priv)) {
-			rtl_w8(priv, REG_AMPDU_MAX_TIME, 0x70u);
-			rtl_w32(priv, REG_AMPDU_MAX_LENGTH, 0xb972a841u);
-		}
-		mutex_unlock(&priv->conf_mutex);
-		return 0;
-	}
+		return rtl92fe_ampdu_tx_start(priv, params, rsta);
+	case IEEE80211_AMPDU_TX_OPERATIONAL:
+		return rtl92fe_ampdu_tx_operational(priv, params, rsta);
 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT: {
-		int flush_rc;
-
-		if (tid < 8 && rsta)
-			WRITE_ONCE(rsta->ampdu_tid_mask,
-				   rsta->ampdu_tid_mask & ~BIT(tid));
-		mutex_lock(&priv->conf_mutex);
-		flush_rc = rtl92fe_tx_flush_rings(priv);
-		mutex_unlock(&priv->conf_mutex);
-		/* A failed flush cannot confirm old BA traffic was drained. */
-		if (flush_rc == -EIO || flush_rc == -ETIMEDOUT)
-			rtl92fe_request_rx_recovery(priv);
-		return 0;
-	}
+	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+		return rtl92fe_ampdu_tx_stop_flush(priv, rsta, params->tid);
 	case IEEE80211_AMPDU_TX_STOP_CONT:
-		if (tid < 8 && rsta)
-			WRITE_ONCE(rsta->ampdu_tid_mask,
-				   rsta->ampdu_tid_mask & ~BIT(tid));
-		if (params->sta)
-			ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr, tid);
-		return 0;
+		return rtl92fe_ampdu_tx_stop_cont(vif, params, rsta);
 	default:
 		return -EOPNOTSUPP;
 	}

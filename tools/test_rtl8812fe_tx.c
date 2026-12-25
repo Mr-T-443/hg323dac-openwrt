@@ -5,9 +5,10 @@
 #include <string.h>
 
 #include "../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_proto.h"
+#include "../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_h2c.h"
 
 #define SEED		0x8812f005U
-#define FUZZ_ITERS	100000U
+#define FUZZ_ITERS	250000U
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TEST_NOINLINE __attribute__((noinline))
@@ -314,6 +315,150 @@ static TEST_NOINLINE void check_fuzz_tx(u32 w)
 	CHECK((dw.dw5 & DW5_SC_MASK) == dsc);
 }
 
+static TEST_NOINLINE void test_h2c_raid_and_mask(void)
+{
+	u8 raid = 0U;
+	u32 mask = 0U;
+
+	CHECK(rtl8812fe_h2c_select_raid(false, false, 1U, &raid) == RTL8812FE_H2C_OK);
+	CHECK(raid == RTL8812FE_RAID_OFDM);
+	CHECK(rtl8812fe_h2c_select_raid(false, true, 1U, &raid) == RTL8812FE_H2C_OK);
+	CHECK(raid == RTL8812FE_RAID_HT_1SS);
+	CHECK(rtl8812fe_h2c_select_raid(false, true, 2U, &raid) == RTL8812FE_H2C_OK);
+	CHECK(raid == RTL8812FE_RAID_HT_2SS);
+	CHECK(rtl8812fe_h2c_select_raid(true, true, 1U, &raid) == RTL8812FE_H2C_OK);
+	CHECK(raid == RTL8812FE_RAID_VHT_1SS);
+	CHECK(rtl8812fe_h2c_select_raid(true, true, 2U, &raid) == RTL8812FE_H2C_OK);
+	CHECK(raid == RTL8812FE_RAID_VHT_2SS);
+	CHECK(rtl8812fe_h2c_select_raid(true, true, 0U, &raid) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_select_raid(true, true, 3U, &raid) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_select_raid(true, true, 1U, NULL) == RTL8812FE_H2C_ERR_ARG);
+
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_OFDM, RTL8812FE_BW_20MHZ,
+				      1U, 7U, &mask) == RTL8812FE_H2C_OK);
+	CHECK(mask == RTL8812FE_RMASK_OFDM_ALL);
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_HT_2SS, RTL8812FE_BW_40MHZ,
+				      2U, 15U, &mask) == RTL8812FE_H2C_OK);
+	CHECK((mask & RTL8812FE_RMASK_HT_1SS_ALL) == RTL8812FE_RMASK_HT_1SS_ALL);
+	CHECK((mask & RTL8812FE_RMASK_HT_2SS_ALL) == RTL8812FE_RMASK_HT_2SS_ALL);
+	/* VHT 20 MHz clamps MCS9 -> MCS8. */
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_VHT_2SS, RTL8812FE_BW_20MHZ,
+				      2U, 9U, &mask) == RTL8812FE_H2C_OK);
+	CHECK(((mask >> RTL8812FE_RMASK_VHT_1SS_SHIFT) & 0x3ffU) == 0x1ffU);
+	CHECK(((mask >> RTL8812FE_RMASK_VHT_2SS_SHIFT) & 0x3ffU) == 0x1ffU);
+	/* VHT 80 MHz allows MCS9. */
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_VHT_2SS, RTL8812FE_BW_80MHZ,
+				      2U, 9U, &mask) == RTL8812FE_H2C_OK);
+	CHECK(((mask >> RTL8812FE_RMASK_VHT_1SS_SHIFT) & 0x3ffU) == 0x3ffU);
+	CHECK(((mask >> RTL8812FE_RMASK_VHT_2SS_SHIFT) & 0x3ffU) == 0x3ffU);
+	CHECK(rtl8812fe_h2c_rate_mask(0xffU, 0U, 1U, 7U, &mask) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_VHT_1SS, 3U, 1U, 7U, &mask) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_rate_mask(RTL8812FE_RAID_VHT_1SS, 0U, 1U, 7U, NULL) == RTL8812FE_H2C_ERR_ARG);
+}
+
+static TEST_NOINLINE void test_h2c_encode(void)
+{
+	u8 pkt[RTL8812FE_H2C_PKT_LEN];
+	struct rtl8812fe_macid_cfg mcfg = {
+		.macid = 1U,
+		.raid = RTL8812FE_RAID_VHT_2SS,
+		.bw = RTL8812FE_BW_80MHZ,
+		.sgi = true,
+		.ldpc = true,
+		.stbc = false,
+		.no_update = false,
+		.rate_mask = 0xffc3ff0fU,
+	};
+	struct rtl8812fe_rssi_cfg rcfg = { .macid = 1U, .rssi = 65U, .is_ra_reset = true };
+	struct rtl8812fe_txrpt_req treq = { .macid = 1U, .rpt_type = 1U };
+
+	CHECK(rtl8812fe_h2c_encode_macid_cfg(&mcfg, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_MACID_CFG && pkt[1] == 1U);
+	CHECK(pkt[2] == RTL8812FE_RAID_VHT_2SS);
+	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_SGI_BIT | RTL8812FE_MACID_CFG_LDPC_BIT));
+	CHECK(rtl8812fe_get32(pkt + 4) == 0xffc3ff0fU);
+
+	mcfg.macid = 128U;
+	CHECK(rtl8812fe_h2c_encode_macid_cfg(&mcfg, pkt) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_h2c_encode_macid_cfg(NULL, pkt) == RTL8812FE_H2C_ERR_ARG);
+
+	CHECK(rtl8812fe_h2c_encode_rssi(&rcfg, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_RSSI_SETTING && pkt[2] == 65U && pkt[3] == 1U);
+	rcfg.rssi = 101U;
+	CHECK(rtl8812fe_h2c_encode_rssi(&rcfg, pkt) == RTL8812FE_H2C_ERR_RANGE);
+
+	CHECK(rtl8812fe_h2c_encode_txrpt_req(&treq, pkt) == RTL8812FE_H2C_OK);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_AP_REQ_TXRPT && pkt[2] == 1U);
+	treq.rpt_type = 2U;
+	CHECK(rtl8812fe_h2c_encode_txrpt_req(&treq, pkt) == RTL8812FE_H2C_ERR_RANGE);
+}
+
+static TEST_NOINLINE void test_c2h_decode(void)
+{
+	u8 c2h[RTL8812FE_C2H_CCX_RPT_LEN];
+	struct rtl8812fe_c2h_report rpt = { 0 };
+
+	/* C2H TX_REPORT round-trip + truncation. */
+	memset(c2h, 0, sizeof(c2h));
+	c2h[0] = RTL8812FE_C2H_TX_REPORT;
+	c2h[1] = 7U;
+	c2h[2] = 3U;
+	rtl8812fe_put16(c2h + 3, 42U);
+	rtl8812fe_put16(c2h + 5, 0U);
+	CHECK(rtl8812fe_c2h_decode(c2h, 8U, &rpt) == RTL8812FE_H2C_OK);
+	CHECK(rpt.kind == RTL8812FE_C2H_KIND_TX_REPORT && rpt.macid == 3U && rpt.tx_ok_cnt == 42U && rpt.tx_ok);
+	CHECK(rtl8812fe_c2h_decode(c2h, 7U, &rpt) == RTL8812FE_H2C_ERR_TRUNC);
+
+	/* C2H CCX extended report. */
+	memset(c2h, 0, sizeof(c2h));
+	c2h[0] = RTL8812FE_C2H_EXTEND_IND;
+	c2h[1] = 9U;
+	c2h[2] = RTL8812FE_EXT_C2H_CCX_RPT;
+	c2h[4] = 0x01U | 0x40U;
+	c2h[5] = RTL8812FE_TX_RATE_VHT2SS_MCS9;
+	c2h[6] = 0x5aU;
+	c2h[7] = 2U;
+	c2h[8] = 5U;
+	CHECK(rtl8812fe_c2h_decode(c2h, RTL8812FE_C2H_CCX_RPT_LEN, &rpt) == RTL8812FE_H2C_OK);
+	CHECK(rpt.kind == RTL8812FE_C2H_KIND_CCX_RPT && rpt.tx_ok && rpt.drop_retry_limit);
+	CHECK(rpt.final_rate == RTL8812FE_TX_RATE_VHT2SS_MCS9 && rpt.sw_define == 0x5aU);
+	CHECK(rtl8812fe_c2h_decode(c2h, 19U, &rpt) == RTL8812FE_H2C_ERR_TRUNC);
+
+	/* C2H TX_RATE, TX_RETRY, unknown, oversized, NULL. */
+	c2h[0] = RTL8812FE_C2H_TX_RATE;
+	c2h[2] = 4U;
+	c2h[3] = RTL8812FE_TX_RATE_MCS15;
+	CHECK(rtl8812fe_c2h_decode(c2h, 14U, &rpt) == RTL8812FE_H2C_OK);
+	CHECK(rpt.kind == RTL8812FE_C2H_KIND_TX_RATE && rpt.final_rate == RTL8812FE_TX_RATE_MCS15);
+	CHECK(rtl8812fe_c2h_decode(c2h, 13U, &rpt) == RTL8812FE_H2C_ERR_TRUNC);
+
+	c2h[0] = RTL8812FE_C2H_TX_RETRY;
+	c2h[2] = 2U;
+	c2h[3] = 6U;
+	CHECK(rtl8812fe_c2h_decode(c2h, 11U, &rpt) == RTL8812FE_H2C_OK);
+	CHECK(rpt.kind == RTL8812FE_C2H_KIND_TX_RETRY && rpt.retry_cnt == 6U);
+
+	c2h[0] = 0x99U;
+	CHECK(rtl8812fe_c2h_decode(c2h, 16U, &rpt) == RTL8812FE_H2C_ERR_UNKNOWN_CMD);
+	CHECK(rtl8812fe_c2h_decode(c2h, RTL8812FE_C2H_MAX_LEN + 1U, &rpt) == RTL8812FE_H2C_ERR_RANGE);
+	CHECK(rtl8812fe_c2h_decode(c2h, 1U, &rpt) == RTL8812FE_H2C_ERR_TRUNC);
+	CHECK(rtl8812fe_c2h_decode(NULL, 10U, &rpt) == RTL8812FE_H2C_ERR_ARG);
+}
+
+static TEST_NOINLINE void check_fuzz_h2c(u32 w)
+{
+	u8 buf[32];
+	struct rtl8812fe_c2h_report rpt;
+	enum rtl8812fe_h2c_status st;
+	size_t len = (size_t)(w & 0x1fU);
+
+	for (size_t i = 0; i < sizeof(buf); i++)
+		buf[i] = (u8)((next_u32() >> 8) & 0xffU);
+	st = rtl8812fe_c2h_decode(buf, len, &rpt);
+	if (st == RTL8812FE_H2C_OK)
+		CHECK(rpt.macid <= RTL8812FE_H2C_MAX_MACID);
+}
+
 static TEST_NOINLINE void test_fuzz(void)
 {
 	for (fuzz_iter = 0; fuzz_iter < FUZZ_ITERS; fuzz_iter++) {
@@ -321,6 +466,7 @@ static TEST_NOINLINE void test_fuzz(void)
 
 		check_fuzz_pri(w);
 		check_fuzz_tx(next_u32());
+		check_fuzz_h2c(w);
 	}
 }
 
@@ -332,7 +478,10 @@ int main(void)
 	test_bcn_mgmt_dw345();
 	test_rates_and_clamps();
 	test_data_dw345_modes();
+	test_h2c_raid_and_mask();
+	test_h2c_encode();
+	test_c2h_decode();
 	test_fuzz();
-	printf("rtl8812fe_tx: all tests + %u fuzz iterations passed\n", FUZZ_ITERS);
+	printf("rtl8812fe_tx: all tests + H2C/C2H + %u fuzz iterations passed\n", FUZZ_ITERS);
 	return EXIT_SUCCESS;
 }

@@ -6,18 +6,26 @@
 #include "../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.h"
 
 #define SEED		0x8812f003U
-#define FUZZ_ITERS	200000U
+#define FUZZ_ITERS	250000U
 #define BD_SIZE		8U
 #define DESC_SIZE	24U
+#define DRV_INFO_32B	4U
 #define MAX_BYTES	0x3fffU
 #define COMPLETE	0xc000U
 #define DW0_PHYST	(1U << 26)
 #define DW0_DRV_SHIFT	16U
 #define DW0_SHIFT_SHIFT	24U
+#define DW1_OFFSET	4U
+#define DW1_AMSDU	(1U << 13)
+#define DW1_PAGGR	(1U << 15)
+#define DW1_MF		(1U << 27)
+#define DW2_OFFSET	8U
+#define DW2_C2H		(1U << 28)
+#define DW2_FCS_OK	(1U << 31)
 #define DW3_OFFSET	12U
 #define DW4_OFFSET	16U
-#define DW4_BW_SHIFT	4U
 #define PHY_MIN		RTL8812FE_RX_PHYSTS_MIN_LEN
+#define PHY_SIZE_32B	32U
 #define PHY_PWDB_MAX	0x7fU
 #define PHY_RSSI_OFFSET	110
 #define MAX_HDR_FUZZ	160U
@@ -55,19 +63,29 @@ static u32 random_word(void)
 	return rng;
 }
 
-static void write_frame(u8 *dst, u32 bytes, u32 dw0, u32 dw3, u32 dw4,
-			const u8 *phy, size_t phy_len)
+static void write_frame_ext(u8 *dst, u32 bytes, u32 dw0, u32 dw1, u32 dw2,
+			    u32 dw3, u32 dw4, const u8 *phy, size_t phy_len)
 {
 	memset(dst, 0, bytes < DESC_SIZE ? bytes : DESC_SIZE);
 	rtl8812fe_put32(bd, COMPLETE | bytes);
 	if (bytes >= 4U)
 		rtl8812fe_put32(dst, dw0);
+	if (bytes >= DW1_OFFSET + 4U)
+		rtl8812fe_put32(dst + DW1_OFFSET, dw1);
+	if (bytes >= DW2_OFFSET + 4U)
+		rtl8812fe_put32(dst + DW2_OFFSET, dw2);
 	if (bytes >= DW3_OFFSET + 4U)
 		rtl8812fe_put32(dst + DW3_OFFSET, dw3);
 	if (bytes >= DW4_OFFSET + 4U)
 		rtl8812fe_put32(dst + DW4_OFFSET, dw4);
 	if (phy && phy_len && bytes >= DESC_SIZE + phy_len)
 		memcpy(dst + DESC_SIZE, phy, phy_len);
+}
+
+static void write_frame(u8 *dst, u32 bytes, u32 dw0, u32 dw3, u32 dw4,
+			const u8 *phy, size_t phy_len)
+{
+	write_frame_ext(dst, bytes, dw0, 0U, 0U, dw3, dw4, phy, phy_len);
 }
 
 static TEST_NOINLINE void test_lengths(void)
@@ -163,7 +181,23 @@ static TEST_NOINLINE void test_ring(void)
 	CHECK(rtl8812fe_rx_pending(0, 0, 127) == -1);
 }
 
-static TEST_NOINLINE void test_meta_rates_and_bw(void)
+static TEST_NOINLINE void test_meta_dw1_dw2_c2h(void)
+{
+	struct rtl8812fe_rx_metadata meta = { 0 };
+	u8 phy[PHY_SIZE_32B] = { 1U, 60U, 62U, 0U, 0U, 0xd0U, 0U, 0U };
+	u32 dw0 = DW0_PHYST | (DRV_INFO_32B << DW0_DRV_SHIFT) | 16U;
+	u32 dw1 = DW1_AMSDU | DW1_PAGGR | DW1_MF;
+	u32 dw2 = DW2_FCS_OK | DW2_C2H;
+
+	write_frame_ext(buf, DESC_SIZE + PHY_SIZE_32B + 16U, dw0, dw1, dw2,
+			RTL8812FE_RATE_VHT2SS_MCS9, 0xffffffffU, phy, sizeof(phy));
+	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, DESC_SIZE + PHY_SIZE_32B + 16U, &meta));
+	CHECK(meta.is_amsdu && meta.is_agg && meta.more_frag);
+	CHECK(meta.is_c2h && meta.fcs_ok);
+	CHECK(meta.physt && !meta.has_rssi && !meta.has_bw && meta.rssi_dbm == 0);
+}
+
+static TEST_NOINLINE void test_meta_rates_and_flags(void)
 {
 	static const u8 rates[] = {
 		RTL8812FE_RATE_1M, RTL8812FE_RATE_11M,
@@ -173,31 +207,55 @@ static TEST_NOINLINE void test_meta_rates_and_bw(void)
 		RTL8812FE_RATE_VHT2SS_MCS0, RTL8812FE_RATE_VHT2SS_MCS9,
 		RTL8812FE_RX_RATE_MASK
 	};
-	static const u8 expected_bw[4] = {
-		RTL8812FE_RX_BW_20MHZ,
-		RTL8812FE_RX_BW_40MHZ,
-		RTL8812FE_RX_BW_80MHZ,
-		RTL8812FE_RX_BW_20MHZ
-	};
 	struct rtl8812fe_rx_metadata meta = { 0 };
 	const u32 bytes = DESC_SIZE + 16U;
 
 	for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); i++) {
 		u32 dw3 = 0xffffff00U | 0x80U | rates[i];
 
-		write_frame(buf, bytes, 16U, dw3, 0U, NULL, 0U);
+		write_frame(buf, bytes, 16U, dw3, 0xffffffffU, NULL, 0U);
 		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
 		CHECK(meta.rx_rate == rates[i]);
-		CHECK(!meta.physt);
-		CHECK(!meta.has_rssi);
-		CHECK(meta.rssi_dbm == 0);
+		CHECK(meta.bw_mhz == RTL8812FE_RX_BW_20MHZ);
+		CHECK(!meta.has_bw && !meta.physt && !meta.has_rssi);
+		CHECK(meta.rssi_dbm == 0 && meta.rxsc == 0);
 	}
-	for (u32 code = 0; code < 4U; code++) {
-		u32 dw4 = 0xffffffcfU | (code << DW4_BW_SHIFT);
+	test_meta_dw1_dw2_c2h();
+}
 
-		write_frame(buf, bytes, 16U, RTL8812FE_RATE_VHT2SS_MCS9, dw4, NULL, 0U);
+static u8 test_phy[PHY_SIZE_32B];
+static struct rtl8812fe_rx_completion fuzz_rx_out;
+static struct rtl8812fe_rx_metadata fuzz_meta_out;
+
+static TEST_NOINLINE void test_meta_physts_ofdm_pages(u32 dw0, u32 bytes)
+{
+	struct rtl8812fe_rx_metadata meta = { 0 };
+	u8 *phy = test_phy;
+
+	for (u8 page = 1U; page <= 5U; page++) {
+		/* Pages 1..5 (OFDM) with drv_info=32 B: real 0x2c VHT 1SS MCS0 & 0x3f 2SS MCS9. */
+		phy[0] = page | 0xc0U;
+		phy[1] = 40U;
+		phy[2] = 65U;
+		phy[5] = (u8)(13U << 4); /* ht_rxsc=13 -> 80 MHz */
+		write_frame(buf, bytes, dw0, RTL8812FE_RATE_VHT1SS_MCS0, 0U, phy, sizeof(test_phy));
 		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-		CHECK(meta.bw_mhz == expected_bw[code]);
+		CHECK(meta.rx_rate == RTL8812FE_RATE_VHT1SS_MCS0);
+		CHECK(meta.has_rssi && meta.rssi_dbm == -45);
+		CHECK(meta.has_bw && meta.bw_mhz == RTL8812FE_RX_BW_80MHZ && meta.rxsc == 13U);
+
+		/* DW4[5:4] is ignored on RTL8812F; ht_rxsc=9 -> 40 MHz wins. */
+		phy[5] = (u8)(9U << 4);
+		write_frame(buf, bytes, dw0, RTL8812FE_RATE_VHT2SS_MCS9, 0x00000020U, phy, sizeof(test_phy));
+		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
+		CHECK(meta.rx_rate == RTL8812FE_RATE_VHT2SS_MCS9);
+		CHECK(meta.has_bw && meta.bw_mhz == RTL8812FE_RX_BW_40MHZ && meta.rxsc == 9U);
+
+		/* rxsc=0 means full channel BW: has_bw=false, default bw_mhz=20. */
+		phy[5] = 0x00U;
+		write_frame(buf, bytes, dw0, RTL8812FE_RATE_VHT1SS_MCS0, 0x00000020U, phy, sizeof(test_phy));
+		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
+		CHECK(!meta.has_bw && meta.bw_mhz == RTL8812FE_RX_BW_20MHZ && meta.rxsc == 0U);
 	}
 }
 
@@ -206,93 +264,101 @@ static TEST_NOINLINE void test_meta_physts_cck_and_ofdm(void)
 	static const u8 pwdb_vals[] = { 0U, 10U, 50U, 100U, 110U, 127U };
 	static const int8_t exp_rssi[] = { -100, -100, -60, -10, -10, -10 };
 	struct rtl8812fe_rx_metadata meta = { 0 };
-	u8 phy[PHY_MIN] = { 0 };
-	const u32 bytes = DESC_SIZE + PHY_MIN + 1U;
-	const u32 dw0 = DW0_PHYST | (1U << DW0_DRV_SHIFT) | 1U;
+	u8 *phy = test_phy;
+	const u32 bytes = DESC_SIZE + PHY_SIZE_32B + 16U;
+	const u32 dw0 = DW0_PHYST | (DRV_INFO_32B << DW0_DRV_SHIFT) | 16U;
 
+	memset(test_phy, 0, sizeof(test_phy));
 	for (size_t i = 0; i < sizeof(pwdb_vals); i++) {
 		/* Page 0 (CCK): pwdb_a only; pwdb_b ignored even if stronger. */
 		phy[0] = 0xf0U;
 		phy[1] = pwdb_vals[i];
 		phy[2] = 120U;
-		write_frame(buf, bytes, dw0, RTL8812FE_RATE_1M, 0U, phy, PHY_MIN);
+		phy[5] = 0xf2U;
+		write_frame(buf, bytes, dw0, RTL8812FE_RATE_1M, 0x00000020U, phy, sizeof(test_phy));
 		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-		CHECK(meta.physt && meta.has_rssi);
+		CHECK(meta.physt && meta.has_rssi && meta.has_bw);
+		CHECK(meta.bw_mhz == RTL8812FE_RX_BW_20MHZ && meta.rxsc == 2U);
 		CHECK(meta.rssi_dbm == exp_rssi[i]);
 	}
-	for (u8 page = 1U; page <= 5U; page++) {
-		/* Pages 1..5 (OFDM): max of valid paths A/B. */
-		phy[0] = page | 0xc0U;
-		phy[1] = 40U;
-		phy[2] = 65U;
-		write_frame(buf, bytes, dw0, RTL8812FE_RATE_VHT1SS_MCS0,
-			    2U << DW4_BW_SHIFT, phy, PHY_MIN);
-		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-		CHECK(meta.has_rssi && meta.rssi_dbm == -45);
-		CHECK(meta.bw_mhz == RTL8812FE_RX_BW_80MHZ);
-	}
+	test_meta_physts_ofdm_pages(dw0, bytes);
+	/* Legacy OFDM uses l_rxsc (low nibble), not ht_rxsc (high nibble). */
+	phy[0] = 1U;
+	phy[1] = 52U;
+	phy[2] = 50U;
+	phy[5] = 0xdaU; /* ht=13 (80M), l=10 (40M) */
+	write_frame(buf, bytes, dw0, RTL8812FE_RATE_6M, 0U, phy, sizeof(test_phy));
+	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
+	CHECK(meta.has_bw && meta.bw_mhz == RTL8812FE_RX_BW_40MHZ && meta.rxsc == 10U);
 }
 
 static TEST_NOINLINE void test_meta_physts_disabled(void)
 {
 	struct rtl8812fe_rx_metadata meta = { 0 };
-	const u8 phy[PHY_MIN] = { 1U, 55U, 55U, 0U, 0U, 0U, 0U, 0U };
+	const u8 phy[PHY_MIN] = { 1U, 55U, 55U, 0U, 0U, 0xd0U, 0U, 0U };
 	const u32 bytes = DESC_SIZE + PHY_MIN + 1U;
 
-	/* PHYST=0 with valid PHYSTS bytes still reports has_rssi=false. */
+	/* PHYST=0 with valid PHYSTS bytes still reports has_rssi=false, has_bw=false. */
 	write_frame(buf, bytes, (1U << DW0_DRV_SHIFT) | 1U, 0U, 0U, phy, PHY_MIN);
 	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-	CHECK(!meta.physt && !meta.has_rssi && meta.rssi_dbm == 0);
+	CHECK(!meta.physt && !meta.has_rssi && !meta.has_bw && meta.rssi_dbm == 0);
 
-	/* PHYST=1 with drv_info=0 (< 8) reports physt=true, has_rssi=false. */
+	/* PHYST=1 with drv_info=0 (< 8) reports physt=true, has_rssi=false, has_bw=false. */
 	write_frame(buf, bytes, DW0_PHYST | 1U, 0U, 0U, NULL, 0U);
 	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-	CHECK(meta.physt && !meta.has_rssi && meta.rssi_dbm == 0);
+	CHECK(meta.physt && !meta.has_rssi && !meta.has_bw && meta.rssi_dbm == 0);
+}
+
+static TEST_NOINLINE void test_meta_physts_unsupported_pages(u8 *phy, u32 dw0_phy, u32 bytes)
+{
+	struct rtl8812fe_rx_metadata meta = { 0 };
+
+	phy[1] = 50U;
+	phy[2] = 50U;
+	for (u8 page = 6U; page <= 15U; page++) {
+		phy[0] = page;
+		write_frame(buf, bytes, dw0_phy, RTL8812FE_RATE_VHT1SS_MCS0, 0U, phy, PHY_MIN);
+		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
+		CHECK(meta.physt && !meta.has_rssi && !meta.has_bw && meta.rssi_dbm == 0);
+	}
 }
 
 static TEST_NOINLINE void test_meta_physts_corrupt_pages(void)
 {
 	struct rtl8812fe_rx_metadata meta = { 0 };
-	u8 phy[PHY_MIN] = { 1U, 0xffU, 52U, 0U, 0U, 0U, 0U, 0U };
+	u8 phy[PHY_MIN] = { 1U, 0xffU, 52U, 0U, 0U, 0xd0U, 0U, 0U };
 	const u32 bytes = DESC_SIZE + PHY_MIN + 1U;
 	const u32 dw0_phy = DW0_PHYST | (1U << DW0_DRV_SHIFT) | 1U;
 
 	/* One corrupt path (>0x7f) on OFDM falls back to valid path. */
-	write_frame(buf, bytes, dw0_phy, 0U, 0U, phy, PHY_MIN);
+	write_frame(buf, bytes, dw0_phy, RTL8812FE_RATE_VHT1SS_MCS0, 0U, phy, PHY_MIN);
 	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
 	CHECK(meta.has_rssi && meta.rssi_dbm == -58);
+	CHECK(meta.has_bw && meta.bw_mhz == RTL8812FE_RX_BW_80MHZ);
 
 	/* Both paths corrupt (>0x7f), and CCK corrupt path, yield has_rssi=false. */
 	phy[1] = 0x80U;
 	phy[2] = 0xeaU;
-	write_frame(buf, bytes, dw0_phy, 0U, 0U, phy, PHY_MIN);
+	write_frame(buf, bytes, dw0_phy, RTL8812FE_RATE_VHT1SS_MCS0, 0U, phy, PHY_MIN);
 	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
 	CHECK(meta.physt && !meta.has_rssi && meta.rssi_dbm == 0);
 	phy[0] = 0U;
 	phy[2] = 50U;
-	write_frame(buf, bytes, dw0_phy, 0U, 0U, phy, PHY_MIN);
+	write_frame(buf, bytes, dw0_phy, RTL8812FE_RATE_1M, 0U, phy, PHY_MIN);
 	CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
 	CHECK(meta.physt && !meta.has_rssi && meta.rssi_dbm == 0);
 
-	/* Unsupported Jaguar3 pages 6..15 yield has_rssi=false. */
-	phy[1] = 50U;
-	phy[2] = 50U;
-	for (u8 page = 6U; page <= 15U; page++) {
-		phy[0] = page;
-		write_frame(buf, bytes, dw0_phy, 0U, 0U, phy, PHY_MIN);
-		CHECK(rtl8812fe_rx_meta(bd, BD_SIZE, buf, bytes, &meta));
-		CHECK(meta.physt && !meta.has_rssi && meta.rssi_dbm == 0);
-	}
+	test_meta_physts_unsupported_pages(phy, dw0_phy, bytes);
 }
 
 static TEST_NOINLINE void test_meta_bounds_and_truncation(void)
 {
 	struct rtl8812fe_rx_metadata sentinel = {
 		.rx_rate = 0x55U, .bw_mhz = 80U, .rssi_dbm = -42,
-		.physt = true, .has_rssi = true
+		.physt = true, .has_rssi = true, .rxsc = 13U, .has_bw = true
 	};
 	struct rtl8812fe_rx_metadata meta = sentinel;
-	const u8 phy[PHY_MIN] = { 1U, 50U, 50U, 0U, 0U, 0U, 0U, 0U };
+	const u8 phy[PHY_MIN] = { 1U, 50U, 50U, 0U, 0U, 0xd0U, 0U, 0U };
 
 	/* drv_info exceeds bytes (120 > 40 - 24). */
 	write_frame(buf, DESC_SIZE + 16U, DW0_PHYST | (15U << DW0_DRV_SHIFT) | 1U,
@@ -316,60 +382,92 @@ static TEST_NOINLINE void test_meta_bounds_and_truncation(void)
 	CHECK(memcmp(&meta, &sentinel, sizeof(meta)) == 0);
 }
 
-static bool ref_meta_rssi(const u8 *phy, u16 phy_len, int8_t *out)
+static void ref_meta_bw(const u8 *phy, u8 page, u8 rate,
+			struct rtl8812fe_rx_metadata *exp)
+{
+	if (page == 0U) {
+		exp->rxsc = phy[5] & 0x0fU;
+		exp->bw_mhz = RTL8812FE_RX_BW_20MHZ;
+		exp->has_bw = true;
+		return;
+	}
+	exp->rxsc = (rate <= RTL8812FE_RATE_54M) ? (phy[5] & 0x0fU) : (u8)(phy[5] >> 4);
+	if (exp->rxsc == 0U) {
+		exp->bw_mhz = RTL8812FE_RX_BW_20MHZ;
+		exp->has_bw = false;
+	} else if (exp->rxsc <= 8U) {
+		exp->bw_mhz = RTL8812FE_RX_BW_20MHZ;
+		exp->has_bw = true;
+	} else if (exp->rxsc <= 12U) {
+		exp->bw_mhz = RTL8812FE_RX_BW_40MHZ;
+		exp->has_bw = true;
+	} else {
+		exp->bw_mhz = RTL8812FE_RX_BW_80MHZ;
+		exp->has_bw = true;
+	}
+}
+
+static void ref_meta_physts(const u8 *phy, u16 phy_len, u8 rate,
+			    struct rtl8812fe_rx_metadata *exp)
 {
 	u8 page;
 	int best = -1;
 	int dbm;
 
 	if (phy_len < PHY_MIN)
-		return false;
+		return;
 	page = phy[0] & 0x0fU;
 	if (page > 5U)
-		return false;
+		return;
+	ref_meta_bw(phy, page, rate, exp);
 	if (phy[1] <= PHY_PWDB_MAX)
 		best = phy[1];
 	if (page != 0U && phy[2] <= PHY_PWDB_MAX && phy[2] > best)
 		best = phy[2];
 	if (best < 0)
-		return false;
+		return;
 	dbm = best - PHY_RSSI_OFFSET;
 	if (dbm < RTL8812FE_RX_RSSI_MIN_DBM)
 		dbm = RTL8812FE_RX_RSSI_MIN_DBM;
 	if (dbm > RTL8812FE_RX_RSSI_MAX_DBM)
 		dbm = RTL8812FE_RX_RSSI_MAX_DBM;
-	*out = (int8_t)dbm;
-	return true;
+	exp->rssi_dbm = (int8_t)dbm;
+	exp->has_rssi = true;
 }
 
-static u8 ref_bw_mhz(u32 dw4)
+static TEST_NOINLINE void check_fuzz_meta_valid(const u8 *frame, u32 dw0, u32 dw1, u32 dw2,
+				  u32 dw3, u16 drv_info,
+				  const struct rtl8812fe_rx_metadata *meta)
 {
-	u32 code = (dw4 >> DW4_BW_SHIFT) & 3U;
+	struct rtl8812fe_rx_metadata exp = { 0 };
 
-	if (code == 1U)
-		return RTL8812FE_RX_BW_40MHZ;
-	if (code == 2U)
-		return RTL8812FE_RX_BW_80MHZ;
-	return RTL8812FE_RX_BW_20MHZ;
+	exp.rx_rate = (u8)(dw3 & RTL8812FE_RX_RATE_MASK);
+	exp.bw_mhz = RTL8812FE_RX_BW_20MHZ;
+	exp.physt = !!(dw0 & DW0_PHYST);
+	exp.is_amsdu = !!(dw1 & DW1_AMSDU);
+	exp.is_agg = !!(dw1 & DW1_PAGGR);
+	exp.more_frag = !!(dw1 & DW1_MF);
+	exp.is_c2h = !!(dw2 & DW2_C2H);
+	exp.fcs_ok = !!(dw2 & DW2_FCS_OK);
+
+	if (exp.physt && !exp.is_c2h && drv_info >= PHY_MIN)
+		ref_meta_physts(frame + DESC_SIZE, drv_info, exp.rx_rate, &exp);
+
+	CHECK(meta->rx_rate == exp.rx_rate);
+	CHECK(meta->bw_mhz == exp.bw_mhz);
+	CHECK(meta->rssi_dbm == exp.rssi_dbm);
+	CHECK(meta->physt == exp.physt);
+	CHECK(meta->has_rssi == exp.has_rssi);
+	CHECK(meta->rxsc == exp.rxsc);
+	CHECK(meta->has_bw == exp.has_bw);
+	CHECK(meta->is_agg == exp.is_agg);
+	CHECK(meta->is_amsdu == exp.is_amsdu);
+	CHECK(meta->more_frag == exp.more_frag);
+	CHECK(meta->is_c2h == exp.is_c2h);
+	CHECK(meta->fcs_ok == exp.fcs_ok);
 }
 
-static TEST_NOINLINE void check_fuzz_meta_valid(const u8 *frame, u32 dw0, u32 dw3, u32 dw4,
-				  u16 drv_info, const struct rtl8812fe_rx_metadata *meta)
-{
-	int8_t exp_rssi = 0;
-	bool exp_has_rssi = false;
-	bool physt = !!(dw0 & DW0_PHYST);
-
-	CHECK(meta->rx_rate == (u8)(dw3 & RTL8812FE_RX_RATE_MASK));
-	CHECK(meta->bw_mhz == ref_bw_mhz(dw4));
-	CHECK(meta->physt == physt);
-	if (physt && drv_info >= PHY_MIN)
-		exp_has_rssi = ref_meta_rssi(frame + DESC_SIZE, drv_info, &exp_rssi);
-	CHECK(meta->has_rssi == exp_has_rssi);
-	CHECK(meta->rssi_dbm == exp_rssi);
-}
-
-static void fill_fuzz_bytes(u8 *dst, size_t cap, u32 dw0, u32 dw3, u32 dw4)
+static void fill_fuzz_bytes(u8 *dst, size_t cap, u32 dw0, u32 dw1, u32 dw2, u32 dw3)
 {
 	size_t fill = cap < MAX_HDR_FUZZ ? cap : MAX_HDR_FUZZ;
 
@@ -377,23 +475,26 @@ static void fill_fuzz_bytes(u8 *dst, size_t cap, u32 dw0, u32 dw3, u32 dw4)
 		dst[i] = (u8)random_word();
 	if (cap >= 4U)
 		rtl8812fe_put32(dst, dw0);
+	if (cap >= DW1_OFFSET + 4U)
+		rtl8812fe_put32(dst + DW1_OFFSET, dw1);
+	if (cap >= DW2_OFFSET + 4U)
+		rtl8812fe_put32(dst + DW2_OFFSET, dw2);
 	if (cap >= DW3_OFFSET + 4U)
 		rtl8812fe_put32(dst + DW3_OFFSET, dw3);
-	if (cap >= DW4_OFFSET + 4U)
-		rtl8812fe_put32(dst + DW4_OFFSET, dw4);
 }
 
 static TEST_NOINLINE void fuzz_rx_and_meta(void)
 {
-	struct rtl8812fe_rx_completion rx = { 0 };
-	struct rtl8812fe_rx_metadata meta = { 0 };
 	u32 accepted = 0;
 
+	memset(&fuzz_rx_out, 0, sizeof(fuzz_rx_out));
+	memset(&fuzz_meta_out, 0, sizeof(fuzz_meta_out));
 	for (iteration = 0; iteration < FUZZ_ITERS; iteration++) {
 		u32 control = random_word();
 		u32 dw0 = random_word();
+		u32 dw1 = random_word();
+		u32 dw2 = random_word();
 		u32 dw3 = random_word();
-		u32 dw4 = random_word();
 		size_t bd_len = (iteration & 1U) ? BD_SIZE : random_word() % BD_SIZE;
 		size_t cap = (iteration % 3U == 0U) ?
 			     (random_word() % (MAX_HDR_FUZZ + 1U)) :
@@ -408,17 +509,18 @@ static TEST_NOINLINE void fuzz_rx_and_meta(void)
 			     offset + len <= bytes;
 
 		rtl8812fe_put32(bd, control);
-		fill_fuzz_bytes(frame, cap, dw0, dw3, dw4);
-		CHECK(rtl8812fe_rx_parse(bd, bd_len, frame, cap, &rx) == valid);
-		CHECK(rtl8812fe_rx_meta(bd, bd_len, frame, cap, &meta) == valid);
+		fill_fuzz_bytes(frame, cap, dw0, dw1, dw2, dw3);
+		CHECK(rtl8812fe_rx_parse(bd, bd_len, frame, cap, &fuzz_rx_out) == valid);
+		CHECK(rtl8812fe_rx_meta(bd, bd_len, frame, cap, &fuzz_meta_out) == valid);
 		if (valid) {
 			accepted++;
-			CHECK(rx.length == len);
-			CHECK(rx.offset == offset);
-			CHECK(rx.tag == (control >> 16) % 8192U);
-			CHECK(rx.crc_error == !!(dw0 & 0x4000U));
-			CHECK(rx.icv_error == !!(dw0 & 0x8000U));
-			check_fuzz_meta_valid(frame, dw0, dw3, dw4, drv_info, &meta);
+			CHECK(fuzz_rx_out.length == len);
+			CHECK(fuzz_rx_out.offset == offset);
+			CHECK(fuzz_rx_out.tag == (control >> 16) % 8192U);
+			CHECK(fuzz_rx_out.crc_error == !!(dw0 & 0x4000U));
+			CHECK(fuzz_rx_out.icv_error == !!(dw0 & 0x8000U));
+			check_fuzz_meta_valid(frame, dw0, dw1, dw2, dw3, drv_info,
+					      &fuzz_meta_out);
 		}
 	}
 	CHECK(accepted > 0U);
@@ -431,7 +533,7 @@ int main(void)
 	test_bounds();
 	test_metadata();
 	test_ring();
-	test_meta_rates_and_bw();
+	test_meta_rates_and_flags();
 	test_meta_physts_cck_and_ofdm();
 	test_meta_physts_disabled();
 	test_meta_physts_corrupt_pages();

@@ -57,12 +57,16 @@ Options:
   -h, --help         Show this help message
 
 Subcommands:
-  status                         Read iw dev, stations, driver stats, temp, RAM, IRQs
-  pon-safety                     Verify optical TX is strictly OFF (exit != 0 on mismatch)
-  ab-widths [secs]               Cycle HT20 / HT40+ / VHT80 on 5 GHz (default: 10s each); restores original htmode via trap
-  iperf-seq <phone_ip> [secs]    Run sequential TX/RX iperf3 tests to <phone_ip> (default: 15s)
+  status                          Read iw dev, stations, driver stats, temp, RAM, IRQs
+  irq-check                       Read online CPUs, /proc/interrupts & smp_affinity for eth0/rtl8192fe/rtl8812fe
+  pon-safety                      Verify optical TX is strictly OFF (exit != 0 on mismatch)
+  ab-widths [secs]                Cycle HT20 / HT40+ / VHT80 on 5 GHz (default: 10s each); restores original htmode via trap
+  iperf-srv                       Start iperf3 -s -D on target (BENCH_IPERF_PORT_2G, default 5201)
+  iperf-stop                      Stop running iperf3 server on target
+  iperf-lan <server_ip> [secs]    Run bridged Wi-Fi <-> GbE iperf3 test to <server_ip> (default: 10s)
+  iperf-seq <phone_ip> [secs]     Run sequential TX/RX iperf3 tests to <phone_ip> (default: 15s)
   iperf-simul <ip24> <ip5> [secs] Run parallel 2.4 GHz + 5 GHz iperf3 tests (default: 15s)
-  soak <secs>                    Log periodic CSV (temp, RAM, IRQs, stations, drops) for <secs>
+  soak <secs>                     Log periodic CSV + summary (temp, RAM, IRQs, stations, drops) for <secs>
 EOF
 }
 
@@ -173,6 +177,68 @@ echo '=== interrupts ==='
 grep -iE 'rtl8192|rtl8812|pcie|eth0' /proc/interrupts 2>/dev/null || cat /proc/interrupts
 "
 	run_ssh "$remote_cmd"
+}
+
+cmd_irq_check() {
+	[[ $# -eq 0 ]] || die "irq-check takes no arguments"
+	local remote_cmd
+	# shellcheck disable=SC2016
+	remote_cmd='
+echo "=== online CPUs ==="
+cat /sys/devices/system/cpu/online 2>/dev/null || echo "(not available)"
+echo "=== interrupts (eth0 / rtl8192fe / rtl8812fe) ==="
+grep -iE "CPU0|eth0|rtl8192fe|rtl8812fe" /proc/interrupts 2>/dev/null || echo "(not available)"
+echo "=== smp_affinity ==="
+for name in eth0 rtl8192fe rtl8812fe; do
+  irq=$(awk -v n="$name" "tolower(\$0) ~ tolower(n) {sub(/:/, \"\", \$1); print \$1; exit}" /proc/interrupts 2>/dev/null || true)
+  if [ -n "$irq" ] && [ -r "/proc/irq/$irq/smp_affinity" ]; then
+    aff=$(tr -d "[:space:]" < "/proc/irq/$irq/smp_affinity")
+    printf "%s irq=%s smp_affinity=%s\n" "$name" "$irq" "$aff"
+  else
+    printf "%s irq=missing\n" "$name"
+  fi
+done
+'
+	run_ssh "$remote_cmd"
+}
+
+cmd_iperf_srv() {
+	[[ $# -eq 0 ]] || die "iperf-srv takes no arguments"
+	local remote_cmd
+	remote_cmd="
+set -eu
+command -v iperf3 >/dev/null 2>&1 || { echo 'ERROR: iperf3 not installed on target' >&2; exit 1; }
+killall iperf3 >/dev/null 2>&1 || true
+iperf3 -s -D -p '${IPERF_PORT_2G}'
+echo 'iperf3 server started on port ${IPERF_PORT_2G}'
+"
+	run_ssh "$remote_cmd"
+}
+
+cmd_iperf_stop() {
+	[[ $# -eq 0 ]] || die "iperf-stop takes no arguments"
+	local remote_cmd
+	remote_cmd="
+if killall iperf3 >/dev/null 2>&1; then
+  echo 'iperf3 server stopped'
+else
+  echo 'iperf3 server not running'
+fi
+"
+	run_ssh "$remote_cmd"
+}
+
+cmd_iperf_lan() {
+	[[ $# -ge 1 && $# -le 2 ]] || die "usage: iperf-lan <server_ip> [secs]"
+	local server_ip="$1"
+	local secs="${2:-10}"
+	validate_ipv4 "$server_ip" "LAN server IP"
+	validate_pos_int "$secs" "iperf-lan duration"
+
+	printf '=== iperf3 LAN forward (router -> %s:%s, %ss) ===\n' "$server_ip" "$IPERF_PORT_2G" "$secs"
+	run_ssh "iperf3 -c '${server_ip}' -p '${IPERF_PORT_2G}' -P 4 -t '${secs}'"
+	printf '=== iperf3 LAN reverse (%s:%s -> router, %ss) ===\n' "$server_ip" "$IPERF_PORT_2G" "$secs"
+	run_ssh "iperf3 -c '${server_ip}' -p '${IPERF_PORT_2G}' -P 4 -t '${secs}' -R"
 }
 
 cmd_pon_safety() {
@@ -310,6 +376,16 @@ cmd_soak() {
 	remote_cmd="
 echo 'timestamp,temp_mc,mem_avail_kb,irqs_total,stations_2g,stations_5g,rx_drop_2g,rx_err_5g'
 elapsed=0
+min_temp=''
+max_temp=''
+min_mem=''
+first_irq=''
+last_irq=''
+first_d2=''
+last_d2=''
+first_d5=''
+last_d5=''
+samples=0
 while [ \"\$elapsed\" -le ${total_secs} ]; do
   ts=\$(date -u +%Y-%m-%dT%H:%M:%SZ)
   temp=\$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo -1)
@@ -325,13 +401,33 @@ while [ \"\$elapsed\" -le ${total_secs} ]; do
   for f in /sys/kernel/debug/ieee80211/phy*/rtl8812fe/stats; do
     [ -r \"\$f\" ] && d5=\$(grep -oE 'rx_err: [0-9]+' \"\$f\" | head -n1 | awk '{print \$2}')
   done
-  printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \"\$ts\" \"\$temp\" \"\$mem\" \"\$irqs\" \"\$st2\" \"\$st5\" \"\${d2:-0}\" \"\${d5:-0}\"
+  d2=\${d2:-0}
+  d5=\${d5:-0}
+  if [ \"\$temp\" -ge 0 ] 2>/dev/null; then
+    [ -z \"\$min_temp\" ] || [ \"\$temp\" -lt \"\$min_temp\" ] && min_temp=\"\$temp\"
+    [ -z \"\$max_temp\" ] || [ \"\$temp\" -gt \"\$max_temp\" ] && max_temp=\"\$temp\"
+  fi
+  if [ \"\$mem\" -ge 0 ] 2>/dev/null; then
+    [ -z \"\$min_mem\" ] || [ \"\$mem\" -lt \"\$min_mem\" ] && min_mem=\"\$mem\"
+  fi
+  [ -z \"\$first_irq\" ] && first_irq=\"\$irqs\"
+  last_irq=\"\$irqs\"
+  [ -z \"\$first_d2\" ] && first_d2=\"\$d2\"
+  last_d2=\"\$d2\"
+  [ -z \"\$first_d5\" ] && first_d5=\"\$d5\"
+  last_d5=\"\$d5\"
+  samples=\$((samples + 1))
+  printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \"\$ts\" \"\$temp\" \"\$mem\" \"\$irqs\" \"\$st2\" \"\$st5\" \"\$d2\" \"\$d5\"
   if [ \"\$elapsed\" -ge ${total_secs} ]; then
     break
   fi
   sleep ${SOAK_INTERVAL}
   elapsed=\$((elapsed + ${SOAK_INTERVAL}))
 done
+d_irq=\$((last_irq - first_irq))
+d_d2=\$((last_d2 - first_d2))
+d_d5=\$((last_d5 - first_d5))
+printf '# SUMMARY: samples=%s min_temp_mc=%s max_temp_mc=%s min_mem_avail_kb=%s delta_irqs=%s delta_rx_drop_2g=%s delta_rx_err_5g=%s\n' \"\$samples\" \"\${min_temp:-na}\" \"\${max_temp:-na}\" \"\${min_mem:-na}\" \"\$d_irq\" \"\$d_d2\" \"\$d_d5\"
 "
 	run_ssh "$remote_cmd"
 }
@@ -392,8 +488,12 @@ main() {
 
 	case "$subcmd" in
 		status)      cmd_status "$@" ;;
+		irq-check)   cmd_irq_check "$@" ;;
 		pon-safety)  cmd_pon_safety "$@" ;;
 		ab-widths)   cmd_ab_widths "$@" ;;
+		iperf-srv)   cmd_iperf_srv "$@" ;;
+		iperf-stop)  cmd_iperf_stop "$@" ;;
+		iperf-lan)   cmd_iperf_lan "$@" ;;
 		iperf-seq)   cmd_iperf_seq "$@" ;;
 		iperf-simul) cmd_iperf_simul "$@" ;;
 		soak)        cmd_soak "$@" ;;

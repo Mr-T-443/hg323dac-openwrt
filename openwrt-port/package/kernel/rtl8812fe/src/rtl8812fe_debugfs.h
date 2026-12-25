@@ -17,7 +17,13 @@ struct rtl8812fe_dbg_snapshot {
 	u8 cur_pri40;
 	unsigned long rx_ok;
 	unsigned long rx_err;
+	unsigned long rx_rdu;
 	unsigned long tx_ok;
+	unsigned long tx_drop_full;
+	unsigned long tx_q_stop;
+	unsigned long napi_polls;
+	unsigned long ampdu_tx_ok;
+	unsigned long ampdu_active;
 	unsigned long bcn_ok;
 	unsigned long bcn_err;
 	bool regs_valid;
@@ -25,6 +31,8 @@ struct rtl8812fe_dbg_snapshot {
 	u8 msr;
 	u32 cr;
 	u32 hisr0;
+	u32 int_mig;
+	u8 fwhw420;
 	u8 data_sc;
 	u32 trxptcl_ctl;
 	u32 cck_check;

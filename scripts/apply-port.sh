@@ -110,6 +110,9 @@ if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
   cp -a "${OW_DIR}/luci-app-onu-src/openwrt" "${OW_DIR}/luci-app-onu-src/src" \
         "${OW_DIR}/luci-app-onu-src/root" "${OW_DIR}/luci-app-onu-src/htdocs" \
         "${OW_DIR}/package/luci-app-onu/"
+  # Avoid OpenWrt metadata.pm $srcpackage{"openwrt"} collision between multiple */openwrt/Makefile packages.
+  sed 's|$(CURDIR)/../|$(CURDIR)/|g' "${OW_DIR}/package/luci-app-onu/openwrt/Makefile" > "${OW_DIR}/package/luci-app-onu/Makefile"
+  rm -rf "${OW_DIR}/package/luci-app-onu/openwrt"
 fi
 
 if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
@@ -119,6 +122,8 @@ if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
   cp -a "${OW_DIR}/luci-app-temp-src/openwrt" "${OW_DIR}/luci-app-temp-src/src" \
         "${OW_DIR}/luci-app-temp-src/root" "${OW_DIR}/luci-app-temp-src/htdocs" \
         "${OW_DIR}/package/luci-app-temp/"
+  sed 's|$(CURDIR)/../|$(CURDIR)/|g' "${OW_DIR}/package/luci-app-temp/openwrt/Makefile" > "${OW_DIR}/package/luci-app-temp/Makefile"
+  rm -rf "${OW_DIR}/package/luci-app-temp/openwrt"
 fi
 
 # Keep cached host tools/toolchain stamps valid across fresh git checkouts.

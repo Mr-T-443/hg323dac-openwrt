@@ -281,7 +281,11 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_GTC_US_WRITE_KEY		0x5018
 #define RTL9603D_GPON_NO_RESPONSE		0xca0eca0fu
 
-/* PBO offsets relative to 0x1bf02000 (verified +0x04/+0x08/-0x68 deltas) */
+/* PBO offsets relative to 0x1bf02000 (verified against reglist-rtl9607c.csv) */
+#define RTL9603D_PBO_US_RX_GOOD_CNT		0x0038	/* RX_SID_GOOD_CNT_US[0..4] */
+#define RTL9603D_PBO_US_RX_ERR_CNT		0x004c	/* RX_ERR_CNT_US */
+#define RTL9603D_PBO_US_TX_SID_CNT		0x0064	/* TX_SID_CNT_US[0..4] */
+#define RTL9603D_PBO_US_RX_DROP_CNT		0x00e4	/* RX_DROP_CNT_US */
 #define RTL9603D_PBO_US_CTRL			0x00e8	/* PONIP_CTL_US */
 #define RTL9603D_PBO_CTL_PBUF_EN		BIT(0)
 #define RTL9603D_PBO_CTL_STOP_RXC_EN		BIT(1)
@@ -316,8 +320,8 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_US_CIR_RATE(q)		(0x01e4U + 4U * (q))
 #define RTL9603D_PBO_US_PIR_RATE(q)		(0x03e4U + 4U * (q))
 #define RTL9603D_PBO_RATE_MAX			0x3ffffU
-/* 8 bits per T-CONT (4 T-CONTs/word, array 0..16), NOT 32 bits! */
-#define RTL9603D_PBO_US_SCH_QMAP(t)		(0x05e4U + 4U * ((t) / 4U))
+/* RTL9607C PON_SCH_QMAP is 32 bits per T-CONT (array 0..31 at 0x05e4). */
+#define RTL9603D_PBO_US_SCH_QMAP(t)		(0x05e4U + 4U * (t))
 #define RTL9603D_PBO_US_TCONT_EN		0x0664
 #define RTL9603D_PBO_US_WFQ_TYPE(q)		(0x0668U + 4U * ((q) / 32U))
 #define RTL9603D_PBO_US_WFQ_WEIGHT(q)		(0x067cU + 4U * ((q) / 3U))
@@ -335,6 +339,8 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_US_DMA_CTRL		0x3434
 #define RTL9603D_PBO_US_DMA_PAGE_CFG		0x3438
 
+#define RTL9603D_PBO_DS_RX_DROP_CNT		0x805c	/* RX_DROP_CNT_DS */
+#define RTL9603D_PBO_DS_RX_ERR_CNT		0x8060	/* RX_ERR_CNT_DS */
 #define RTL9603D_PBO_DS_CTRL			0x80bc	/* PONIP_CTL_DS */
 #define RTL9603D_PBO_DS_LIMIT			0x80cc
 #define RTL9603D_PBO_DS_DRAM_BASE		0x80c8

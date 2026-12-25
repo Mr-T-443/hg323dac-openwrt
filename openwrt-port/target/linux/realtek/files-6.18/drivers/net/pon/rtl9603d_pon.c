@@ -587,15 +587,9 @@ static void rtl9603d_pbo_sid2qid_set(struct rtl9603d_pon *p,
 static void rtl9603d_pbo_qmap_set(struct rtl9603d_pon *p,
 				  unsigned int tcont, u8 qmask)
 {
-	u32 off, shift, v;
-
-	if (!p->pbo_ready || !p->pbo || tcont > RTL9603D_PBO_NUM_TCONTS)
+	if (!p->pbo_ready || !p->pbo || tcont >= RTL9603D_PBO_NUM_TCONTS)
 		return;
-	off = RTL9603D_PBO_US_SCH_QMAP(tcont);
-	shift = (tcont % 4U) * 8U;
-	v = readl(p->pbo + off);
-	v = (v & ~(0xffU << shift)) | ((u32)qmask << shift);
-	writel(v, p->pbo + off);
+	writel((u32)qmask, p->pbo + RTL9603D_PBO_US_SCH_QMAP(tcont));
 }
 
 static void rtl9603d_pbo_tcont_en_set(struct rtl9603d_pon *p,
@@ -2817,6 +2811,13 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_US_BW_THRES),
 			   readl(p->pbo + RTL9603D_PBO_US_DBA_IFG),
 			   readl(p->pbo + RTL9603D_PBO_US_DBG_CTRL));
+		seq_printf(s, "pbo_cnt: us_rx_good=%u us_rx_err=%u us_rx_drop=%u us_tx_sid=%u ds_rx_err=%u ds_rx_drop=%u\n",
+			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_ERR_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_DROP_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT),
+			   readl(p->pbo + RTL9603D_PBO_DS_RX_ERR_CNT),
+			   readl(p->pbo + RTL9603D_PBO_DS_RX_DROP_CNT));
 	}
 
 	rx_cnt = READ_ONCE(p->oam_rx_seq);

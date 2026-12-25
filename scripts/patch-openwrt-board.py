@@ -76,12 +76,12 @@ if dsa_f.is_file():
     else:
         print(f"Already patched {dsa_f}")
 
-# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX (omit LEARN_DIS/DIRTX like stock) + RX dispatch to rtl960x_pon_rx_dispatch.
+# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX (0x00b2: KEEP|LEARN_DIS|DIRTX|PSEL) + RX dispatch to rtl960x_pon_rx_dispatch.
 tag_f = ow / "target/linux/realtek/files-6.18/net/dsa/tag_rtl8_4ap.c"
 if tag_f.is_file():
     ts = tag_f.read_text()
-    tx_old_psel = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
-    tx_new = """\tif (IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT))
+    tx_new = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
+    tx_old_nold = """\tif (IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT))
 \t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
 \t\t\t\t RTL8_4_KEEP | RTL8_4AP_PSEL);
 \telse
@@ -166,10 +166,10 @@ if tag_f.is_file():
         ts = ts.replace(rcv_old, rcv_new, 1)
         tag_f.write_text(ts)
         print(f"Patched {tag_f}")
-    elif tx_old_psel in ts:
-        ts = ts.replace(tx_old_psel, tx_new, 1)
+    elif tx_old_nold in ts:
+        ts = ts.replace(tx_old_nold, tx_new, 1)
         tag_f.write_text(ts)
-        print(f"Updated PON TX tag in {tag_f}")
+        print(f"Restored PON TX tag 0x00b2 in {tag_f}")
     else:
         print(f"Already patched {tag_f}")
 

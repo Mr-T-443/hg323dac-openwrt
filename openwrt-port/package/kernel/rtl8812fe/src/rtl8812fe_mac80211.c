@@ -85,6 +85,7 @@
 #define R_RRSR				0x0440U
 #define R_CCK_CHECK			0x0454U
 #define R_BCNQ1_BDNY_V1			0x0456U
+#define R_DATA_SC			0x0483U
 #define R_EDCA_VO			0x0500U
 #define R_EDCA_VI			0x0504U
 #define R_EDCA_BE			0x0508U
@@ -118,6 +119,7 @@
 #define R_RESP_SIFS_OFDM		0x063eU
 #define R_ACKTO				0x0640U
 #define R_RX_DRVINFO_SZ			0x060fU
+#define R_WMAC_TRXPTCL_CTL		0x0668U
 #define R_BBPSF_CTRL_2			0x066aU
 #define R_SECCFG			0x0680U
 #define R_RXFLTMAP0			0x06a0U
@@ -246,6 +248,7 @@ struct r8812f_priv {
 	u8 cur_pri_ch;
 	enum nl80211_chan_width cur_bw;
 	u8 cur_pri;
+	u8 cur_pri40;
 	u32 himr0;
 	u32 rcr;
 	struct mutex conf_lock;
@@ -448,9 +451,13 @@ static void bb_reset(struct r8812f_priv *p)
 static void igi_toggle(struct r8812f_priv *p)
 {
 	u32 igi = ioread32(p->mmio + 0x1d70U) & 0x7fU;
+	u32 alt = igi >= 2U ? igi - 2U : igi + 2U;
 
-	bb_mask(p, 0x1d70U, 0x7fU, igi + 2U);
+	/* phydm_igi_toggle_8812f(): toggle both paths A [6:0] and B [14:8]. */
+	bb_mask(p, 0x1d70U, 0x7fU, alt);
+	bb_mask(p, 0x1d70U, 0x7f00U, alt);
 	bb_mask(p, 0x1d70U, 0x7fU, igi);
+	bb_mask(p, 0x1d70U, 0x7f00U, igi);
 }
 
 static void apply_rf_bw_rxbb(struct r8812f_priv *p, u32 val_3f)
@@ -465,24 +472,106 @@ static void apply_rf_bw_rxbb(struct r8812f_priv *p, u32 val_3f)
 	}
 }
 
-static void set_txagc_for_ch(struct r8812f_priv *p, u8 ch)
+static void set_txagc_for_ch(struct r8812f_priv *p, u8 center_ch, u8 pri_ch)
 {
 	u8 pa = 0x20U, pb = 0x20U;
 
 	if (p->cal_loaded) {
-		(void)rtl8812fe_cal_power(&p->cal, 0, ch, &pa);
-		(void)rtl8812fe_cal_power(&p->cal, 1, ch, &pb);
+		if (!rtl8812fe_cal_power(&p->cal, 0, center_ch, &pa))
+			(void)rtl8812fe_cal_power(&p->cal, 0, pri_ch, &pa);
+		if (!rtl8812fe_cal_power(&p->cal, 1, center_ch, &pb))
+			(void)rtl8812fe_cal_power(&p->cal, 1, pri_ch, &pb);
 	}
 	bb_mask(p, 0x1c90U, BIT(15), 0U);
 	bb_mask(p, 0x18e8U, 0x0001fc00U, pa & 0x7fU);
 	bb_mask(p, 0x41e8U, 0x0001fc00U, pb & 0x7fU);
 }
 
-static void set_ch_bw(struct r8812f_priv *p, u8 center_ch, u8 pri_idx,
-		      enum nl80211_chan_width bw)
+static void set_agc_and_sco(struct r8812f_priv *p, u8 center_ch)
+{
+	u32 agc_idx, sco_fc;
+
+	/* phydm_agc_tab_sel_8812f(): 1=UNII-1/2A, 2=UNII-2C, 3=UNII-3. */
+	if (center_ch <= 64U)
+		agc_idx = 1U;
+	else if (center_ch <= 144U)
+		agc_idx = 2U;
+	else
+		agc_idx = 3U;
+	bb_mask(p, 0x18acU, 0x1f0U, agc_idx);
+	bb_mask(p, 0x41acU, 0x1f0U, agc_idx);
+
+	/* phydm_sco_trk_fc_setting_8812f() for 5 GHz center channels. */
+	if (center_ch <= 51U)
+		sco_fc = 0x494U;
+	else if (center_ch <= 55U)
+		sco_fc = 0x493U;
+	else if (center_ch <= 111U)
+		sco_fc = 0x453U;
+	else if (center_ch <= 119U)
+		sco_fc = 0x452U;
+	else if (center_ch <= 172U)
+		sco_fc = 0x412U;
+	else
+		sco_fc = 0x411U;
+	bb_mask(p, 0x0c30U, 0xfffU, sco_fc);
+}
+
+static void set_mac_bw_sc(const struct r8812f_priv *p, u8 pri20, u8 pri40,
+			  enum nl80211_chan_width bw)
+{
+	u32 trxctl = ioread32(p->mmio + R_WMAC_TRXPTCL_CTL) & ~(BIT(7) | BIT(8));
+
+	/* SwBWMode88XX_AC(): REG_WMAC_TRXPTCL_CTL[8:7] RFMOD + REG_DATA_SC (0x0483). */
+	if (bw == NL80211_CHAN_WIDTH_80)
+		trxctl |= BIT(8);
+	else if (bw == NL80211_CHAN_WIDTH_40)
+		trxctl |= BIT(7);
+	iowrite32(trxctl, p->mmio + R_WMAC_TRXPTCL_CTL);
+	iowrite8((u8)((pri20 & 0x0fU) | ((pri40 & 0x0fU) << 4)),
+		 p->mmio + R_DATA_SC);
+}
+
+static void set_bw_bb_regs(struct r8812f_priv *p, u8 pri20,
+			   enum nl80211_chan_width bw, u32 *rf18)
+{
+	/* config_phydm_switch_bandwidth_8812f(): 0x09b0[15:8] TX/RX pri ch. */
+	if (bw == NL80211_CHAN_WIDTH_80) {
+		bb_mask(p, 0x09b0U, 0x0fU, 0x0aU);
+		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
+		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri20 | ((u32)pri20 << 4));
+		*rf18 |= BIT(12);
+		apply_rf_bw_rxbb(p, 0x08U);
+		bb_mask(p, 0x0cbcU, BIT(21), 1U);
+		bb_mask(p, 0x088cU, 0xf000U, 6U);
+	} else if (bw == NL80211_CHAN_WIDTH_40) {
+		bb_mask(p, 0x1a00U, BIT(4), pri20 == 1U ? 1U : 0U);
+		bb_mask(p, 0x09b0U, 0x0fU, 0x05U);
+		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
+		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri20 | ((u32)pri20 << 4));
+		*rf18 |= BIT(13);
+		apply_rf_bw_rxbb(p, 0x10U);
+		bb_mask(p, 0x0cbcU, BIT(21), 1U);
+		bb_mask(p, 0x088cU, 0xf000U, 1U);
+	} else {
+		bb_mask(p, 0x0810U, 0x3ff0U, 0x19bU);
+		bb_mask(p, 0x09b0U, 0xffc0U, 0x00U);
+		bb_mask(p, 0x09b4U, 0x00000700U, 6U);
+		bb_mask(p, 0x09b4U, 0x00700000U, 6U);
+		bb_mask(p, 0x09b0U, 0x0fU, 0x00U);
+		*rf18 |= BIT(13) | BIT(12);
+		apply_rf_bw_rxbb(p, 0x18U);
+		bb_mask(p, 0x0cbcU, BIT(21), 0U);
+		bb_mask(p, 0x088cU, 0xf000U, 1U);
+	}
+}
+
+static void set_ch_bw(struct r8812f_priv *p, u8 center_ch, u8 pri_ch,
+		      u8 pri20, u8 pri40, enum nl80211_chan_width bw)
 {
 	u32 rf18;
 
+	set_agc_and_sco(p, center_ch);
 	bb_mask(p, R_CCK_CHECK, BIT(7), 1U);
 	bb_mask(p, 0x1c80U, 0x3f000000U, 0x22U);
 	bb_mask(p, 0x0808U, 0x70U, 3U);
@@ -495,41 +584,18 @@ static void set_ch_bw(struct r8812f_priv *p, u8 center_ch, u8 pri_idx,
 	else if (center_ch >= 80U)
 		rf18 |= BIT(17);
 
-	if (bw == NL80211_CHAN_WIDTH_80) {
-		bb_mask(p, 0x09b0U, 0x0fU, 0x0aU);
-		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
-		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri_idx | ((u32)pri_idx << 4));
-		rf18 |= BIT(12);
-		apply_rf_bw_rxbb(p, 0x08U);
-		bb_mask(p, 0x0cbcU, BIT(21), 1U);
-		bb_mask(p, 0x088cU, 0xf000U, 6U);
-	} else if (bw == NL80211_CHAN_WIDTH_40) {
-		bb_mask(p, 0x09b0U, 0x0fU, 0x05U);
-		bb_mask(p, 0x09b0U, 0xc0U, 0x00U);
-		bb_mask(p, 0x09b0U, 0xff00U, (u32)pri_idx | ((u32)pri_idx << 4));
-		rf18 |= BIT(13);
-		apply_rf_bw_rxbb(p, 0x10U);
-		bb_mask(p, 0x0cbcU, BIT(21), 1U);
-		bb_mask(p, 0x088cU, 0xf000U, 1U);
-	} else {
-		bb_mask(p, 0x0810U, 0x3ff0U, 0x19bU);
-		bb_mask(p, 0x09b0U, 0xffc0U, 0x00U);
-		bb_mask(p, 0x09b4U, 0x00000700U, 6U);
-		bb_mask(p, 0x09b4U, 0x00700000U, 6U);
-		bb_mask(p, 0x09b0U, 0x0fU, 0x00U);
-		rf18 |= BIT(13) | BIT(12);
-		apply_rf_bw_rxbb(p, 0x18U);
-		bb_mask(p, 0x0cbcU, BIT(21), 0U);
-		bb_mask(p, 0x088cU, 0xf000U, 1U);
-	}
+	set_mac_bw_sc(p, pri20, pri40, bw);
+	set_bw_bb_regs(p, pri20, bw, &rf18);
 	rf_write(p, 0, 0x18U, rf18);
 	rf_write(p, 1, 0x18U, rf18);
-	set_txagc_for_ch(p, center_ch);
+	set_txagc_for_ch(p, center_ch, pri_ch);
 	bb_reset(p);
 	igi_toggle(p);
+	WRITE_ONCE(p->cur_pri_ch, pri_ch);
 	p->cur_ch = center_ch;
-	p->cur_bw = bw;
-	p->cur_pri = pri_idx;
+	WRITE_ONCE(p->cur_bw, bw);
+	WRITE_ONCE(p->cur_pri, pri20);
+	WRITE_ONCE(p->cur_pri40, pri40);
 }
 
 static void load_bb_rf_tables(struct r8812f_priv *p)
@@ -830,6 +896,27 @@ static bool tx_hw_idx_valid(const struct r8812f_tx_ring *ring, u16 raw_hw,
 	return true;
 }
 
+static void fill_tx_status_rate(const struct sk_buff *skb,
+				struct ieee80211_tx_info *info)
+{
+	struct ieee80211_tx_rate tx_rate = info->control.rates[0];
+	const struct ieee80211_hdr *hdr = (const struct ieee80211_hdr *)skb->data;
+	bool force_6m = skb->len < 10U || !ieee80211_is_data(hdr->frame_control) ||
+			is_multicast_ether_addr(hdr->addr1);
+
+	ieee80211_tx_info_clear_status(info);
+	if (force_6m || tx_rate.idx < 0) {
+		info->status.rates[0].idx = 0;
+		info->status.rates[0].flags = 0;
+	} else {
+		info->status.rates[0] = tx_rate;
+	}
+	info->status.rates[0].count = 1;
+	info->status.rates[1].idx = -1;
+	info->status.rates[1].count = 0;
+	info->flags |= IEEE80211_TX_STAT_ACK;
+}
+
 static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 {
 	struct r8812f_tx_ring *ring = &p->txq[qid];
@@ -847,14 +934,11 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 		struct sk_buff *skb = ring->skb[idx];
 
 		if (skb) {
-			struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
-
 			dma_unmap_single(&p->pdev->dev, ring->skb_dma[idx],
 					 skb->len, DMA_TO_DEVICE);
 			ring->skb[idx] = NULL;
 			ring->skb_dma[idx] = 0;
-			ieee80211_tx_info_clear_status(info);
-			info->flags |= IEEE80211_TX_STAT_ACK;
+			fill_tx_status_rate(skb, IEEE80211_SKB_CB(skb));
 			ieee80211_tx_status_irqsafe(p->hw, skb);
 			p->tx_ok_cnt++;
 		}
@@ -1034,6 +1118,82 @@ static bool tx_build_bd(const struct r8812f_tx_ring *ring, u16 idx,
 	return true;
 }
 
+static u8 hw_bw_from_chan_width(enum nl80211_chan_width bw)
+{
+	if (bw == NL80211_CHAN_WIDTH_80)
+		return 2U;
+	if (bw == NL80211_CHAN_WIDTH_40)
+		return 1U;
+	return 0U;
+}
+
+static void tx_data_bw_sc(const struct r8812f_priv *p,
+			  const struct ieee80211_tx_rate *r,
+			  u8 *data_bw, u8 *data_sc)
+{
+	u8 ch_bw = hw_bw_from_chan_width(READ_ONCE(p->cur_bw));
+	u8 bw = 0U;
+
+	if (r->idx >= 0) {
+		if (r->flags & IEEE80211_TX_RC_80_MHZ_WIDTH)
+			bw = 2U;
+		else if (r->flags & IEEE80211_TX_RC_40_MHZ_WIDTH)
+			bw = 1U;
+	}
+	if (bw > ch_bw)
+		bw = ch_bw;
+
+	*data_bw = bw;
+	if (bw == ch_bw)
+		*data_sc = 0U;
+	else if (bw == 1U)
+		*data_sc = READ_ONCE(p->cur_pri40);
+	else
+		*data_sc = READ_ONCE(p->cur_pri);
+}
+
+static void tx_fill_desc(const struct r8812f_priv *p,
+			 const struct ieee80211_hdr *hdr,
+			 const struct ieee80211_tx_rate *r,
+			 u32 len, u8 qsel, struct rtl8812fe_txdesc *desc)
+{
+	bool is_mcast = is_multicast_ether_addr(hdr->addr1);
+	bool is_data = ieee80211_is_data(hdr->frame_control);
+	u32 dw3, dw4, dw5 = 0U;
+
+	memset(desc, 0, sizeof(*desc));
+	rtl8812fe_put32(desc->dw[0], len | (R8812F_TXDESC_SZ << 16) |
+			(is_mcast ? BIT(24) : 0U));
+	rtl8812fe_put32(desc->dw[1], (u32)qsel << 8);
+	/* HalComTXDesc.h DW3/DW4/DW5: RTSRATE/lowest floor = 6M OFDM (4) on 5 GHz. */
+	if (!is_data || is_mcast) {
+		dw3 = BIT(8) | BIT(10); /* USERATE | DISDATAFB */
+		dw4 = R8812F_RATE_6M | (R8812F_RATE_6M << 13) |
+		      (R8812F_RATE_6M << 24);
+		if (is_data)
+			dw4 |= BIT(17); /* RTY_LMT_EN=1, DATA_RT_LMT=0 for BMC */
+	} else {
+		u8 data_bw = 0U, data_sc = 0U;
+
+		tx_data_bw_sc(p, r, &data_bw, &data_sc);
+		dw3 = BIT(8); /* USERATE=1, DISDATAFB=0 enables HW fallback */
+		if (r->flags & IEEE80211_TX_RC_USE_RTS_CTS)
+			dw3 |= BIT(12);
+		dw4 = (u32)rate_from_txinfo(r) | (R8812F_RATE_6M << 8) |
+		      (R8812F_RATE_6M << 13) | (R8812F_RATE_6M << 24);
+		dw5 = (u32)(data_sc & 0x0fU) | ((u32)(data_bw & 0x03U) << 5) |
+		      (3U << 24); /* TX_ANT = Path A+B */
+		if ((r->flags & IEEE80211_TX_RC_SHORT_GI) &&
+		    (r->flags & (IEEE80211_TX_RC_MCS | IEEE80211_TX_RC_VHT_MCS)))
+			dw5 |= BIT(4);
+	}
+	rtl8812fe_put32(desc->dw[3], dw3);
+	rtl8812fe_put32(desc->dw[4], dw4);
+	rtl8812fe_put32(desc->dw[5], dw5);
+	rtl8812fe_put32(desc->dw[9],
+			(u32)((le16_to_cpu(hdr->seq_ctrl) >> 4) & 0xfffU) << 12);
+}
+
 static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
 		      struct sk_buff *skb)
 {
@@ -1045,7 +1205,7 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	struct rtl8812fe_txdesc *desc;
 	dma_addr_t dma;
 	unsigned long flags;
-	u8 qid, qsel, hw_rate;
+	u8 qid, qsel;
 	u16 idx, next_idx;
 
 	(void)ctrl;
@@ -1054,7 +1214,6 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	hdr = (struct ieee80211_hdr *)skb->data;
 	tx_select_queue(skb, hdr->frame_control, &qid, &qsel);
 	ring = &p->txq[qid];
-	hw_rate = rate_from_txinfo(&info->control.rates[0]);
 
 	spin_lock_irqsave(&ring->lock, flags);
 	idx = ring->host_idx;
@@ -1069,14 +1228,7 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 		goto unlock_drop;
 	}
 	desc = &ring->desc[idx];
-	memset(desc, 0, sizeof(*desc));
-	rtl8812fe_put32(desc->dw[0], (u32)skb->len | (R8812F_TXDESC_SZ << 16) |
-			(is_multicast_ether_addr(hdr->addr1) ? BIT(24) : 0U));
-	rtl8812fe_put32(desc->dw[1], (u32)qsel << 8);
-	rtl8812fe_put32(desc->dw[3], BIT(8) | BIT(10));
-	rtl8812fe_put32(desc->dw[4], hw_rate);
-	rtl8812fe_put32(desc->dw[9],
-			(u32)((le16_to_cpu(hdr->seq_ctrl) >> 4) & 0xfffU) << 12);
+	tx_fill_desc(p, hdr, &info->control.rates[0], (u32)skb->len, qsel, desc);
 	ring->bd[idx] = bd;
 	ring->skb[idx] = skb;
 	ring->skb_dma[idx] = dma;
@@ -1302,11 +1454,28 @@ static bool fence_dma_master(struct r8812f_priv *p)
 	return pci_wait_for_pending_transaction(p->pdev);
 }
 
+static u8 restore_ch_bw(struct r8812f_priv *p)
+{
+	u8 cch = p->cur_ch ? p->cur_ch : 36U;
+	u8 pch = p->cur_pri_ch ? p->cur_pri_ch : cch;
+	enum nl80211_chan_width bw = p->cur_ch ? p->cur_bw : NL80211_CHAN_WIDTH_20;
+	u8 pri20 = p->cur_ch ? p->cur_pri : 0U;
+	u8 pri40 = p->cur_ch ? p->cur_pri40 : 0U;
+
+	if (bw == NL80211_CHAN_WIDTH_20) {
+		cch = pch;
+		pri20 = 0U;
+		pri40 = 0U;
+	}
+	set_ch_bw(p, cch, pch, pri20, pri40, bw);
+	return pch;
+}
+
 static int r8812f_start(struct ieee80211_hw *hw)
 {
 	struct r8812f_priv *p = hw->priv;
 	unsigned long flags;
-	u8 ch;
+	u8 pch;
 	int rc;
 
 	mutex_lock(&p->conf_lock);
@@ -1331,11 +1500,7 @@ static int r8812f_start(struct ieee80211_hw *hw)
 	init_llt_and_mac(p);
 	program_rings_hw(p);
 	write_mac_addr(p, R_MACID, p->mac_addr);
-	ch = p->cur_ch ? p->cur_ch : 36U;
-	if (!p->cur_pri_ch)
-		p->cur_pri_ch = ch;
-	set_ch_bw(p, ch, p->cur_ch ? p->cur_pri : 0U,
-		  p->cur_ch ? p->cur_bw : NL80211_CHAN_WIDTH_20);
+	pch = restore_ch_bw(p);
 
 	iowrite32(0U, p->mmio + R_HIMR0);
 	iowrite32(0U, p->mmio + R_HIMR1);
@@ -1347,7 +1512,9 @@ static int r8812f_start(struct ieee80211_hw *hw)
 	}
 	WRITE_ONCE(p->started, true);
 	refresh_himr0(p);
-	pci_info(p->pdev, "started 5GHz CH%u (cal=%u irq=%d)\n", ch, p->cal_loaded, p->pdev->irq);
+	pci_info(p->pdev, "started 5GHz CH%u (cch=%u bw=%u pri=%u/%u cal=%u irq=%d)\n",
+		 pch, p->cur_ch, p->cur_bw, p->cur_pri, p->cur_pri40,
+		 p->cal_loaded, p->pdev->irq);
 	goto out;
 
 err_master:
@@ -1494,22 +1661,34 @@ static void r8812f_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vi
 	mutex_unlock(&p->conf_lock);
 }
 
-static u8 pri_idx_from_chandef(const struct cfg80211_chan_def *cd)
+static void pri_idx_from_chandef(const struct cfg80211_chan_def *cd,
+				 u8 *pri20, u8 *pri40)
 {
 	int diff = cd->chan->center_freq - cd->center_freq1;
 
-	if (cd->width == NL80211_CHAN_WIDTH_40)
-		return diff < 0 ? 1U : 2U;
-	if (cd->width == NL80211_CHAN_WIDTH_80) {
-		if (diff <= -30)
-			return 1U;
-		if (diff < 0)
-			return 2U;
-		if (diff < 20)
-			return 3U;
-		return 4U;
+	*pri20 = 0U;
+	*pri40 = 0U;
+	if (cd->width == NL80211_CHAN_WIDTH_40) {
+		/* get_txsc_AC(): HT_2NDCH_OFFSET_BELOW (diff>0) -> 1, ABOVE (diff<0) -> 2. */
+		*pri20 = diff > 0 ? 1U : 2U;
+		return;
 	}
-	return 0U;
+	if (cd->width != NL80211_CHAN_WIDTH_80)
+		return;
+	/* get_txsc_AC(): {-30, -10, +10, +30} -> pri20 {4, 2, 1, 3}, pri40 {10, 10, 9, 9}. */
+	if (diff <= -20) {
+		*pri20 = 4U; /* _20_B_40_B */
+		*pri40 = 10U; /* _40_B */
+	} else if (diff < 0) {
+		*pri20 = 2U; /* _20_A_40_B */
+		*pri40 = 10U; /* _40_B */
+	} else if (diff < 20) {
+		*pri20 = 1U; /* _20_B_40_A */
+		*pri40 = 9U; /* _40_A */
+	} else {
+		*pri20 = 3U; /* _20_A_40_A */
+		*pri40 = 9U; /* _40_A */
+	}
 }
 
 static int r8812f_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
@@ -1521,10 +1700,14 @@ static int r8812f_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	mutex_lock(&p->conf_lock);
 	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) && READ_ONCE(p->started) && cd->chan) {
 		u8 pch = (u8)ieee80211_frequency_to_channel(cd->chan->center_freq);
-		u8 cch = (u8)ieee80211_frequency_to_channel(cd->center_freq1);
+		u8 cch = cd->center_freq1 ?
+			 (u8)ieee80211_frequency_to_channel(cd->center_freq1) : pch;
+		u8 pri20, pri40;
 
-		WRITE_ONCE(p->cur_pri_ch, pch);
-		set_ch_bw(p, cch, pri_idx_from_chandef(cd), cd->width);
+		if (!cch)
+			cch = pch;
+		pri_idx_from_chandef(cd, &pri20, &pri40);
+		set_ch_bw(p, cch, pch, pri20, pri40, cd->width);
 	}
 	mutex_unlock(&p->conf_lock);
 	return 0;

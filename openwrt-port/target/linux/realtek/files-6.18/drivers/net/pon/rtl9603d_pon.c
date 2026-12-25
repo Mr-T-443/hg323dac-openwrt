@@ -2683,6 +2683,44 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 		return err_us ?: err_ds;
 	}
 
+	/* Match RTL9607C SDK dal_rtl9607c_pbo_init: FIFO, MAC CFG/TX/RX, AER=1. */
+	{
+		u32 v;
+
+		v = readl(p->pbo + RTL9603D_PBO_US_FIFO_CFG);
+		v = (v & ~(u32)(RTL9603D_PBO_USFIFO_SPACE_MASK |
+				RTL9603D_PBO_USFIFO_START_MASK)) |
+		    RTL9603D_PBO_USFIFO_SDK_VAL;
+		writel(v, p->pbo + RTL9603D_PBO_US_FIFO_CFG);
+
+		v = readl(p->pbo + RTL9603D_PBO_US_MAC_CFG);
+		writel(v | RTL9603D_PBO_CFG_SDK_BITS,
+		       p->pbo + RTL9603D_PBO_US_MAC_CFG);
+		v = readl(p->pbo + RTL9603D_PBO_DS_MAC_CFG);
+		writel(v | RTL9603D_PBO_CFG_SDK_BITS,
+		       p->pbo + RTL9603D_PBO_DS_MAC_CFG);
+
+		v = readl(p->pbo + RTL9603D_PBO_US_TX_CFG);
+		v = (v & ~(u32)(RTL9603D_PBO_TX_IFG_MASK |
+				RTL9603D_PBO_TX_PREAMBLE_MASK)) |
+		    RTL9603D_PBO_TX_IFG_VAL | RTL9603D_PBO_TX_PREAMBLE_VAL |
+		    RTL9603D_PBO_TX_PADDING;
+		writel(v, p->pbo + RTL9603D_PBO_US_TX_CFG);
+		v = readl(p->pbo + RTL9603D_PBO_DS_TX_CFG);
+		v = (v & ~(u32)(RTL9603D_PBO_TX_IFG_MASK |
+				RTL9603D_PBO_TX_PREAMBLE_MASK)) |
+		    RTL9603D_PBO_TX_IFG_VAL | RTL9603D_PBO_TX_PREAMBLE_VAL |
+		    RTL9603D_PBO_TX_PADDING;
+		writel(v, p->pbo + RTL9603D_PBO_DS_TX_CFG);
+
+		writel(readl(p->pbo + RTL9603D_PBO_US_RX_CFG) |
+		       RTL9603D_PBO_RX_AER,
+		       p->pbo + RTL9603D_PBO_US_RX_CFG);
+		writel(readl(p->pbo + RTL9603D_PBO_DS_RX_CFG) |
+		       RTL9603D_PBO_RX_AER,
+		       p->pbo + RTL9603D_PBO_DS_RX_CFG);
+	}
+
 	p->pbo_ready = true;
 	rtl9603d_pbo_us_sched_reset(p);
 	rtl9603d_pbo_mode_apply(p);
@@ -2818,6 +2856,14 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT),
 			   readl(p->pbo + RTL9603D_PBO_DS_RX_ERR_CNT),
 			   readl(p->pbo + RTL9603D_PBO_DS_RX_DROP_CNT));
+		seq_printf(s, "pbo_mac: fifo=0x%08x us_tx=0x%08x us_rx=0x%08x us_cfg=0x%08x ds_tx=0x%08x ds_rx=0x%08x ds_cfg=0x%08x\n",
+			   readl(p->pbo + RTL9603D_PBO_US_FIFO_CFG),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_CFG),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_CFG),
+			   readl(p->pbo + RTL9603D_PBO_US_MAC_CFG),
+			   readl(p->pbo + RTL9603D_PBO_DS_TX_CFG),
+			   readl(p->pbo + RTL9603D_PBO_DS_RX_CFG),
+			   readl(p->pbo + RTL9603D_PBO_DS_MAC_CFG));
 	}
 
 	rx_cnt = READ_ONCE(p->oam_rx_seq);

@@ -1704,51 +1704,15 @@ static bool rtl92fe_rx_frame_valid(const struct rtl92fe_priv *priv,
 	return m->hdr_off < RTL92FE_RX_BUF_SIZE;
 }
 
-#define RTL92FE_RX_COPYBREAK		256u
-
-static u32 rtl92fe_rx_sync_len(u32 dw0)
-{
-	u32 bytes = dw0 & 0x3fffu;
-
-	if (bytes < RTL92FE_RXDESC_SIZE || bytes > RTL92FE_RX_BUF_SIZE)
-		return RTL92FE_RX_BUF_SIZE;
-	return bytes;
-}
-
-static bool rtl92fe_rx_copybreak(struct rtl92fe_priv *priv,
-				 const struct rtl92fe_rx_ring *rxq, u16 cur,
-				 const struct sk_buff *skb,
-				 const struct rtl92fe_rx_meta *m, u32 sync_len)
-{
-	struct sk_buff *cskb;
-
-	if (m->pkt_len > RTL92FE_RX_COPYBREAK ||
-	    m->hdr_off + m->pkt_len > sync_len)
-		return false;
-	cskb = napi_alloc_skb(&priv->napi, m->pkt_len);
-	if (!cskb)
-		return false;
-	skb_put_data(cskb, skb->data + m->hdr_off, m->pkt_len);
-	rtl92fe_deliver_rx_skb(priv, cskb, m->rx_rate, m->crc32,
-			       m->phy_len, m->phy_info, m->rx_ch);
-	dma_sync_single_for_device(&priv->pdev->dev, rxq->skb_dma[cur],
-				   sync_len, DMA_FROM_DEVICE);
-	return true;
-}
-
 static bool rtl92fe_rx_swap_and_deliver(struct rtl92fe_priv *priv,
 					struct rtl92fe_rx_ring *rxq, u16 cur,
 					struct sk_buff *skb,
-					const struct rtl92fe_rx_meta *m,
-					u32 sync_len)
+					const struct rtl92fe_rx_meta *m)
 {
 	struct device *dev = &priv->pdev->dev;
-	struct sk_buff *new_skb;
+	struct sk_buff *new_skb = napi_alloc_skb(&priv->napi, RTL92FE_RX_BUF_SIZE);
 	dma_addr_t new_dma = 0;
 
-	if (rtl92fe_rx_copybreak(priv, rxq, cur, skb, m, sync_len))
-		return true;
-	new_skb = napi_alloc_skb(&priv->napi, RTL92FE_RX_BUF_SIZE);
 	if (new_skb) {
 		new_dma = dma_map_single(dev, new_skb->data,
 					 RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
@@ -1811,7 +1775,7 @@ static void rtl92fe_rx_handle_c2h(struct rtl92fe_priv *priv, const u8 *data,
 
 static void rtl92fe_rx_slot_first(struct rtl92fe_priv *priv,
 				  struct rtl92fe_rx_ring *rxq, u16 cur,
-				  struct sk_buff *skb, bool ls, u32 sync_len)
+				  struct sk_buff *skb, bool ls)
 {
 	struct device *dev = &priv->pdev->dev;
 	struct rtl92fe_rx_meta m;
@@ -1834,8 +1798,7 @@ static void rtl92fe_rx_slot_first(struct rtl92fe_priv *priv,
 		goto resync;
 	}
 	if (ls && m.pkt_len <= RTL92FE_RX_BUF_SIZE - m.hdr_off) {
-		if (rtl92fe_rx_swap_and_deliver(priv, rxq, cur, skb, &m,
-						sync_len))
+		if (rtl92fe_rx_swap_and_deliver(priv, rxq, cur, skb, &m))
 			return;
 		goto resync;
 	}
@@ -1845,7 +1808,7 @@ static void rtl92fe_rx_slot_first(struct rtl92fe_priv *priv,
 		priv->rx_drop_cnt++;
 resync:
 	dma_sync_single_for_device(dev, rxq->skb_dma[cur],
-				   sync_len, DMA_FROM_DEVICE);
+				   RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
 }
 
 static void rtl92fe_rx_slot_cont(struct rtl92fe_priv *priv,
@@ -1987,12 +1950,10 @@ static void rtl92fe_rx_handle_slot(struct rtl92fe_priv *priv,
 		rtl92fe_rx_drop_bad_slot(priv, rxq, cur, skb);
 		return;
 	}
-	u32 sync_len = rtl92fe_rx_sync_len(dw0);
-
 	dma_sync_single_for_cpu(&priv->pdev->dev, rxq->skb_dma[cur],
-				sync_len, DMA_FROM_DEVICE);
+				RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
 	if (fs)
-		rtl92fe_rx_slot_first(priv, rxq, cur, skb, ls, sync_len);
+		rtl92fe_rx_slot_first(priv, rxq, cur, skb, ls);
 	else
 		rtl92fe_rx_slot_cont(priv, rxq, cur, skb, ls);
 }

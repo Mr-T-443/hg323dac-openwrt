@@ -189,7 +189,6 @@
 #define R8812F_RX_REPLENISH_BATCH	8U
 #define R8812F_TX_RECLAIM_BATCH		8
 #define R8812F_RX_BUF_SZ		3072U
-#define R8812F_RX_COPYBREAK		256U
 #define R8812F_TXDESC_SZ		48U
 #define R8812F_MAX_BCN_LEN		512U
 #define R8812F_MAX_VIFS			2U
@@ -1178,54 +1177,15 @@ static void fill_rx_status(struct r8812f_priv *p,
 	}
 }
 
-static u32 rx_sync_len(const struct rtl8812fe_rxbd *bd)
-{
-	u32 bytes = rtl8812fe_get32(bd->buffer.control) & RTL8812FE_RX_LEN_MASK;
-
-	if (bytes < sizeof(struct rtl8812fe_rxdesc) || bytes > R8812F_RX_BUF_SZ)
-		return R8812F_RX_BUF_SZ;
-	return bytes;
-}
-
-static bool rx_copybreak_deliver(struct r8812f_priv *p,
-				 struct r8812f_rx_ring *rx, u16 idx,
-				 const struct sk_buff *skb,
-				 const struct rtl8812fe_rx_completion *comp,
-				 u32 sync_len)
-{
-	struct sk_buff *cskb;
-	struct ieee80211_rx_status *rxs;
-
-	if (comp->length > R8812F_RX_COPYBREAK)
-		return false;
-	cskb = napi_alloc_skb(&p->napi, comp->length);
-	if (!cskb)
-		return false;
-	skb_put_data(cskb, skb->data + comp->offset, comp->length);
-	rxs = IEEE80211_SKB_RXCB(cskb);
-	fill_rx_status(p, &rx->bd[idx], skb->data, rxs);
-	dma_sync_single_for_device(&p->pdev->dev, rx->skb_dma[idx],
-				   sync_len, DMA_FROM_DEVICE);
-	(void)rtl8812fe_rxbd_init(&rx->bd[idx],
-				  (u32)rx->skb_dma[idx], R8812F_RX_BUF_SZ);
-	ieee80211_rx_napi(p->hw, NULL, cskb, &p->napi);
-	p->rx_ok_cnt++;
-	return true;
-}
-
 static bool swap_and_deliver_rx(struct r8812f_priv *p, struct r8812f_rx_ring *rx,
 				u16 idx, struct sk_buff *skb,
-				const struct rtl8812fe_rx_completion *comp,
-				u32 sync_len)
+				const struct rtl8812fe_rx_completion *comp)
 {
 	struct device *dev = &p->pdev->dev;
-	struct sk_buff *nskb;
+	struct sk_buff *nskb = napi_alloc_skb(&p->napi, R8812F_RX_BUF_SZ);
 	dma_addr_t ndma = 0;
 	struct ieee80211_rx_status *rxs;
 
-	if (rx_copybreak_deliver(p, rx, idx, skb, comp, sync_len))
-		return true;
-	nskb = napi_alloc_skb(&p->napi, R8812F_RX_BUF_SZ);
 	if (nskb) {
 		ndma = dma_map_single(dev, nskb->data, R8812F_RX_BUF_SZ,
 				      DMA_FROM_DEVICE);
@@ -1271,19 +1231,18 @@ static void process_one_rx_slot(struct r8812f_priv *p, struct r8812f_rx_ring *rx
 				u16 idx, struct sk_buff *skb)
 {
 	struct rtl8812fe_rx_completion comp = { 0 };
-	u32 sync_len = rx_sync_len(&rx->bd[idx]);
 
 	dma_sync_single_for_cpu(&p->pdev->dev, rx->skb_dma[idx],
-				sync_len, DMA_FROM_DEVICE);
+				R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 	if (!rtl8812fe_rx_parse((const u8 *)&rx->bd[idx], sizeof(rx->bd[idx]),
 				skb->data, R8812F_RX_BUF_SZ, &comp) ||
 	    comp.crc_error || comp.icv_error || comp.length < 10U) {
 		p->rx_err_cnt++;
-	} else if (swap_and_deliver_rx(p, rx, idx, skb, &comp, sync_len)) {
+	} else if (swap_and_deliver_rx(p, rx, idx, skb, &comp)) {
 		return;
 	}
 	dma_sync_single_for_device(&p->pdev->dev, rx->skb_dma[idx],
-				   sync_len, DMA_FROM_DEVICE);
+				   R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 	(void)rtl8812fe_rxbd_init(&rx->bd[idx], (u32)rx->skb_dma[idx],
 				  R8812F_RX_BUF_SZ);
 }

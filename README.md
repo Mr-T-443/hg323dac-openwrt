@@ -2,7 +2,7 @@
 
 Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned snapshot `b4e9ce138397`) port for the **Netlink / V-SOL HG323DAC HW V4.1** (`HG-R48080L4G`, `RTL9607C rev C`, 128 MiB DDR2, 128 MiB SPI SLC NAND).
 
-> **Wi-Fi status** — In separate live tests, a client connected to the 2.4 GHz RTL8192FR and a phone saw the 5 GHz RTL8812FR VHT80 SSID. The dual-band profile remains experimental.
+> **Wi-Fi status** — Both APs started automatically in about 30 seconds on `hg323dac-dualband-router.config` (CI `51748868730`, `1c1ad13`). A phone completed WPA2 and DHCP and exchanged traffic on each band at **HT20**. The [live results](docs/PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof) include 4/4 ping replies over 5 GHz. Wide-channel reliability and throughput testing remain open.
 >
 > [5 GHz and dual-band setup](docs/WIFI5_SETUP.md) · [Optimization backlog](docs/OPTIMIZATION_BACKLOG.md) · [Live FTTH checklist](docs/LIVE_FTTH_CHECKLIST.md) · [Task tracker](TASK.md)
 
@@ -19,8 +19,8 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 | Optical / BOSA | **Semtech GN25L95** (`I2C_PORT=0`, `INTR_PIN=62`, `TXDIS_PIN=2`, `TXPWR_PIN=4`) — EPON-focused; GPON untested |
 | FXS / SLIC | MaxLinear **SLLU4** (`IC12`, `DUSLIC XS` family, `slic_id=3`, `slic_md=3`, `ZSI_ISI_PIN_MODE=0x40018c7`) — deferred / last priority |
 | USB | No physical USB connector populated on HW V4.1 (silkscreen/footprint only); USB drivers intentionally omitted |
-| 2.4 GHz Wi-Fi | **RTL8192FR** (IC11, `10ec:818c`, PCIe1, `phy0`) — channel 6 HT20 client connected, HT40+ width verified. Included in `wifi24-router`. |
-| 5 GHz Wi-Fi | **RTL8812FR** (`10ec:f812`, PCIe0, `phy1`) — channel 36 VHT80 AP visible on a phone, 47 beacons sent without errors (`bcn_ok=47 bcn_err=0`). PCIe0 stays disabled in the default DTS. |
+| 2.4 GHz Wi-Fi | **RTL8192FR** (IC11, `10ec:818c`, PCIe1, `phy0`) — channel 6 HT20 client traffic verified on `dualband-router`. Also available in `wifi24-router`. HT40+ AP width verified. |
+| 5 GHz Wi-Fi | **RTL8812FR** (`10ec:f812`, PCIe0, `phy1`) — channel 36 HT20 client traffic verified. A phone also saw the VHT80 SSID. PCIe0 stays disabled in the default DTS. |
 | Serial Console | `ttyS0` at `0x18002000` (IRQ 39), `115200 8N1` |
 
 ## Safety & Privacy Rules
@@ -52,14 +52,15 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 - [`docs/PHASE6_WIFI_RESEARCH.md`](docs/PHASE6_WIFI_RESEARCH.md) — Phase 6 Wi-Fi feasibility matrix (`RTL8812FR` / `RTL8192FR`), `irq=255` / GIC analysis, MIPS BE risks, and opt-in PCIe overlay DTS.
 - [`docs/PHASE6_RTL8192FR_BRINGUP.md`](docs/PHASE6_RTL8192FR_BRINGUP.md) — Live-verified `HG323DAC` v4.1 2.4 GHz `RTL8192FR` proof (CI `51678399506`), driver audit, offline cal generator usage, and bring-up checklist.
 - [`docs/PHASE6_RTL8812FR_PLAN.md`](docs/PHASE6_RTL8812FR_PLAN.md) — Phase 6 5 GHz `RTL8812FR` `mac80211` feasibility plan and `HW_WLAN0` schema validator notes.
-- [`docs/PHASE6_RTL8812FR_BRINGUP.md`](docs/PHASE6_RTL8812FR_BRINGUP.md) — RTL8812FR milestones from firmware loading through live VHT80 beaconing.
-- [`docs/PHASE6_RTL8812FR_TESTING.md`](docs/PHASE6_RTL8812FR_TESTING.md) — Bench setup, AP checks, client throughput, dual-radio soak and rollback.
+- [`docs/PHASE6_RTL8812FR_BRINGUP.md`](docs/PHASE6_RTL8812FR_BRINGUP.md) — RTL8812FR milestones from firmware loading through VHT80 beaconing and dual-band client fixes.
+- [`docs/PHASE6_RTL8812FR_TESTING.md`](docs/PHASE6_RTL8812FR_TESTING.md) — Dual-band image checksum, live client results, width comparison and remaining bench tests.
 - [`docs/LIVE_FTTH_CHECKLIST.md`](docs/LIVE_FTTH_CHECKLIST.md) — Deferred 2nd-floor BSNL FTTH reconnection runbook (pre-flight `laser=0`, `DG-GR6011` rollback, `pulse_timeout` cutoff, `reg_ack`/`oamd`, VLAN `202` dual-stack PPPoE, `chrony`, DoH, SQM/CAKE, Wi-Fi coexistence, thermals/RAM, and abort steps).
 - [`docs/CI_BUILD_SPEED.md`](docs/CI_BUILD_SPEED.md) — CI cache strategy (`hg323-dl-v3`), `CONFIG_KERNEL_DEBUG_INFO=n` savings, and build-time notes.
 - [`docs/PHASE8_FXS_PLAN.md`](docs/PHASE8_FXS_PLAN.md) — Deferred read-only architectural comparison and staged port plan for `IC12` MaxLinear `SLLU4` (`DUSLIC XS`) FXS SLIC.
 - [`docs/INSTALLATION.md`](docs/INSTALLATION.md) — End-to-end public build, RAM-boot test, persistent NAND install, calibration staging, rollback, and troubleshooting guide.
 - `openwrt-port/config/hg323dac-initramfs.config` — Phase 1 RAM-only `initramfs` configuration (`ethtool`, `uboot-envtools`, `mtd`, `iperf3`, `i2c-tools`, `devmem`, zero OpenSSL).
 - `openwrt-port/config/hg323dac-wifi24-test.config` — Built-in 2.4 GHz `RTL8192FR` Wi-Fi image config (`kmod-{cfg80211,mac80211,rtl8192fe}=y`, `wireless-regdb=y`, `wpad-basic-mbedtls`, no kernel debug info, zero OpenSSL/Python/`fw3`/USB/VoIP).
+- [`hg323dac-dualband-router.config`](openwrt-port/config/hg323dac-dualband-router.config) — Both Wi-Fi drivers, `wpad-basic-mbedtls`, `wireless-regdb`, `luci-app-onu`, `iw` and `iperf3` in the `8.5 MiB` sysupgrade image. Follow the [setup guide](docs/WIFI5_SETUP.md) to stage private firmware and calibration.
 - `openwrt-port/package/utils/i2c-tools-min/` — Strips Python 3 / BlueZ / OpenSSL deps from `i2c-tools`.
 - `openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts` — Phase 1 DTS (all MTDs read-only, top `2.5 MiB` BBT tail preserved, PCIe disabled).
 - `scripts/apply-port.sh` — Idempotent port-staging script shared by CI and local builds.
@@ -73,7 +74,7 @@ Experimental OpenWrt (`realtek/rtl960x`, Linux 6.18, `mips_24kc_musl` BE, pinned
 5. **Phase 4 (Done — RX Locked)** — XPON bring-up (`GN25L95` + local `rtkbosa_k.bin` + `PONPBO` `BIT(5)|BIT(25)` + `RTL9607C rev C V3` SerDes `rx_state=0x111`, `oamd` / `pon-track`, laser OFF). *GPON untested.*
 6. **Phase 5 (Done — Live on `192.168.5.1`)** — GUI router stack (`luci-app-onu`, `fw4`, SQM/CAKE `90/90`, DoH, non-NTS IPv4 Chrony, Mosquitto MQTT+WS off, `hg323dac-tidy`, `eth0` IRQ `24` on `CPU1`, `keep.d` calibration backup).
 7. **Phase 5.5 (Offline Proof Done; WAN Deferred)** — `GN25L95` `PW2` unlock and `+2.43 dBm` pure-driver TX verified offline; live EPON registration (`epon_mac`, opt-in `laser=1`, `oamd`), PPPoE 2nd-floor test, and raw vs. SQM speed tests remain deferred ([`docs/LIVE_FTTH_CHECKLIST.md`](docs/LIVE_FTTH_CHECKLIST.md)).
-8. **Phase 6 (Wi-Fi)** — [`wifi24-router`](docs/WIFI24_SETUP.md) includes the 2.4 GHz driver. The 5 GHz test build (CI `51741216956`) passed the VHT80 beacon test. Verify client association and throughput, then run both APs together before enabling the PCIe0 overlay and weekly releases for `dualband-router`.
+8. **Phase 6 (Wi-Fi)** — [`wifi24-router`](docs/WIFI24_SETUP.md) provides 2.4 GHz. Commit `f9a4bcd` wired `dualband-router` into PCIe0 overlay staging and weekly release builds. Both APs passed HT20 client checks. Next, [tune 40/80 MHz operation](docs/PHASE6_RTL8812FR_BRINGUP.md#next-steps), implement hardware ACK feedback and rate control, and measure both bands with `iperf3`.
 9. **Phase 7 (`weekly-release.yml` Dry-Run PASSED)** — Release editions (`wired-router`, `minimal-onu`) verified green in `workflow_dispatch` run `51683353432` (`prune-caches` green, `release` skipped, `22m42s`), [`docs/INSTALLATION.md`](docs/INSTALLATION.md) + rollback docs, [`docs/CI_BUILD_SPEED.md`](docs/CI_BUILD_SPEED.md), and `CONFIG_KERNEL_DEBUG_INFO*` disabled across GUI/Wi-Fi configs.
 10. **Deferred (Last Priority)** — VoIP (`siproxd`) and FXS (`IC12` MaxLinear `SLLU4` / `DUSLIC XS` / `rtkfxs`). No USB drivers (v4.1 has no populated USB connector).
 

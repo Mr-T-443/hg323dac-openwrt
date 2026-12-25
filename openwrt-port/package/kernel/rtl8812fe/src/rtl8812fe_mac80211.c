@@ -2025,6 +2025,14 @@ static void ampdu_tx_stop(struct r8812f_priv *p, const struct ieee80211_ampdu_pa
 	}
 }
 
+static void ampdu_tx_stop_cb(struct r8812f_priv *p, struct ieee80211_vif *vif,
+			     const struct ieee80211_ampdu_params *params)
+{
+	ampdu_tx_stop(p, params);
+	if (params->sta)
+		ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr, params->tid);
+}
+
 static int r8812f_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			       struct ieee80211_ampdu_params *params)
 {
@@ -2035,9 +2043,8 @@ static int r8812f_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 	case IEEE80211_AMPDU_RX_STOP:
 		return 0;
 	case IEEE80211_AMPDU_TX_START:
-		if (params->tid >= 8U || !params->sta)
-			return -EINVAL;
-		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
+		return (params->tid >= 8U || !params->sta) ?
+			-EINVAL : IEEE80211_AMPDU_TX_START_IMMEDIATE;
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
 		return ampdu_tx_op(p, params);
 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
@@ -2045,9 +2052,7 @@ static int r8812f_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vi
 		ampdu_tx_stop(p, params);
 		return 0;
 	case IEEE80211_AMPDU_TX_STOP_CONT:
-		ampdu_tx_stop(p, params);
-		if (params->sta)
-			ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr, params->tid);
+		ampdu_tx_stop_cb(p, vif, params);
 		return 0;
 	default:
 		return -EOPNOTSUPP;
@@ -2337,12 +2342,39 @@ static void r8812f_napi_fini(struct r8812f_priv *p)
 	}
 }
 
+static int r8812f_init_hal_and_txpage(struct r8812f_priv *p)
+{
+	struct rtl8812fe_txpage_cfg tcfg;
+	u32 q;
+
+	p->hal = (struct rtl8812fe_hal){
+		.ctx = p, .read8 = hal_r8, .write8 = hal_w8, .read16 = hal_r16,
+		.write16 = hal_w16, .read32 = hal_r32, .write32 = hal_w32, .udelay = hal_ud,
+	};
+	mutex_init(&p->conf_lock);
+	spin_lock_init(&p->himr_lock);
+	spin_lock_init(&p->bcn_lock);
+	for (q = 0; q < R8812F_NUM_TXQ; q++)
+		spin_lock_init(&p->txq[q].lock);
+	if (r8812f_napi_init(p))
+		return -ENOMEM;
+	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
+	pci_set_master(p->pdev);
+	p->master_set = true;
+	if (alloc_dma_rings(p))
+		return -ENOMEM;
+	tcfg = (struct rtl8812fe_txpage_cfg){
+		.ops = &r8812f_tp_ops, .ctx = p, .buf = p->bcn_buf,
+		.buf_cap = RTL8812FE_TXPAGE_MAX_FRAME, .dma_addr = (u32)p->bcn_buf_dma,
+		.timeout_us = 10000U,
+	};
+	return rtl8812fe_txpage_init(&p->txpage, &tcfg) == RTL8812FE_TXPAGE_OK ? 0 : -EINVAL;
+}
+
 static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct ieee80211_hw *hw;
 	struct r8812f_priv *p;
-	struct rtl8812fe_txpage_cfg tcfg;
-	u32 q;
 	int rc;
 
 	(void)id;
@@ -2370,34 +2402,9 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	p->pdev = pdev;
 	p->hw = hw;
 	p->mmio = pcim_iomap_table(pdev)[RTL8812FE_BAR];
-	p->hal = (struct rtl8812fe_hal){
-		.ctx = p, .read8 = hal_r8, .write8 = hal_w8, .read16 = hal_r16,
-		.write16 = hal_w16, .read32 = hal_r32, .write32 = hal_w32, .udelay = hal_ud,
-	};
-	mutex_init(&p->conf_lock);
-	spin_lock_init(&p->himr_lock);
-	spin_lock_init(&p->bcn_lock);
-	for (q = 0; q < R8812F_NUM_TXQ; q++)
-		spin_lock_init(&p->txq[q].lock);
-	rc = r8812f_napi_init(p);
-	if (rc)
-		goto err_free_hw;
-	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
-	pci_set_master(pdev);
-	p->master_set = true;
-
-	rc = alloc_dma_rings(p);
+	rc = r8812f_init_hal_and_txpage(p);
 	if (rc)
 		goto err_dma;
-	tcfg = (struct rtl8812fe_txpage_cfg){
-		.ops = &r8812f_tp_ops, .ctx = p, .buf = p->bcn_buf,
-		.buf_cap = RTL8812FE_TXPAGE_MAX_FRAME, .dma_addr = (u32)p->bcn_buf_dma,
-		.timeout_us = 10000U,
-	};
-	if (rtl8812fe_txpage_init(&p->txpage, &tcfg) != RTL8812FE_TXPAGE_OK) {
-		rc = -EINVAL;
-		goto err_dma;
-	}
 
 	r8812f_setup_wiphy(pdev, hw, p);
 	pci_set_drvdata(pdev, hw);
@@ -2412,7 +2419,6 @@ err_dma:
 	(void)fence_dma_master(p);
 	free_dma_rings(p);
 	r8812f_napi_fini(p);
-err_free_hw:
 	pci_set_drvdata(pdev, NULL);
 	ieee80211_free_hw(hw);
 err_dis:

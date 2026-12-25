@@ -123,6 +123,8 @@
 #define R_RXFLTMAP0			0x06a0U
 #define R_RXFLTMAP1			0x06a2U
 #define R_RXFLTMAP2			0x06a4U
+#define R_MACID1			0x0700U
+#define R_BSSID1			0x0708U
 #define R_RF_PI_A			0x1808U
 #define R_RF_PI_B			0x4108U
 #define R_RF_DIR_A			0x3c00U
@@ -154,6 +156,7 @@
 #define B_EN_BCN_FUNC			BIT(3)
 #define B_DIS_TSF_UDT			BIT(4)
 #define B_DIS_RX_BSSID_FIT		BIT(6)
+#define B_EN_BCN_PKT_REL		BIT(6) /* R_CCK_CHECK (0x0454) */
 #define B_RCR_ACCEPT_BASE		(BIT(14) | BIT(13) | BIT(11) | BIT(3) | BIT(2) | BIT(1))
 
 /* HALMAC 8812F FIFO layout (256 KiB TX / 24 KiB RX) */
@@ -173,11 +176,12 @@
 #define R8812F_RX_BUF_SZ		3072U
 #define R8812F_TXDESC_SZ		48U
 #define R8812F_MAX_BCN_LEN		512U
-#define R8812F_MAX_VIFS			1U
+#define R8812F_MAX_VIFS			2U
 #define R8812F_QSEL_BCN			0x10U
 #define R8812F_QSEL_HIGH		0x11U
 #define R8812F_QSEL_MGT			0x12U
 #define R8812F_RATE_6M			4U
+#define R8812F_RATE_MCS0		0x0cU
 #define R8812F_RATE_VHT1SS_MCS0		0x2cU
 #define R8812F_RATE_VHT2SS_MCS0		0x36U
 
@@ -213,6 +217,7 @@ struct r8812f_rx_ring {
 
 struct r8812f_vif {
 	struct ieee80211_vif *vif;
+	u8 port;
 	bool active;
 	bool bcn_en;
 	u8 bssid[ETH_ALEN];
@@ -247,9 +252,12 @@ struct r8812f_priv {
 	spinlock_t bcn_lock;
 	struct work_struct rx_work;
 	struct work_struct bcn_work;
+	struct r8812f_vif *vifs[R8812F_MAX_VIFS];
 	struct ieee80211_vif *bcn_vif;
 	bool bcn_enabled;
+	bool bcn_hw_init;
 	u16 bcn_int;
+	u16 bcn_space_hw;
 	u16 bcn_seq;
 	struct rtl8812fe_txbd *bcn_bd;
 	dma_addr_t bcn_bd_dma;
@@ -708,7 +716,8 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 	iowrite8(0x1fU, p->mmio + R_FWHW_TXQ_CTRL + 1U);
 	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) | B_TXQ_REAL_BCN,
 		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
-	iowrite32(ioread32(p->mmio + R_CCK_CHECK) | BIT(6), p->mmio + R_CCK_CHECK);
+	iowrite32(ioread32(p->mmio + R_CCK_CHECK) | B_EN_BCN_PKT_REL,
+		  p->mmio + R_CCK_CHECK);
 	iowrite32(0x00160000U, p->mmio + R_INT_MIG);
 	iowrite8(ioread8(p->mmio + R_PCIE_CTRL2) | BIT(6) | BIT(7), p->mmio + R_PCIE_CTRL2);
 
@@ -759,11 +768,26 @@ static void write_mac_addr(struct r8812f_priv *p, u16 reg, const u8 *addr)
 	iowrite16(addr[4] | ((u16)addr[5] << 8), p->mmio + reg + 4U);
 }
 
-static void set_msr(struct r8812f_priv *p, u8 mode)
+static void set_port_msr(struct r8812f_priv *p, u8 port, u8 mode)
 {
-	u8 cur = ioread8(p->mmio + R_MSR) & ~0x03U;
+	u8 shift = port ? 2U : 0U;
+	u8 mask = (u8)(0x03U << shift);
+	u8 cur = ioread8(p->mmio + R_MSR) & ~mask;
 
-	iowrite8(cur | (mode & 0x03U), p->mmio + R_MSR);
+	iowrite8(cur | (u8)((mode & 0x03U) << shift), p->mmio + R_MSR);
+}
+
+static void sync_tx_submitters(struct r8812f_priv *p)
+{
+	unsigned long flags;
+	u32 q;
+
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		spin_lock_irqsave(&p->txq[q].lock, flags);
+		spin_unlock_irqrestore(&p->txq[q].lock, flags);
+	}
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
 }
 
 static u32 calc_himr0(struct r8812f_priv *p)
@@ -787,6 +811,24 @@ static void refresh_himr0(struct r8812f_priv *p)
 	spin_unlock_irqrestore(&p->himr_lock, flags);
 }
 
+static bool tx_hw_idx_valid(const struct r8812f_tx_ring *ring, u16 raw_hw,
+			    u16 *out_idx)
+{
+	u16 hw_idx, pending, adv;
+
+	if (raw_hw == 0xffffU)
+		return false;
+	hw_idx = raw_hw & 0xfffU;
+	if (hw_idx >= R8812F_TX_RING_SZ)
+		return false;
+	pending = (u16)((ring->host_idx - ring->hw_idx) & (R8812F_TX_RING_SZ - 1U));
+	adv = (u16)((hw_idx - ring->hw_idx) & (R8812F_TX_RING_SZ - 1U));
+	if (adv > pending)
+		return false;
+	*out_idx = hw_idx;
+	return true;
+}
+
 static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 {
 	struct r8812f_tx_ring *ring = &p->txq[qid];
@@ -794,7 +836,11 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 	u16 hw_idx;
 
 	spin_lock_irqsave(&ring->lock, flags);
-	hw_idx = ioread16(p->mmio + ring->reg_idx + 2U) & (R8812F_TX_RING_SZ - 1U);
+	if (!READ_ONCE(p->started) ||
+	    !tx_hw_idx_valid(ring, ioread16(p->mmio + ring->reg_idx + 2U), &hw_idx)) {
+		spin_unlock_irqrestore(&ring->lock, flags);
+		return;
+	}
 	while (ring->hw_idx != hw_idx) {
 		u16 idx = ring->hw_idx;
 		struct sk_buff *skb = ring->skb[idx];
@@ -816,6 +862,36 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
+static bool rx_hw_idx_valid(u16 raw_hw, u16 *out_idx)
+{
+	u16 hw_idx = raw_hw & 0xfffU;
+
+	if (raw_hw == 0xffffU || hw_idx >= RTL8812FE_RX_RING_SIZE)
+		return false;
+	*out_idx = hw_idx;
+	return true;
+}
+
+static void deliver_rx_frame(struct r8812f_priv *p, const struct sk_buff *skb,
+			     const struct rtl8812fe_rx_completion *comp)
+{
+	struct sk_buff *nskb = dev_alloc_skb(comp->length);
+	struct ieee80211_rx_status *rxs;
+	u8 ch;
+
+	if (!nskb)
+		return;
+	rxs = IEEE80211_SKB_RXCB(nskb);
+	ch = READ_ONCE(p->cur_ch);
+	skb_put_data(nskb, skb->data + comp->offset, comp->length);
+	rxs->band = NL80211_BAND_5GHZ;
+	rxs->freq = ieee80211_channel_to_frequency(ch ? ch : 36U, NL80211_BAND_5GHZ);
+	rxs->rate_idx = 0;
+	rxs->signal = -60;
+	ieee80211_rx_irqsafe(p->hw, nskb);
+	p->rx_ok_cnt++;
+}
+
 static void drain_rx_ring(struct r8812f_priv *p)
 {
 	struct r8812f_rx_ring *rx = &p->rx;
@@ -823,35 +899,21 @@ static void drain_rx_ring(struct r8812f_priv *p)
 
 	while (budget-- && READ_ONCE(p->started)) {
 		u16 idx = rx->host_idx;
-		u16 hw_idx = ioread16(p->mmio + R_RXQ_RXBD_IDX + 2U) &
-			     (RTL8812FE_RX_RING_SIZE - 1U);
+		u16 hw_idx;
 		struct rtl8812fe_rx_completion comp = { 0 };
 		struct sk_buff *skb = rx->skb[idx];
 
-		if (idx == hw_idx || !skb)
+		if (!rx_hw_idx_valid(ioread16(p->mmio + R_RXQ_RXBD_IDX + 2U), &hw_idx) ||
+		    idx == hw_idx || !skb)
 			break;
 		dma_sync_single_for_cpu(&p->pdev->dev, rx->skb_dma[idx],
 					R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 		if (rtl8812fe_rx_parse((const u8 *)&rx->bd[idx], sizeof(rx->bd[idx]),
 				       skb->data, R8812F_RX_BUF_SZ, &comp) &&
-		    !comp.crc_error && !comp.icv_error && comp.length >= 10U) {
-			struct sk_buff *nskb = dev_alloc_skb(comp.length);
-
-			if (nskb) {
-				struct ieee80211_rx_status *rxs = IEEE80211_SKB_RXCB(nskb);
-
-				skb_put_data(nskb, skb->data + comp.offset, comp.length);
-				rxs->band = NL80211_BAND_5GHZ;
-				rxs->freq = ieee80211_channel_to_frequency(p->cur_ch,
-									   NL80211_BAND_5GHZ);
-				rxs->rate_idx = 0;
-				rxs->signal = -60;
-				ieee80211_rx_irqsafe(p->hw, nskb);
-				p->rx_ok_cnt++;
-			}
-		} else {
+		    !comp.crc_error && !comp.icv_error && comp.length >= 10U)
+			deliver_rx_frame(p, skb, &comp);
+		else
 			p->rx_err_cnt++;
-		}
 		dma_sync_single_for_device(&p->pdev->dev, rx->skb_dma[idx],
 					   R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 		rx->host_idx = (idx + 1U) & (RTL8812FE_RX_RING_SIZE - 1U);
@@ -875,22 +937,34 @@ static void r8812f_rx_work_fn(struct work_struct *work)
 static irqreturn_t r8812f_isr(int irq, void *dev_id)
 {
 	struct r8812f_priv *p = dev_id;
-	u32 hisr0;
+	unsigned long flags;
+	u32 hisr0, mask;
+	bool sched_bcn;
 
 	(void)irq;
-	if (!READ_ONCE(p->started))
+	spin_lock_irqsave(&p->himr_lock, flags);
+	mask = p->himr0;
+	if (!READ_ONCE(p->started) || !mask) {
+		spin_unlock_irqrestore(&p->himr_lock, flags);
 		return IRQ_NONE;
+	}
 	hisr0 = ioread32(p->mmio + R_HISR0);
-	if (!hisr0 || hisr0 == 0xffffffffU)
+	if (!hisr0 || hisr0 == 0xffffffffU || !(hisr0 & mask)) {
+		spin_unlock_irqrestore(&p->himr_lock, flags);
 		return IRQ_NONE;
+	}
 
+	hisr0 &= mask;
 	iowrite32(0U, p->mmio + R_HIMR0);
 	iowrite32(hisr0, p->mmio + R_HISR0);
 	if (hisr0 & B_TXBCN0OK)
 		p->bcn_ok_cnt++;
 	if (hisr0 & B_TXBCN0ERR)
 		p->bcn_err_cnt++;
-	if ((hisr0 & B_BCNDMAINT0) && READ_ONCE(p->bcn_enabled))
+	sched_bcn = !!(hisr0 & B_BCNDMAINT0) && READ_ONCE(p->bcn_enabled);
+	spin_unlock_irqrestore(&p->himr_lock, flags);
+
+	if (sched_bcn)
 		schedule_work(&p->bcn_work);
 	schedule_work(&p->rx_work);
 	return IRQ_HANDLED;
@@ -907,7 +981,54 @@ static u8 rate_from_txinfo(const struct ieee80211_tx_rate *r)
 		return (u8)((nss >= 2 ? R8812F_RATE_VHT2SS_MCS0 :
 			     R8812F_RATE_VHT1SS_MCS0) + min_t(u8, mcs, 9));
 	}
+	if (r->flags & IEEE80211_TX_RC_MCS)
+		return (u8)(R8812F_RATE_MCS0 + min_t(u8, (u8)r->idx, 15));
 	return (u8)(R8812F_RATE_6M + min_t(u8, (u8)r->idx, 7));
+}
+
+static void tx_select_queue(const struct sk_buff *skb, __le16 fc,
+			    u8 *qid, u8 *qsel)
+{
+	static const u8 ac_to_q[4] = { Q_VO, Q_VI, Q_BE, Q_BK };
+	static const u8 ac_to_qsel[4] = { 6U, 4U, 0U, 1U };
+	u8 ac;
+
+	if (ieee80211_is_mgmt(fc)) {
+		*qid = Q_MGNT;
+		*qsel = R8812F_QSEL_MGT;
+		return;
+	}
+	ac = min_t(u8, skb_get_queue_mapping(skb), 3);
+	*qid = ac_to_q[ac];
+	*qsel = ac_to_qsel[ac];
+}
+
+static bool tx_frame_valid(const struct r8812f_priv *p, struct sk_buff *skb)
+{
+	const struct ieee80211_hdr *hdr;
+
+	if (!READ_ONCE(p->started) || skb->len < 10U || skb->len > 4096U ||
+	    skb_linearize(skb))
+		return false;
+	hdr = (const struct ieee80211_hdr *)skb->data;
+	return skb->len >= ieee80211_hdrlen(hdr->frame_control);
+}
+
+static bool tx_build_bd(const struct r8812f_tx_ring *ring, u16 idx,
+			dma_addr_t dma, u32 len, struct rtl8812fe_txbd *bd)
+{
+	struct rtl8812fe_buffer bufs[2];
+	u32 psb;
+
+	bufs[0].address = (u32)(ring->desc_dma + (idx * sizeof(*ring->desc)));
+	bufs[0].length = R8812F_TXDESC_SZ;
+	bufs[1].address = (u32)dma;
+	bufs[1].length = len;
+	if (!rtl8812fe_txbd_pack(bd, bufs, 2))
+		return false;
+	psb = (u32)rtl8812fe_tx_pages(R8812F_TXDESC_SZ + len);
+	rtl8812fe_put32(bd->slot[0].control, R8812F_TXDESC_SZ | (psb << 16));
+	return true;
 }
 
 static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
@@ -918,47 +1039,31 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	struct ieee80211_hdr *hdr;
 	struct r8812f_tx_ring *ring;
 	struct rtl8812fe_txbd bd = { 0 };
-	struct rtl8812fe_buffer bufs[2];
 	struct rtl8812fe_txdesc *desc;
 	dma_addr_t dma;
 	unsigned long flags;
 	u8 qid, qsel, hw_rate;
 	u16 idx, next_idx;
-	u32 psb;
 
 	(void)ctrl;
-	if (!READ_ONCE(p->started) || skb->len < 10U || skb->len > 4096U ||
-	    skb_linearize(skb)) {
-		ieee80211_free_txskb(hw, skb);
-		return;
-	}
+	if (!tx_frame_valid(p, skb))
+		goto drop;
 	hdr = (struct ieee80211_hdr *)skb->data;
-	if (ieee80211_is_mgmt(hdr->frame_control)) {
-		qid = Q_MGNT;
-		qsel = R8812F_QSEL_MGT;
-	} else {
-		static const u8 ac_to_q[4] = { Q_VO, Q_VI, Q_BE, Q_BK };
-		u8 ac = min_t(u8, skb_get_queue_mapping(skb), 3);
-
-		qid = ac_to_q[ac];
-		qsel = (u8)((3 - ac) * 2);
-	}
+	tx_select_queue(skb, hdr->frame_control, &qid, &qsel);
 	ring = &p->txq[qid];
 	hw_rate = rate_from_txinfo(&info->control.rates[0]);
 
 	spin_lock_irqsave(&ring->lock, flags);
 	idx = ring->host_idx;
 	next_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
-	if (next_idx == ring->hw_idx || ring->skb[idx]) {
-		spin_unlock_irqrestore(&ring->lock, flags);
-		ieee80211_free_txskb(hw, skb);
-		return;
-	}
+	if (!READ_ONCE(p->started) || next_idx == ring->hw_idx || ring->skb[idx])
+		goto unlock_drop;
 	dma = dma_map_single(&p->pdev->dev, skb->data, skb->len, DMA_TO_DEVICE);
-	if (dma_mapping_error(&p->pdev->dev, dma)) {
-		spin_unlock_irqrestore(&ring->lock, flags);
-		ieee80211_free_txskb(hw, skb);
-		return;
+	if (dma_mapping_error(&p->pdev->dev, dma))
+		goto unlock_drop;
+	if (!tx_build_bd(ring, idx, dma, skb->len, &bd)) {
+		dma_unmap_single(&p->pdev->dev, dma, skb->len, DMA_TO_DEVICE);
+		goto unlock_drop;
 	}
 	desc = &ring->desc[idx];
 	memset(desc, 0, sizeof(*desc));
@@ -967,13 +1072,6 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	rtl8812fe_put32(desc->dw[1], (u32)qsel << 8);
 	rtl8812fe_put32(desc->dw[3], BIT(8) | BIT(10));
 	rtl8812fe_put32(desc->dw[4], hw_rate);
-	bufs[0].address = (u32)(ring->desc_dma + (idx * sizeof(*desc)));
-	bufs[0].length = R8812F_TXDESC_SZ;
-	bufs[1].address = (u32)dma;
-	bufs[1].length = skb->len;
-	psb = (u32)rtl8812fe_tx_pages(R8812F_TXDESC_SZ + skb->len);
-	(void)rtl8812fe_txbd_pack(&bd, bufs, 2);
-	rtl8812fe_put32(bd.slot[0].control, R8812F_TXDESC_SZ | (psb << 16));
 	ring->bd[idx] = bd;
 	ring->skb[idx] = skb;
 	ring->skb_dma[idx] = dma;
@@ -981,47 +1079,66 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	ring->host_idx = next_idx;
 	iowrite16(next_idx, p->mmio + ring->reg_idx);
 	spin_unlock_irqrestore(&ring->lock, flags);
+	return;
+
+unlock_drop:
+	spin_unlock_irqrestore(&ring->lock, flags);
+drop:
+	ieee80211_free_txskb(hw, skb);
 }
 
-static void r8812f_bcn_work_fn(struct work_struct *work)
+static void bcn_program_hw(struct r8812f_priv *p)
 {
-	struct r8812f_priv *p = container_of(work, struct r8812f_priv, bcn_work);
-	struct ieee80211_vif *vif;
-	struct sk_buff *skb;
-	struct rtl8812fe_txbd bd = { 0 };
-	struct rtl8812fe_buffer bufs[2];
-	unsigned long flags;
-	u32 flen, psb, wc;
-	u16 rn;
+	u32 cck = ioread32(p->mmio + R_CCK_CHECK);
+	u16 bi = p->bcn_int ? p->bcn_int : 100U;
 
-	if (!READ_ONCE(p->started) || !READ_ONCE(p->bcn_enabled))
-		return;
-	vif = READ_ONCE(p->bcn_vif);
-	if (!vif)
-		return;
-	skb = ieee80211_beacon_get(p->hw, vif, 0);
-	if (!skb || skb->len > R8812F_MAX_BCN_LEN - R8812F_TXDESC_SZ) {
-		dev_kfree_skb_any(skb);
+	if (!(cck & B_EN_BCN_PKT_REL))
+		iowrite32(cck | B_EN_BCN_PKT_REL, p->mmio + R_CCK_CHECK);
+	if (p->bcn_hw_init) {
+		if (bi != p->bcn_space_hw) {
+			iowrite16(bi, p->mmio + R_MBSSID_BCN_SPACE);
+			p->bcn_space_hw = bi;
+		}
 		return;
 	}
-	flen = skb->len;
-	spin_lock_irqsave(&p->bcn_lock, flags);
+	iowrite16(bi, p->mmio + R_MBSSID_BCN_SPACE);
+	p->bcn_space_hw = bi;
+	iowrite32(0x00006404U, p->mmio + R_TBTT_PROHIBIT);
+	iowrite8(0x04U, p->mmio + R_DRVERLYINT);
+	iowrite8(0x02U, p->mmio + R_BCNDMATIM);
+	iowrite16(0x003cU, p->mmio + R_ATIMWND);
+	iowrite8(0xffU, p->mmio + R_BCN_MAX_ERR);
+	iowrite16(0x3213U, p->mmio + R_BCNTCFG);
+	iowrite8(0x10U, p->mmio + R_BCN_CTRL_CLINT0);
+	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
+	iowrite8(B_EN_BCN_FUNC | B_EN_TXBCN_RPT_P0 | B_DIS_RX_BSSID_FIT,
+		 p->mmio + R_BCN_CTRL);
+	p->bcn_hw_init = true;
+}
+
+static bool bcn_download_pkt(struct r8812f_priv *p, const u8 *data, u32 flen)
+{
+	struct rtl8812fe_txbd bd = { 0 };
+	struct rtl8812fe_buffer bufs[2];
+	u32 psb, wc;
+	u16 rn;
+
+	bufs[0].address = (u32)p->bcn_buf_dma;
+	bufs[0].length = R8812F_TXDESC_SZ;
+	bufs[1].address = (u32)(p->bcn_buf_dma + R8812F_TXDESC_SZ);
+	bufs[1].length = flen;
+	if (!rtl8812fe_txbd_pack(&bd, bufs, 2))
+		return false;
 	memset(p->bcn_buf, 0, R8812F_TXDESC_SZ);
 	rtl8812fe_put32(p->bcn_buf + 0, flen | (R8812F_TXDESC_SZ << 16) | BIT(24));
 	rtl8812fe_put32(p->bcn_buf + 4, R8812F_QSEL_BCN << 8);
 	rtl8812fe_put32(p->bcn_buf + 12, BIT(8) | BIT(10));
 	rtl8812fe_put32(p->bcn_buf + 16, R8812F_RATE_6M);
 	rtl8812fe_put32(p->bcn_buf + 36, (u32)(p->bcn_seq++ & 0xfffU) << 12);
-	memcpy(p->bcn_buf + R8812F_TXDESC_SZ, skb->data, flen);
-	dev_kfree_skb_any(skb);
+	memcpy(p->bcn_buf + R8812F_TXDESC_SZ, data, flen);
 	dma_wmb();
 
-	bufs[0].address = (u32)p->bcn_buf_dma;
-	bufs[0].length = R8812F_TXDESC_SZ;
-	bufs[1].address = (u32)(p->bcn_buf_dma + R8812F_TXDESC_SZ);
-	bufs[1].length = flen;
 	psb = (u32)rtl8812fe_tx_pages(R8812F_TXDESC_SZ + flen);
-	(void)rtl8812fe_txbd_pack(&bd, bufs, 2);
 	rtl8812fe_put32(bd.slot[0].control, R8812F_TXDESC_SZ | (psb << 16) | RTL8812FE_BCN_OWN);
 	*p->bcn_bd = bd;
 	dma_wmb();
@@ -1041,18 +1158,55 @@ static void r8812f_bcn_work_fn(struct work_struct *work)
 		udelay(10);
 	}
 	iowrite8(ioread8(p->mmio + R_CR + 1U) & ~B_ENSWBCN, p->mmio + R_CR + 1U);
-	iowrite16(p->bcn_int ? p->bcn_int : 100U, p->mmio + R_MBSSID_BCN_SPACE);
-	iowrite32(0x00006404U, p->mmio + R_TBTT_PROHIBIT);
-	iowrite8(0x04U, p->mmio + R_DRVERLYINT);
-	iowrite8(0x02U, p->mmio + R_BCNDMATIM);
-	iowrite16(0x003cU, p->mmio + R_ATIMWND);
-	iowrite8(0xffU, p->mmio + R_BCN_MAX_ERR);
-	iowrite16(0x3213U, p->mmio + R_BCNTCFG);
-	iowrite8(0x10U, p->mmio + R_BCN_CTRL_CLINT0);
-	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
-	iowrite8(B_EN_BCN_FUNC | B_EN_TXBCN_RPT_P0 | B_DIS_RX_BSSID_FIT,
-		 p->mmio + R_BCN_CTRL);
+	if (wc >= 200U) {
+		p->bcn_err_cnt++;
+		dev_warn_ratelimited(&p->pdev->dev, "BCNQ doorbell timeout\n");
+		return false;
+	}
+	return true;
+}
+
+static bool bcn_ready(const struct r8812f_priv *p, const struct ieee80211_vif *vif)
+{
+	return READ_ONCE(p->started) && READ_ONCE(p->bcn_enabled) &&
+	       vif && p->bcn_vif == vif;
+}
+
+static bool bcn_skb_valid(struct sk_buff *skb)
+{
+	return skb->len >= 24U &&
+	       skb->len <= R8812F_MAX_BCN_LEN - R8812F_TXDESC_SZ &&
+	       !skb_linearize(skb);
+}
+
+static void r8812f_bcn_work_fn(struct work_struct *work)
+{
+	struct r8812f_priv *p = container_of(work, struct r8812f_priv, bcn_work);
+	struct ieee80211_vif *vif;
+	struct sk_buff *skb;
+	unsigned long flags;
+
+	/* Serialize with remove_interface(); stop() unlocks conf_lock before cancel. */
+	mutex_lock(&p->conf_lock);
+	vif = p->bcn_vif;
+	if (!bcn_ready(p, vif))
+		goto out_unlock;
+	skb = ieee80211_beacon_get(p->hw, vif, 0);
+	if (!skb)
+		goto out_unlock;
+	if (!bcn_skb_valid(skb)) {
+		dev_kfree_skb_any(skb);
+		goto out_unlock;
+	}
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	if (bcn_ready(p, vif) && !(ioread8(p->mmio + R_BCNQ_DB) & B_BCNQ_DB) &&
+	    bcn_download_pkt(p, skb->data, skb->len))
+		bcn_program_hw(p);
 	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	dev_kfree_skb_any(skb);
+out_unlock:
+	mutex_unlock(&p->conf_lock);
 }
 
 static int load_fw_and_cal(struct r8812f_priv *p)
@@ -1062,7 +1216,8 @@ static int load_fw_and_cal(struct r8812f_priv *p)
 	enum rtl8812fe_result res;
 	int rc = 0;
 
-	if (!request_firmware(&cal_fw, RTL8812FE_CAL_NAME, &p->pdev->dev)) {
+	if (!p->cal_loaded &&
+	    !request_firmware(&cal_fw, RTL8812FE_CAL_NAME, &p->pdev->dev)) {
 		if (cal_fw->size == sizeof(p->cal) &&
 		    rtl8812fe_cal_valid((const struct rtl8812fe_cal *)cal_fw->data,
 					cal_fw->size)) {
@@ -1098,32 +1253,65 @@ static int load_fw_and_cal(struct r8812f_priv *p)
 	return 0;
 }
 
+static void free_tx_ring_skbs(struct r8812f_priv *p);
+
+static bool fence_dma_master(struct r8812f_priv *p)
+{
+	if (p->master_set) {
+		pci_clear_master(p->pdev);
+		p->master_set = false;
+	}
+	return pci_wait_for_pending_transaction(p->pdev);
+}
+
 static int r8812f_start(struct ieee80211_hw *hw)
 {
 	struct r8812f_priv *p = hw->priv;
+	unsigned long flags;
+	u8 ch;
 	int rc;
 
 	mutex_lock(&p->conf_lock);
+	if (READ_ONCE(p->started)) {
+		rc = 0;
+		goto out;
+	}
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	WRITE_ONCE(p->bcn_enabled, false);
+	p->bcn_vif = NULL;
+	p->bcn_hw_init = false;
+	p->bcn_space_hw = 0;
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	if (!p->master_set) {
+		pci_set_master(p->pdev);
+		p->master_set = true;
+	}
 	rc = load_fw_and_cal(p);
 	if (rc)
-		goto out;
+		goto err_master;
 	load_bb_rf_tables(p);
 	init_llt_and_mac(p);
 	program_rings_hw(p);
 	write_mac_addr(p, R_MACID, p->mac_addr);
-	set_ch_bw(p, 36, 0, NL80211_CHAN_WIDTH_20);
+	ch = p->cur_ch ? p->cur_ch : 36U;
+	set_ch_bw(p, ch, p->cur_ch ? p->cur_pri : 0U,
+		  p->cur_ch ? p->cur_bw : NL80211_CHAN_WIDTH_20);
 
-	WRITE_ONCE(p->started, true);
+	iowrite32(0U, p->mmio + R_HIMR0);
+	iowrite32(0U, p->mmio + R_HIMR1);
 	if (!p->irq_registered) {
 		rc = request_irq(p->pdev->irq, r8812f_isr, IRQF_SHARED, DRV_NAME, p);
-		if (rc) {
-			WRITE_ONCE(p->started, false);
-			goto out;
-		}
+		if (rc)
+			goto err_master;
 		p->irq_registered = true;
 	}
+	WRITE_ONCE(p->started, true);
 	refresh_himr0(p);
-	pci_info(p->pdev, "started 5GHz CH36 (cal=%u irq=%d)\n", p->cal_loaded, p->pdev->irq);
+	pci_info(p->pdev, "started 5GHz CH%u (cal=%u irq=%d)\n", ch, p->cal_loaded, p->pdev->irq);
+	goto out;
+
+err_master:
+	(void)fence_dma_master(p);
 out:
 	mutex_unlock(&p->conf_lock);
 	return rc;
@@ -1132,55 +1320,137 @@ out:
 static void r8812f_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct r8812f_priv *p = hw->priv;
+	unsigned long flags;
 
 	(void)suspend;
 	mutex_lock(&p->conf_lock);
+	if (!READ_ONCE(p->started)) {
+		mutex_unlock(&p->conf_lock);
+		return;
+	}
+	spin_lock_irqsave(&p->himr_lock, flags);
 	WRITE_ONCE(p->started, false);
-	WRITE_ONCE(p->bcn_enabled, false);
+	p->himr0 = 0;
 	iowrite32(0U, p->mmio + R_HIMR0);
+	iowrite32(0U, p->mmio + R_HIMR1);
+	(void)ioread32(p->mmio + R_HIMR0);
+	spin_unlock_irqrestore(&p->himr_lock, flags);
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	WRITE_ONCE(p->bcn_enabled, false);
+	p->bcn_vif = NULL;
+	p->bcn_hw_init = false;
+	p->bcn_space_hw = 0;
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+
 	iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
 	iowrite8(0xffU, p->mmio + R_TXPAUSE);
 	iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+	sync_tx_submitters(p);
+	if (p->irq_registered) {
+		free_irq(p->pdev->irq, p);
+		p->irq_registered = false;
+	}
+	mutex_unlock(&p->conf_lock);
+
+	/* Cancel after free_irq() and outside conf_lock to avoid bcn_work deadlock. */
 	cancel_work_sync(&p->rx_work);
 	cancel_work_sync(&p->bcn_work);
+
+	mutex_lock(&p->conf_lock);
+	if (fence_dma_master(p))
+		free_tx_ring_skbs(p);
+	else
+		pci_err(p->pdev, "DMA fence failed during stop; retaining TX SKBs\n");
 	pci_info(p->pdev, "stopped (rx_ok=%lu rx_err=%lu tx_ok=%lu bcn_ok=%lu bcn_err=%lu)\n",
 		 p->rx_ok_cnt, p->rx_err_cnt, p->tx_ok_cnt, p->bcn_ok_cnt, p->bcn_err_cnt);
 	mutex_unlock(&p->conf_lock);
+}
+
+static void stop_beacon_locked(struct r8812f_priv *p, struct ieee80211_vif *vif)
+{
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+	unsigned long flags;
+	bool detached = false;
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	rvif->bcn_en = false;
+	if (p->bcn_vif == vif) {
+		WRITE_ONCE(p->bcn_enabled, false);
+		p->bcn_vif = NULL;
+		p->bcn_hw_init = false;
+		p->bcn_space_hw = 0;
+		detached = true;
+	}
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	if (detached && READ_ONCE(p->started)) {
+		iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
+		iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+		refresh_himr0(p);
+	}
 }
 
 static int r8812f_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct r8812f_priv *p = hw->priv;
 	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+	u8 port;
+	int rc = 0;
+
+	if (vif->type == NL80211_IFTYPE_AP)
+		port = 0U;
+	else if (vif->type == NL80211_IFTYPE_STATION)
+		port = 1U;
+	else
+		return -EOPNOTSUPP;
 
 	mutex_lock(&p->conf_lock);
+	if (!READ_ONCE(p->started)) {
+		rc = -ENODEV;
+		goto out;
+	}
+	if (p->vifs[port]) {
+		rc = -ENOSPC;
+		goto out;
+	}
+	memset(rvif, 0, sizeof(*rvif));
 	rvif->vif = vif;
+	rvif->port = port;
 	rvif->active = true;
-	rvif->bcn_en = false;
-	write_mac_addr(p, R_MACID, vif->addr);
-	if (vif->type == NL80211_IFTYPE_AP)
-		set_msr(p, 3U);
-	else if (vif->type == NL80211_IFTYPE_STATION)
-		set_msr(p, 2U);
+	p->vifs[port] = rvif;
+	write_mac_addr(p, port == 0U ? R_MACID : R_MACID1, vif->addr);
+	if (port == 0U) {
+		write_mac_addr(p, R_BSSID, vif->addr);
+		set_port_msr(p, 0U, 3U);
+	} else {
+		set_port_msr(p, 1U, 0U);
+	}
+out:
 	mutex_unlock(&p->conf_lock);
-	return 0;
+	return rc;
 }
 
 static void r8812f_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
+	static const u8 zero_mac[ETH_ALEN] = { 0 };
 	struct r8812f_priv *p = hw->priv;
 	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+	u8 port = rvif->port;
 
 	mutex_lock(&p->conf_lock);
-	if (p->bcn_vif == vif) {
-		WRITE_ONCE(p->bcn_enabled, false);
-		p->bcn_vif = NULL;
-		iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
-		iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+	if (p->bcn_vif == vif)
+		stop_beacon_locked(p, vif);
+	if (port < R8812F_MAX_VIFS && p->vifs[port] == rvif) {
+		p->vifs[port] = NULL;
+		if (READ_ONCE(p->started)) {
+			set_port_msr(p, port, 0U);
+			write_mac_addr(p, port == 0U ? R_MACID : R_MACID1, zero_mac);
+			write_mac_addr(p, port == 0U ? R_BSSID : R_BSSID1, zero_mac);
+		}
 	}
+	rvif->bcn_en = false;
 	rvif->active = false;
 	rvif->vif = NULL;
-	set_msr(p, 0U);
 	mutex_unlock(&p->conf_lock);
 }
 
@@ -1218,33 +1488,65 @@ static int r8812f_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	return 0;
 }
 
+static void start_beacon_locked(struct r8812f_priv *p, struct ieee80211_vif *vif)
+{
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	if (p->bcn_vif != vif)
+		p->bcn_hw_init = false;
+	rvif->bcn_en = true;
+	p->bcn_vif = vif;
+	WRITE_ONCE(p->bcn_enabled, true);
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	refresh_himr0(p);
+	schedule_work(&p->bcn_work);
+}
+
+static bool vif_attached(const struct r8812f_priv *p, const struct r8812f_vif *rvif)
+{
+	return READ_ONCE(p->started) && rvif->port < R8812F_MAX_VIFS &&
+	       p->vifs[rvif->port] == rvif;
+}
+
+static void bss_update_beacon(struct r8812f_priv *p, struct ieee80211_vif *vif,
+			      const struct ieee80211_bss_conf *info, u64 changed)
+{
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
+
+	if (vif->type != NL80211_IFTYPE_AP || rvif->port != 0U || p->vifs[0] != rvif)
+		return;
+	if (changed & BSS_CHANGED_BEACON_INT)
+		p->bcn_int = clamp_t(u16, info->beacon_int ? info->beacon_int : 100U, 20U, 1000U);
+	if (changed & BSS_CHANGED_BEACON_ENABLED) {
+		if (info->enable_beacon)
+			start_beacon_locked(p, vif);
+		else
+			stop_beacon_locked(p, vif);
+	} else if ((changed & BSS_CHANGED_BEACON) && bcn_ready(p, vif)) {
+		schedule_work(&p->bcn_work);
+	}
+}
+
 static void r8812f_bss_info_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				    struct ieee80211_bss_conf *info, u64 changed)
 {
 	struct r8812f_priv *p = hw->priv;
+	struct r8812f_vif *rvif = (struct r8812f_vif *)vif->drv_priv;
 
 	mutex_lock(&p->conf_lock);
-	if (changed & BSS_CHANGED_BSSID && info->bssid)
-		write_mac_addr(p, R_BSSID, info->bssid);
-	if (changed & BSS_CHANGED_BEACON_INT)
-		p->bcn_int = clamp_t(u16, info->beacon_int ? info->beacon_int : 100U, 20U, 1000U);
-	if (changed & BSS_CHANGED_BEACON_ENABLED) {
-		if (info->enable_beacon) {
-			p->bcn_vif = vif;
-			WRITE_ONCE(p->bcn_enabled, true);
-			refresh_himr0(p);
-			schedule_work(&p->bcn_work);
-		} else if (p->bcn_vif == vif) {
-			WRITE_ONCE(p->bcn_enabled, false);
-			p->bcn_vif = NULL;
-			iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ,
-				  p->mmio + R_PCIE_CTRL);
-			iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
-			refresh_himr0(p);
-		}
-	} else if ((changed & BSS_CHANGED_BEACON) && READ_ONCE(p->bcn_enabled)) {
-		schedule_work(&p->bcn_work);
+	if (!vif_attached(p, rvif)) {
+		mutex_unlock(&p->conf_lock);
+		return;
 	}
+	if ((changed & BSS_CHANGED_BSSID) && info->bssid)
+		write_mac_addr(p, rvif->port == 0U ? R_BSSID : R_BSSID1, info->bssid);
+	if ((changed & BSS_CHANGED_ASSOC) && vif->type == NL80211_IFTYPE_STATION)
+		set_port_msr(p, rvif->port, vif->cfg.assoc ? 2U : 0U);
+	if (changed & (BSS_CHANGED_BEACON_INT | BSS_CHANGED_BEACON_ENABLED |
+		       BSS_CHANGED_BEACON))
+		bss_update_beacon(p, vif, info, changed);
 	mutex_unlock(&p->conf_lock);
 }
 
@@ -1259,9 +1561,11 @@ static void r8812f_configure_filter(struct ieee80211_hw *hw, unsigned int change
 	*total &= (FIF_ALLMULTI | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC | FIF_PROBE_REQ);
 	if (*total & FIF_OTHER_BSS)
 		rcr |= BIT(0);
+	mutex_lock(&p->conf_lock);
 	p->rcr = rcr;
 	if (READ_ONCE(p->started))
 		iowrite32(rcr, p->mmio + R_RCR);
+	mutex_unlock(&p->conf_lock);
 }
 
 static int r8812f_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -1305,8 +1609,14 @@ static u64 r8812f_get_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	u32 lo, hi;
 
 	(void)vif;
-	lo = ioread32(p->mmio + R_TSFTR);
+	if (!READ_ONCE(p->started))
+		return 0;
 	hi = ioread32(p->mmio + R_TSFTR + 4U);
+	lo = ioread32(p->mmio + R_TSFTR);
+	if (hi != ioread32(p->mmio + R_TSFTR + 4U)) {
+		hi = ioread32(p->mmio + R_TSFTR + 4U);
+		lo = ioread32(p->mmio + R_TSFTR);
+	}
 	return ((u64)hi << 32) | lo;
 }
 
@@ -1315,6 +1625,8 @@ static void r8812f_set_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u
 	struct r8812f_priv *p = hw->priv;
 
 	(void)vif;
+	if (!READ_ONCE(p->started))
+		return;
 	iowrite32((u32)tsf, p->mmio + R_TSFTR);
 	iowrite32((u32)(tsf >> 32), p->mmio + R_TSFTR + 4U);
 }
@@ -1324,6 +1636,8 @@ static void r8812f_reset_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	struct r8812f_priv *p = hw->priv;
 
 	(void)vif;
+	if (!READ_ONCE(p->started))
+		return;
 	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
 }
 
@@ -1381,7 +1695,6 @@ static int alloc_dma_rings(struct r8812f_priv *p)
 	for (q = 0; q < R8812F_NUM_TXQ; q++) {
 		struct r8812f_tx_ring *ring = &p->txq[q];
 
-		spin_lock_init(&ring->lock);
 		ring->reg_idx = txq_idx[q];
 		ring->bd = dma_alloc_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->bd),
 					      &ring->bd_dma, GFP_KERNEL);
@@ -1393,28 +1706,50 @@ static int alloc_dma_rings(struct r8812f_priv *p)
 	return 0;
 }
 
-static void free_tx_rings(struct r8812f_priv *p)
+static void free_tx_ring_skbs(struct r8812f_priv *p)
 {
 	struct device *dev = &p->pdev->dev;
 	u32 q, i;
 
 	for (q = 0; q < R8812F_NUM_TXQ; q++) {
 		struct r8812f_tx_ring *ring = &p->txq[q];
+		unsigned long flags;
 
+		spin_lock_irqsave(&ring->lock, flags);
 		for (i = 0; i < R8812F_TX_RING_SZ; i++) {
 			if (!ring->skb[i])
 				continue;
 			dma_unmap_single(dev, ring->skb_dma[i],
 					 ring->skb[i]->len, DMA_TO_DEVICE);
-			dev_kfree_skb_any(ring->skb[i]);
+			ieee80211_free_txskb(p->hw, ring->skb[i]);
 			ring->skb[i] = NULL;
+			ring->skb_dma[i] = 0;
 		}
-		if (ring->desc)
+		ring->host_idx = 0;
+		ring->hw_idx = 0;
+		spin_unlock_irqrestore(&ring->lock, flags);
+	}
+}
+
+static void free_tx_rings(struct r8812f_priv *p)
+{
+	struct device *dev = &p->pdev->dev;
+	u32 q;
+
+	free_tx_ring_skbs(p);
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		struct r8812f_tx_ring *ring = &p->txq[q];
+
+		if (ring->desc) {
 			dma_free_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->desc),
 					  ring->desc, ring->desc_dma);
-		if (ring->bd)
+			ring->desc = NULL;
+		}
+		if (ring->bd) {
 			dma_free_coherent(dev, R8812F_TX_RING_SZ * sizeof(*ring->bd),
 					  ring->bd, ring->bd_dma);
+			ring->bd = NULL;
+		}
 	}
 }
 
@@ -1431,15 +1766,22 @@ static void free_dma_rings(struct r8812f_priv *p)
 				 R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 		dev_kfree_skb_any(p->rx.skb[i]);
 		p->rx.skb[i] = NULL;
+		p->rx.skb_dma[i] = 0;
 	}
-	if (p->rx.bd)
+	if (p->rx.bd) {
 		dma_free_coherent(dev, RTL8812FE_RX_RING_SIZE * sizeof(*p->rx.bd),
 				  p->rx.bd, p->rx.bd_dma);
-	if (p->bcn_buf)
+		p->rx.bd = NULL;
+	}
+	if (p->bcn_buf) {
 		dma_free_coherent(dev, RTL8812FE_TXPAGE_MAX_FRAME,
 				  p->bcn_buf, p->bcn_buf_dma);
-	if (p->bcn_bd)
+		p->bcn_buf = NULL;
+	}
+	if (p->bcn_bd) {
 		dma_free_coherent(dev, sizeof(*p->bcn_bd), p->bcn_bd, p->bcn_bd_dma);
+		p->bcn_bd = NULL;
+	}
 }
 
 static void init_band_5g(struct r8812f_priv *p)
@@ -1499,6 +1841,7 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	struct ieee80211_hw *hw;
 	struct r8812f_priv *p;
 	struct rtl8812fe_txpage_cfg tcfg;
+	u32 q;
 	int rc;
 
 	(void)id;
@@ -1533,6 +1876,8 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mutex_init(&p->conf_lock);
 	spin_lock_init(&p->himr_lock);
 	spin_lock_init(&p->bcn_lock);
+	for (q = 0; q < R8812F_NUM_TXQ; q++)
+		spin_lock_init(&p->txq[q].lock);
 	INIT_WORK(&p->rx_work, r8812f_rx_work_fn);
 	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
 	pci_set_master(pdev);
@@ -1560,9 +1905,8 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	return 0;
 
 err_dma:
+	(void)fence_dma_master(p);
 	free_dma_rings(p);
-	if (p->master_set)
-		pci_clear_master(pdev);
 	pci_set_drvdata(pdev, NULL);
 	ieee80211_free_hw(hw);
 err_dis:
@@ -1574,18 +1918,31 @@ static void r8812f_remove(struct pci_dev *pdev)
 {
 	struct ieee80211_hw *hw = pci_get_drvdata(pdev);
 	struct r8812f_priv *p;
+	unsigned long flags;
 
 	if (!hw)
 		return;
 	p = hw->priv;
 	ieee80211_unregister_hw(hw);
+	spin_lock_irqsave(&p->himr_lock, flags);
+	WRITE_ONCE(p->started, false);
+	p->himr0 = 0;
+	spin_unlock_irqrestore(&p->himr_lock, flags);
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	WRITE_ONCE(p->bcn_enabled, false);
+	p->bcn_vif = NULL;
+	p->bcn_hw_init = false;
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
 	if (p->irq_registered) {
 		free_irq(pdev->irq, p);
 		p->irq_registered = false;
 	}
-	free_dma_rings(p);
-	if (p->master_set)
-		pci_clear_master(pdev);
+	cancel_work_sync(&p->rx_work);
+	cancel_work_sync(&p->bcn_work);
+	if (fence_dma_master(p))
+		free_dma_rings(p);
+	else
+		pci_err(pdev, "DMA fence failed during remove; retaining DMA rings\n");
 	pci_set_drvdata(pdev, NULL);
 	ieee80211_free_hw(hw);
 	pci_disable_device(pdev);

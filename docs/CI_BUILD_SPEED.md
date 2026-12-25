@@ -2,7 +2,46 @@
 
 Reference notes for OpenWrt (`realtek/rtl960x`, pinned snapshot `b4e9ce138397`) GitHub Actions builds defined in [`.github/workflows/build-initramfs.yml`](../.github/workflows/build-initramfs.yml) and [`.github/workflows/weekly-release.yml`](../.github/workflows/weekly-release.yml).
 
-## 1. Measured CI Baseline — Run `51678399506`
+## 1. Measured CI baseline
+
+### [Run `51698687333`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51698687333) — `15m42s`
+
+On 2026-12-25, `main` at `b905f6c` built `hg323dac-wifi5-test.config` with four threads. The run lasted **15m42s** (01:03:55–01:19:37 UTC). The build job started 37s into the run and took **15m05s**, including **758s (12m38s)** for `make -j4`. The earlier run below used a different config, so the difference cannot be attributed to a cache change alone.
+
+The Actions step timestamps give **50s** for the four restores. Archive sizes come from the transfer logs. The last column shows post-build `du -sh` readings.
+
+| Cache | Restore time | Restored bytes | Saved bytes | Disk usage under `openwrt/` |
+|---|---:|---:|---:|---|
+| `hg323-dl-v3` | 9s | 1,407,889,782 | skipped | `dl` 1.5G |
+| `hg323-feeds-v2` | 2s | 57,210,599 | skipped | `feeds/packages` 100M (LuCI unreported) |
+| `hg323-tc-v1` | 36s | 1,388,960,608 | skipped | `staging_dir/host` 1.2G, `hostpkg` 83M, `toolchain-*` 312M, `build_dir/host` 3.8G, `build_dir/hostpkg` 698M |
+| `hg323-ccache-v1` | 3s | 414,620,217 | 414,607,656 | `.ccache` 500M |
+
+Downloads, feeds and toolchain matched their exact keys. Despite `ccache hit=false`, the restore prefix matched `51696539337-1`. The workflow saved a new archive under the `51698687333-1` suffix in 4s. After pruning, GitHub reported 10 caches totaling 6,281,355,132 bytes.
+
+| Other steps | Duration |
+|---|---:|
+| Checkout / install dependencies / fetch source | 1s / 19s / 3s |
+| Apply port and generate config / download sources | 56s / 6s |
+| Build firmware | 758s |
+| Report cache stats / verify image / upload artifacts | 2s / 0s / 1s |
+| Prune caches / post-checkout cleanup | 2s / 1s |
+
+Within the build, consecutive `make[2]` log markers put `target/compile` at about 48s, `package/compile` at 669s and the two install phases at 37s combined. Package compilation dominated the build.
+
+**Reported `ccache -s` counters** may include earlier runs because CI restores the directory without zeroing the counters.
+
+| Metric | Count | Share |
+|---|---:|---:|
+| Cacheable calls | 158,250 / 193,963 | 81.59% |
+| Hits | 135,736 / 158,250 | 85.77% |
+| Direct hits | 132,651 / 135,736 | 97.73% |
+| Preprocessed hits | 3,085 / 135,736 | 2.27% |
+| Misses | 22,514 / 158,250 | 14.23% |
+| Uncacheable calls | 35,713 / 193,963 | 18.41% |
+| Local storage | 0.5 / 5.0 GB | 10.36% |
+
+### Earlier run `51678399506`
 
 Observed on `workflow_dispatch` (`feat/p6-wifi-8192fr`, `ubuntu-latest` 4 vCPUs, `CONFIG_FILE=hg323dac-wifi24-test.config`, `2026-12-24T22:28:17Z`–`22:45:28Z`):
 
@@ -55,18 +94,17 @@ Both workflows now key `openwrt/dl` on **`hg323-dl-v3-${{ env.OPENWRT_COMMIT }}`
 
 `hg323-tc-v1-${{ env.OPENWRT_COMMIT }}` caches `openwrt/staging_dir/host`, `openwrt/staging_dir/hostpkg`, `openwrt/staging_dir/toolchain-*`, `openwrt/build_dir/host`, and `openwrt/build_dir/hostpkg`.
 
-**Decision: keep both `build_dir/host` and `build_dir/hostpkg` for now.**
+**Keep both `build_dir/host` and `build_dir/hostpkg` in `hg323-tc-v1`.** In run `51698687333`, [`scripts/apply-port.sh`](../scripts/apply-port.sh) detected the cached tools and aligned source mtimes. The log went straight to `target/compile` without a top-level tools or toolchain rebuild.
 
-- In OpenWrt, [`scripts/apply-port.sh`](../scripts/apply-port.sh) aligns `tools/` and `toolchain/` mtimes to `2020-01-01` when `staging_dir/host/stamp` and `staging_dir/toolchain-*/stamp/.*` exist, allowing top-level `tools/compile` and `toolchain/compile` to short-circuit (confirmed in run `51678399506`, which went straight to `target/compile`).
-- However, individual host-tool and `hostpkg` build stamps (`.prepared*`, `.configured*`, `.built`) live inside `build_dir/host/*` and `build_dir/hostpkg/*`. If a config change or package Makefile dependency triggers a host-package stamp check, missing those directories can cause unexpected host rebuilds and add `10+` minutes of compile time.
-- Without running a full OpenWrt CI matrix to prove zero stamp regressions, dropping them is not clearly safe. The whole `hg323-tc-v1` archive currently restores in `39s` (`~1.29 GiB` compressed), so the upside is modest compared to the rebuild risk.
-- `build-initramfs.yml` now includes `openwrt/staging_dir/hostpkg`, `openwrt/build_dir/host`, and `openwrt/build_dir/hostpkg` in its read-only `du -sh` log line so future runs report their exact sizes before considering an `hg323-tc-v2` split.
+The host build trees occupied 3.8G and 698M on disk, compared with 1.2G and 83M for the staged host trees. The log gives only a combined compressed size. Even eliminating the entire restore would save at most 36s on this run. Dropping the build trees would also discard per-package stamps such as `.prepared*`, `.configured*` and `.built`, risking host rebuilds that could erase the savings.
+
+Before changing either workflow, compare warm runs with and without the build trees using an isolated cache key, the same commit and the same configs. Check for repeated host builds and compare total restore plus build time across editions.
 
 ## 4. Why `build_dir/target-*` Stays Uncached
 
 GitHub Actions enforces a **10 GB per-repository cache limit**. In OpenWrt:
 
-- Active caches already occupy about `~3.0 GiB` (even before counting per-edition `ccache` archives for `weekly-release.yml`).
+- Run `51698687333` reported about `5.85 GiB` of active caches after pruning.
 - `openwrt/build_dir/target-mips_24kc_musl/` contains unpacked kernel, module, and userspace build trees plus staging stamps and typically spans **several gigabytes** (often `5–15+ GB` uncompressed depending on packages and debug symbols).
 - Even compressed, caching `build_dir/target-*` per config would quickly blow past the `10 GB` cap, cause cache eviction churn of `dl`/`feeds`/`tc`/`ccache`, and likely spend minutes downloading/uploading archives on every run (often slower than `ccache` + `make -j4`).
 - Keeping `dl`, `feeds`, `tc`, and `ccache` (`0.5 / 5.0 GB` used) cached gives `82%+` compile reuse while staying comfortably under the quota.
@@ -81,7 +119,7 @@ Disabling kernel DWARF debug info reduces compile time, disk I/O, and artifact/c
 
 ## 6. Self-Hosted Runner for `1–3 min` Incremental Builds
 
-Hosted `ubuntu-latest` runners start clean every run (`4` vCPUs, no persistent `build_dir/target-*`, network cache restore/save overhead), which is why warm CI compiles still take `~14 min` (dominated by `package/compile` unpacking, configure scripts, and `20,914` misses).
+Hosted `ubuntu-latest` runners start clean every run (`4` vCPUs, no persistent `build_dir/target-*`, network cache restore/save overhead), which is why the two warm compiles above took `12m38s` and `14m01s`, dominated by `package/compile`.
 
 A persistent Linux x86_64 self-hosted runner keeps `openwrt/` (`dl`, `feeds`, `staging_dir`, `build_dir`, and `.ccache`) on local NVMe/SSD so `make -j$(nproc)` only rebuilds changed packages or kernel files — typically **`1–3 min`** for incremental driver, DTS, or userspace edits (and usually faster on `8–16+` cores).
 

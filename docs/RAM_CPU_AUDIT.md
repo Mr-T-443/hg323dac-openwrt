@@ -6,13 +6,15 @@ The connected snapshot leaves **28.49 MiB above the proposed 30 MiB soak floor**
 
 ## Evidence and limits
 
-| Reading | Supplied operating baseline | [Recorded dual-band test](PHASE6_RTL8812FR_TESTING.md) at `1c1ad13` |
+| Reading | Supplied operating baseline | [Recorded dual-band test](PHASE6_RTL8812FR_TESTING.md) at `c5b7170` (`51764950633`) |
 |---|---:|---:|
 | Physical DDR2 / Linux MemTotal | 128 MiB / 115632 kB (112.92 MiB) | Total unreported in this test |
-| MemAvailable idle | 65372 kB (63.84 MiB) | 64384 kB (62.88 MiB) |
-| MemAvailable with client | 59892 kB (58.49 MiB) | 59892 kB |
-| Idle to connected decrease | 5480 kB (5.35 MiB) | 4492 kB (4.39 MiB) |
-| Die temperature / sysupgrade | 49–54 °C / 8.5 MiB | 49 °C / 8.5 MiB |
+| MemAvailable idle | 65372 kB (63.84 MiB) | 64692 kB (63.18 MiB) |
+| MemAvailable with client | 59892 kB (58.49 MiB) | 60392 kB (58.98 MiB, dual-band + LuCI) |
+| Idle to connected decrease | 5480 kB (5.35 MiB) | 4300 kB (4.20 MiB) |
+| Die temperature / sysupgrade | 49–54 °C / 8.5 MiB | 54 °C / 8.5 MiB |
+
+In `51764950633`, `/proc/interrupts` recorded `eth0` on `CPU1` while **both** `rtl8192fe` (`75,617`) and `rtl8812fe` (`64,344`) ran on `CPU0`. 5 GHz `VHT80` CH 36 (`OnePlus-Pad`, `192.168.5.203`) reached `866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2` (`bcn_ok=11995`, `bcn_err=67`, `rx_ok=35850 rx_err=0`, `tx_ok=12752`, `rx_drop_misc=520`, `last_rx_rssi=0`, `last_rx_bw=20`, `last_data_dw4=0x0400843f`, `last_data_dw5=0x03000050`), with `iperf3 -P 4 -t 10` UL `18.1 Mbps` sent / `3.57 Mbps` received (`0.00 Bytes` stalled seconds, `21.6 MB` sent / `6.25 MB` rcvd) and DL flat `4.61 Mbps` (`1.05 Mbps × 4`). 2.4 GHz `HT20` CH 6 (`realme-GT-5G`, `192.168.5.130`) passed `96.3 MB` (`45.1 MB` RX / `51.2 MB` TX) in 59 s (`117.0 MBit/s` RX MCS 14, `last_data_tx_rate=0x13`, `rx_ok=45548 rx_err=0 rx_rdu=8`, `bcn_ok=12002 bcn_err=0`, `tx_bd_err=0`, `tx_stall=0`, 1 `agg-tx.c:626` warning).
 
 Linux reports these kB values in KiB. The two idle readings differ by 988 KiB. Keep the runs separate. Neither difference isolates a client's memory cost. The 15.08 MiB physical-to-Linux gap includes two 1 MiB PBO windows in the [board DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts). Preserve both. A boot memory map is needed to attribute the balance.
 
@@ -88,7 +90,7 @@ Compare queue occupancy, full-ring drops, DMA mapping failures and RX descriptor
 
 - Keep DEBUG_FS enabled for development and the current release path. The profile disables debug information separately. Check the resolved kernel `.config` for `CONFIG_DEBUG_FS` after any OpenWrt `CONFIG_KERNEL_DEBUG_FS` change. The [5 GHz Kbuild](../openwrt-port/package/kernel/rtl8812fe/src/Kbuild) gates telemetry on it. More importantly, [GN25L95](../openwrt-port/target/linux/realtek/files-6.18/drivers/net/pon/gn25l95.c) exposes the RAM calibration endpoint used by [BOSA startup](../openwrt-port/target/linux/realtek/base-files/etc/init.d/hg323dac-bosa) through debugfs. The [PON driver](../openwrt-port/target/linux/realtek/files-6.18/drivers/net/pon/rtl9603d_pon.c) also supplies status and mode controls to boot tuning, pon-track, [maintenance](../openwrt-port/target/linux/realtek/base-files/usr/sbin/hg323dac-maint) and [PON checks](../openwrt-port/target/linux/realtek/base-files/usr/sbin/hg323dac-pon-check). Require equivalent restricted interfaces, safe failure, cold boot and recovery tests before considering removal.
 - Preserve the [sysctl defaults](../openwrt-port/target/linux/realtek/base-files/etc/sysctl.d/99-hg323dac.conf). The 4096 KiB free watermark and 1 MiB socket maxima are policy settings. They do not represent reclaimable allocations. Tidy's low and critical thresholds are 8192 and 5120 KiB. Investigate sustained decline long before these thresholds. Keep both DoH endpoints, LAN time service and Chrony's three-source minimum. The existing defaults already disable sysntpd when Chrony is present.
-- **FXS (IC12, MaxLinear SLLU4) remains explicitly deferred as lowest priority** under the [project plan](../TASK.md). No telephony memory allowance or service addition belongs in this release.
+- **FXS (IC12, MaxLinear SLLU4) remains explicitly deferred as last of last priority** under the [project plan](../TASK.md) (SIP/VoIP over LAN/Wi-Fi QoS is documented in [`VOIP_SIP_SETUP.md`](VOIP_SIP_SETUP.md)). No telephony memory allowance or service addition belongs in this release.
 
 ## Measuring a candidate
 

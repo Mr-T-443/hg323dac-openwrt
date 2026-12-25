@@ -45,7 +45,7 @@ Prioritized, measurable, evidence-backed backlog from the audit at `19c0ca5`, wi
 ## 2. CI Build Speed & Packaging (`CI-01`..`CI-03`)
 
 ### `CI-01` — Dropping `build_dir/host` (`3.8G`) + `build_dir/hostpkg` (`698M`) from `hg323-tc-v1`
-- **Evidence ([`CI_BUILD_SPEED.md`](CI_BUILD_SPEED.md), run `51698687333`):** `hg323-tc-v1` restored `1,388,960,608 B` (`1.39 GB` / `~1.29 GiB`) in **`36s`**. Post-build disk usage: `staging_dir/host` `1.2G`, `staging_dir/hostpkg` `83M`, `staging_dir/toolchain-*` `312M`, `build_dir/host` `3.8G`, `build_dir/hostpkg` `698M`. Total repo cache after pruning: `6,281,355,132 B` (`~5.85 GiB` of `10 GB` quota).
+- **Evidence ([`CI_BUILD_SPEED.md`](CI_BUILD_SPEED.md), run `51698687333` & `c5b7170`):** `hg323-tc-v1` restored `1,388,960,608 B` (`1.39 GB` / `~1.29 GiB`) in **`36s`**. Exact `du -sh` telemetry (`c5b7170`): `build_dir/host=3.8G`, `build_dir/hostpkg=698M`, `staging_dir/host=1.2G`, `staging_dir/hostpkg=83M`, `staging_dir/toolchain=312M`, `dl=1.5G`, `.ccache=513M`. Total repo cache after pruning: `6,281,355,132 B` (`~5.85 GiB` of `10 GB` quota).
 - **Assessment:** **Keep both trees for now.** Even eliminating the entire `hg323-tc-v1` restore saves at most `36s`, while dropping `build_dir/host*` discards per-package stamps (`.prepared*`, `.configured*`, `.built`), risking host-tool rebuilds that can exceed the restore savings.
 - **Measurable test (before changing workflows):** Run an isolated A/B cache key (e.g., `hg323-tc-test-v2-`) on the same commit and config comparing: (a) restore seconds, (b) compressed archive size vs `1.39 GB`, (c) whether `make` triggers any `tools/` or `hostpkg` rebuilds, and (d) total wall-clock across both `build-initramfs.yml` and `weekly-release.yml`. Adopt only if total wall-clock drops cleanly and zero host rebuilds occur.
 
@@ -81,6 +81,7 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 | 2.4 GHz `rtl8192fe` AP `HT20` (`CH 6`) | `63.1 MiB` | `46.0 °C` | [2.4 GHz Bring-Up](PHASE6_RTL8192FR_BRINGUP.md) |
 | 2.4 GHz baked `=y` cold boot / `HT40+` (`noscan=1`) | `64.9` / `63.7 MiB` | `45.0 °C` | [`TASK.md`](../TASK.md) |
 | 5 GHz M2b `probe_fw=1` / M3 RX-only / M5 pre-start | `62.3` / `64.2` / `68 MiB` | `45.0 °C` | [5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) |
+| Dual-band `c5b7170` (`51764950633`) + LuCI loaded | `60,392 kB` load / `64,692 kB` idle | `54.0 °C` | [Testing](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof) |
 | Dual-band active AP + SQM + clients | *Pending M6 soak* | *Pending M6 soak* | Est. `~34–57 MiB` ([Wi-Fi Research](PHASE6_WIFI_RESEARCH.md)) |
 
 ### `RAM-01` — Dual-Band `~63 MiB` Budget Closure
@@ -125,8 +126,8 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 - **Current repo state:**
   - `eth0` GMAC: **pinned to `CPU1`** (`smp_affinity=2`, `rps_cpus=0`) via both [`10-hg323dac-irq`](../openwrt-port/target/linux/realtek/base-files/etc/hotplug.d/net/10-hg323dac-irq) and [`hg323dac-tune`](../openwrt-port/target/linux/realtek/base-files/etc/init.d/hg323dac-tune) (`START=99`), matching `packet_steering='0'` (`99-hg323dac:29`).
     - *Doc/comment mismatch noted:* `10-hg323dac-irq:2` comment says `GIC 43`, whereas live Phase 1/5 docs record Linux **`IRQ 24`** ([Phase 5](PHASE5_VERIFIED.md)) and [Wi-Fi Research](PHASE6_WIFI_RESEARCH.md) lists `gmac0` as `GIC_SHARED 36`. Scripts safely look up `/proc/interrupts` by name (`eth0$`), so runtime pinning still works.
-  - `rtl8192fe` (`pcie1`, `10ec:818c`): live **`GIC 57`** ([2.4 GHz Bring-Up](PHASE6_RTL8192FR_BRINGUP.md)) — **currently unpinned** (likely lands on `CPU0`).
-  - `rtl8812fe` (`pcie0`, `10ec:f812`): repo DTS declares `GIC_SHARED 49` and live M3 logged Linux **`IRQ 31`** ([5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md)); check live `/proc/interrupts` after M5/M6 boot (an external audit note mentioned `GIC 56`, which is **unconfirmed in repo docs** — verify on target and always match by driver name, not hardcoded IRQ number). **Currently unpinned.**
+  - `rtl8192fe` (`pcie1`, `10ec:818c`): live **`GIC 57`** ([2.4 GHz Bring-Up](PHASE6_RTL8192FR_BRINGUP.md)) — **currently unpinned**; on `c5b7170` (`51764950633`), **`75,617` IRQs on `CPU0`**.
+  - `rtl8812fe` (`pcie0`, `10ec:f812`): repo DTS declares `GIC_SHARED 49` and live M3 logged Linux **`IRQ 31`** ([5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md)); on `c5b7170` (`51764950633`), **`64,344` IRQs on `CPU0`** (both radios share `CPU0` while `eth0` stays on `CPU1`). **Currently unpinned.**
 - **Proposed experiment:** Extend IRQ affinity hotplug (only after verifying `core_id` pairing and live `/proc/interrupts` names) to test:
   - `eth0` -> `CPU1` (Core 0, VPE 1)
   - `rtl8192fe` -> `CPU2` (Core 1, VPE 0)
@@ -158,9 +159,9 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 
 ## 5. Wi-Fi progress and live tests (`WIFI-01`–`WIFI-05`)
 
-**Verified on hardware** — On [CI image `51748868730` at `1c1ad13`](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof), both APs started automatically. On **CI image `51759454801` (`7508a3b`)**, 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8), and 2.4 GHz recorded **`3.5 ms`** ping, **`-30 dBm`** signal, and **`0`** drops. At `HT40+`/`VHT80`, RX logged **`+50`** OK while TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+**Verified on hardware (`c5b7170`, CI `51764950633`)** — Both bands ran simultaneously with LuCI loaded (`MemAvailable: 60392 kB` load / `64692 kB` idle, `54 °C`, `laser=0`). 5 GHz `VHT80` CH 36 (`OnePlus-Pad`, `192.168.5.203`) reached **`866.7 MBit/s VHT-MCS 9 80MHz short GI VHT-NSS 2`** (`bcn_ok=11995`, `bcn_err=67`, `rx_ok=35850 rx_err=0`, `tx_ok=12752`, `rx_drop_misc=520`, `last_rx_rssi=0`, `last_rx_bw=20`, `last_data_dw4=0x0400843f`, `last_data_dw5=0x03000050`), with `iperf3 -P 4 -t 10` UL `18.1 Mbps` sent / `3.57 Mbps` received (`0.00 Bytes` stalled seconds, `21.6 MB` sent / `6.25 MB` rcvd) and DL flat `4.61 Mbps` (`1.05 Mbps × 4` = `6 Mbps` OFDM fallback + no NAPI/A-MPDU + 64-slot ring without `stop_queue`). 2.4 GHz `HT20` CH 6 (`realme-GT-5G`, `192.168.5.130`) passed `96.3 MB` (`45.1 MB` RX / `51.2 MB` TX) in 59 s (`117.0 MBit/s` RX MCS 14, `last_data_tx_rate=0x13` MCS 7, `rx_ok=45548 rx_err=0 rx_rdu=8`, `bcn_ok=12002 bcn_err=0`, `tx_bd_err=0`, `tx_stall=0`, 1 `agg-tx.c:626` warning). Earlier on `7508a3b` (`51759454801`), 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`**.
 
-**Pending on hardware** — Build and verify `60fe22f` (with merged `rtl8812fe` `debugfs`/`PHYSTS` and `rtl8192fe` `retry_limit`/`ampdu_retry` `debugfs`) plus the `DW5` fix, then run the cold-start checks, width comparison, and soak tests via [`tools/bench_wifi.sh`](../tools/bench_wifi.sh).
+**Pending on hardware** — Fix 5 GHz H2C/RA (eliminate `6 Mbps` OFDM fallback ceiling), add NAPI + A-MPDU + `stop_queue`, spread Wi-Fi IRQs off `CPU0`, and run 15–30 min soak tests via [`tools/bench_wifi.sh`](../tools/bench_wifi.sh).
 
 ### `WIFI-02` — 5 GHz RX metadata
 

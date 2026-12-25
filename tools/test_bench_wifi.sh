@@ -64,7 +64,24 @@ fi
 
 if [[ "$REMOTE" == *"timestamp,temp_mc,mem_avail_kb"* ]]; then
 	printf 'timestamp,temp_mc,mem_avail_kb,irqs_total,stations_2g,stations_5g,rx_drop_2g,rx_err_5g\n'
-	printf '2026-12-25T00:00:00Z,49000,64384,12345,1,1,0,0\n'
+	printf '2026-12-25T00:00:00Z,49000,64692,12345,1,1,0,0\n'
+	printf '2026-12-25T00:00:05Z,54000,60392,12900,1,1,2,0\n'
+	printf '# SUMMARY: samples=2 min_temp_mc=49000 max_temp_mc=54000 min_mem_avail_kb=60392 delta_irqs=555 delta_rx_drop_2g=2 delta_rx_err_5g=0\n'
+	exit 0
+fi
+
+if [[ "$REMOTE" == *"smp_affinity"* ]]; then
+	printf '=== online CPUs ===\n0-1\n=== interrupts ===\neth0 CPU1\nrtl8192fe CPU0\nrtl8812fe CPU0\n=== smp_affinity ===\neth0 irq=24 smp_affinity=2\nrtl8192fe irq=30 smp_affinity=1\nrtl8812fe irq=31 smp_affinity=1\n'
+	exit 0
+fi
+
+if [[ "$REMOTE" == *"iperf3 -s -D"* ]]; then
+	printf 'iperf3 server started on port 5201\n'
+	exit 0
+fi
+
+if [[ "$REMOTE" == *"killall iperf3"* ]]; then
+	printf 'iperf3 server stopped\n'
 	exit 0
 fi
 
@@ -102,6 +119,12 @@ assert_rc 1 "bad iperf-simul ip5" "$SCRIPT" --dry-run iperf-simul 192.168.5.100 
 assert_rc 1 "bad soak missing secs" "$SCRIPT" --dry-run soak
 assert_rc 1 "bad soak non-numeric" "$SCRIPT" --dry-run soak 10s
 assert_rc 1 "status extra arg" "$SCRIPT" --dry-run status extra
+assert_rc 1 "irq-check extra arg" "$SCRIPT" --dry-run irq-check extra
+assert_rc 1 "iperf-srv extra arg" "$SCRIPT" --dry-run iperf-srv extra
+assert_rc 1 "iperf-stop extra arg" "$SCRIPT" --dry-run iperf-stop extra
+assert_rc 1 "bad iperf-lan missing ip" "$SCRIPT" --dry-run iperf-lan
+assert_rc 1 "bad iperf-lan ip" "$SCRIPT" --dry-run iperf-lan 999.0.0.1 10
+assert_rc 1 "bad iperf-lan secs" "$SCRIPT" --dry-run iperf-lan 192.168.5.10 0
 assert_rc 1 "pon-safety extra arg" "$SCRIPT" --dry-run pon-safety extra
 
 # 4. --dry-run coverage for every subcommand (stub ssh must NOT be called).
@@ -115,6 +138,22 @@ assert_contains "$LAST_OUT" "[DRY-RUN]" "dry-run status prefix"
 assert_contains "$LAST_OUT" "rtl8192fe/stats" "dry-run status reads 8192fe"
 assert_contains "$LAST_OUT" "rtl8812fe/stats" "dry-run status reads 8812fe"
 assert_contains "$LAST_OUT" "StrictHostKeyChecking=accept-new" "dry-run status host key policy"
+
+assert_rc 0 "dry-run irq-check" run_dry irq-check
+assert_contains "$LAST_OUT" "/sys/devices/system/cpu/online" "dry-run irq-check online CPUs"
+assert_contains "$LAST_OUT" "smp_affinity" "dry-run irq-check smp_affinity"
+assert_contains "$LAST_OUT" "rtl8192fe" "dry-run irq-check 8192fe"
+assert_contains "$LAST_OUT" "rtl8812fe" "dry-run irq-check 8812fe"
+
+assert_rc 0 "dry-run iperf-srv" run_dry iperf-srv
+assert_contains "$LAST_OUT" "iperf3 -s -D -p '5201'" "dry-run iperf-srv command"
+
+assert_rc 0 "dry-run iperf-stop" run_dry iperf-stop
+assert_contains "$LAST_OUT" "killall iperf3" "dry-run iperf-stop command"
+
+assert_rc 0 "dry-run iperf-lan" run_dry iperf-lan 192.168.5.10 10
+assert_contains "$LAST_OUT" "iperf3 -c '192.168.5.10' -p '5201' -P 4 -t '10'" "dry-run iperf-lan fwd"
+assert_contains "$LAST_OUT" "-R" "dry-run iperf-lan rev"
 
 assert_rc 0 "dry-run pon-safety" run_dry pon-safety
 assert_contains "$LAST_OUT" "laser" "dry-run pon-safety checks laser"
@@ -141,6 +180,7 @@ assert_contains "$LAST_OUT" "-t '15'" "dry-run iperf-simul secs"
 
 assert_rc 0 "dry-run soak" run_dry soak 30
 assert_contains "$LAST_OUT" "timestamp,temp_mc,mem_avail_kb,irqs_total,stations_2g,stations_5g,rx_drop_2g,rx_err_5g" "dry-run soak header"
+assert_contains "$LAST_OUT" "# SUMMARY:" "dry-run soak summary"
 
 [[ ! -s "$LOG_FILE" ]] || fail "--dry-run invoked ssh unexpectedly: $(<"$LOG_FILE")"
 
@@ -186,7 +226,26 @@ assert_rc 0 "mock iperf-simul" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG=
 assert_contains "$(<"$LOG_FILE")" "192.168.5.203" "mock iperf-simul ip5"
 
 : > "$LOG_FILE"
+assert_rc 0 "mock irq-check" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG="$LOG_FILE" "$SCRIPT" irq-check
+assert_contains "$LAST_OUT" "eth0 irq=24 smp_affinity=2" "mock irq-check eth0"
+assert_contains "$LAST_OUT" "rtl8812fe irq=31 smp_affinity=1" "mock irq-check 8812fe"
+
+: > "$LOG_FILE"
+assert_rc 0 "mock iperf-srv" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG="$LOG_FILE" "$SCRIPT" iperf-srv
+assert_contains "$LAST_OUT" "iperf3 server started on port 5201" "mock iperf-srv"
+
+: > "$LOG_FILE"
+assert_rc 0 "mock iperf-stop" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG="$LOG_FILE" "$SCRIPT" iperf-stop
+assert_contains "$LAST_OUT" "iperf3 server stopped" "mock iperf-stop"
+
+: > "$LOG_FILE"
+assert_rc 0 "mock iperf-lan" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG="$LOG_FILE" "$SCRIPT" iperf-lan 192.168.5.10 5
+assert_contains "$(<"$LOG_FILE")" "192.168.5.10" "mock iperf-lan target"
+
+: > "$LOG_FILE"
 assert_rc 0 "mock soak" env BENCH_SSH_BIN="$STUB_SSH" BENCH_TEST_SSH_LOG="$LOG_FILE" "$SCRIPT" soak 10
 assert_contains "$LAST_OUT" "timestamp,temp_mc,mem_avail_kb" "mock soak CSV header"
+assert_contains "$LAST_OUT" "min_temp_mc=49000 max_temp_mc=54000 min_mem_avail_kb=60392" "mock soak summary"
+assert_contains "$LAST_OUT" "delta_irqs=555 delta_rx_drop_2g=2 delta_rx_err_5g=0" "mock soak deltas"
 
 printf 'PASS: tools/bench_wifi.sh (help, validation, dry-run, mock SSH, restore trap, privacy check)\n'

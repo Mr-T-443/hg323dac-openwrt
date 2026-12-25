@@ -17,7 +17,12 @@ MAX_SID=127
 MODE=""
 DO_SWEEP=1
 DO_MATRIX=1
+DO_SDK_EXTRA=0
+DO_TAG2_SWEEP=0
 PROBE_CMD=""
+PBO_DIAG_CMD=""
+TAG2_PARAM="/sys/module/tag_rtl8_4ap/parameters/pon_tx_tag2"
+TAG2_VALUES="0x00b2 0x00a2 0x0090 0x0f90 0x0032"
 START_OAMD=0
 OAMD_BIN="/usr/sbin/oamd"
 OAMD_WAIT=2
@@ -29,6 +34,9 @@ OAMD_PID=""
 AER_DIRTY=0
 VLAN_DIRTY=0
 MASK3_DIRTY=0
+TAG2_DIRTY=0
+TAG2_ORIG=""
+SDK_EXTRA_APPLIED=""
 CLEANUP_DONE=0
 
 usage() {
@@ -42,18 +50,22 @@ Required mode (mutually exclusive):
 Options:
   --dbg-dir <path>    Debugfs directory (default: /sys/kernel/debug/rtl9603d-pon)
   --iface <name>      Interface for ping6 -I (default: pon0.202)
-  --probe-cmd <path>  Executable hook invoked instead of ping6
-  --min-sid <0..127>  Lower SID bound for sweep (default: 9)
-  --max-sid <0..127>  Upper SID bound for sweep (default: 127)
-  --count <n>         ping6 packet count (default: 2)
-  --timeout <sec>     ping6 -W timeout in seconds (default: 1)
-  --settle <sec>      Optional sleep after each probe (default: 0)
-  --start-oamd        Start oamd for the run and stop it on exit
-  --oamd-bin <path>   oamd executable path (default: /usr/sbin/oamd)
-  --oamd-wait <sec>   Seconds to wait after starting oamd (default: 2)
-  --no-sweep          Skip Feature 1 SID binary search
-  --no-matrix         Skip Feature 2 pbo_diag matrix
-  -h, --help          Show this help
+  --probe-cmd <path>     Executable hook invoked instead of ping6
+  --pbo-diag-cmd <path>  Executable hook invoked instead of writing pbo_diag
+  --min-sid <0..127>     Lower SID bound for sweep (default: 9)
+  --max-sid <0..127>     Upper SID bound for sweep (default: 127)
+  --count <n>            ping6 packet count (default: 2)
+  --timeout <sec>        ping6 -W timeout in seconds (default: 1)
+  --settle <sec>         Optional sleep after each probe (default: 0)
+  --start-oamd           Start oamd for the run and stop it on exit
+  --oamd-bin <path>      oamd executable path (default: /usr/sbin/oamd)
+  --oamd-wait <sec>      Seconds to wait after starting oamd (default: 2)
+  --sdk-extra            Append sid64, io0_sdk, probe6 to pbo_diag matrix
+  --tag2-sweep           Sweep pon_tx_tag2 across 0x00b2 0x00a2 0x0090 0x0f90 0x0032
+  --tag2-param <path>    pon_tx_tag2 sysfs path (default: /sys/module/tag_rtl8_4ap/parameters/pon_tx_tag2)
+  --no-sweep             Skip Feature 1 SID binary search
+  --no-matrix            Skip Feature 2 pbo_diag matrix
+  -h, --help             Show this help
 EOF
 }
 
@@ -67,6 +79,14 @@ is_uint() {
 		""|*[!0-9]*) return 1 ;;
 		*) return 0 ;;
 	esac
+}
+
+cleanup_pbo_diag() {
+	if [ -n "$PBO_DIAG_CMD" ]; then
+		"$PBO_DIAG_CMD" "$1" >/dev/null 2>&1 || true
+	elif [ -e "$DBG/pbo_diag" ]; then
+		printf '%s\n' "$1" > "$DBG/pbo_diag" 2>/dev/null || true
+	fi
 }
 
 cleanup() {
@@ -83,17 +103,27 @@ cleanup() {
 		OAMD_PID=""
 	fi
 
-	if [ "$AER_DIRTY" -ne 0 ] && [ -e "$DBG/pbo_diag" ]; then
-		printf 'aer0\n' > "$DBG/pbo_diag" 2>/dev/null || true
+	if [ "$TAG2_DIRTY" -ne 0 ] && [ -n "$TAG2_ORIG" ] && [ -e "$TAG2_PARAM" ]; then
+		printf '%s\n' "$TAG2_ORIG" > "$TAG2_PARAM" 2>/dev/null || true
+		TAG2_DIRTY=0
+	fi
+
+	if [ "$AER_DIRTY" -ne 0 ]; then
+		cleanup_pbo_diag "aer0"
 		AER_DIRTY=0
 	fi
-	if [ "$VLAN_DIRTY" -ne 0 ] && [ -e "$DBG/pbo_diag" ]; then
-		printf 'vlan 1 1\n' > "$DBG/pbo_diag" 2>/dev/null || true
+	if [ "$VLAN_DIRTY" -ne 0 ]; then
+		cleanup_pbo_diag "vlan 1 1"
 		VLAN_DIRTY=0
 	fi
 	if [ "$MASK3_DIRTY" -ne 0 ] && [ -e "$DBG/cnt_mask3" ]; then
 		printf '%s\n' "$DEFAULT_MASK3" > "$DBG/cnt_mask3" 2>/dev/null || true
 		MASK3_DIRTY=0
+	fi
+
+	if [ -n "$SDK_EXTRA_APPLIED" ]; then
+		printf 'WARN: --sdk-extra applied (%s); no generic pbo_diag restore op\n' "$SDK_EXTRA_APPLIED" >&2
+		SDK_EXTRA_APPLIED=""
 	fi
 
 	if [ -e "$DBG/laser" ]; then
@@ -108,7 +138,41 @@ write_mask3() {
 }
 
 write_pbo_diag() {
-	printf '%s\n' "$1" > "$DBG/pbo_diag" || die "failed to write '$1' to $DBG/pbo_diag"
+	if [ -n "$PBO_DIAG_CMD" ]; then
+		export DBG
+		"$PBO_DIAG_CMD" "$1" || die "failed to write '$1' to $DBG/pbo_diag"
+	else
+		printf '%s\n' "$1" > "$DBG/pbo_diag" || die "failed to write '$1' to $DBG/pbo_diag"
+	fi
+}
+
+# Returns 0 on success, 2 when rejected with EINVAL (skip), dies on other errors.
+try_write_pbo_diag() {
+	tw_cmd=$1
+	tw_rc=0
+	if [ -n "$PBO_DIAG_CMD" ]; then
+		export DBG
+		tw_err=$("$PBO_DIAG_CMD" "$tw_cmd" 2>&1 >/dev/null) || tw_rc=$?
+	else
+		tw_err=$(printf '%s\n' "$tw_cmd" 2>&1 > "$DBG/pbo_diag") || tw_rc=$?
+	fi
+	if [ "$tw_rc" -eq 0 ]; then
+		return 0
+	fi
+	case "$tw_err" in
+		*[Ii]"nvalid argument"*|*EINVAL*)
+			return 2
+			;;
+	esac
+	if [ "$tw_rc" -eq 22 ]; then
+		return 2
+	fi
+	die "failed to write '$tw_cmd' to $DBG/pbo_diag: ${tw_err:-exit $tw_rc}"
+}
+
+write_tag2() {
+	TAG2_DIRTY=1
+	printf '%s\n' "$1" > "$TAG2_PARAM" || die "failed to write '$1' to $TAG2_PARAM"
 }
 
 # Build "%08x %08x %08x %08x" for SID range [lo..hi] nibble-by-nibble so
@@ -348,6 +412,51 @@ run_diag_matrix() {
 	print_matrix_row "vlan 1 0"
 	write_pbo_diag "vlan 1 1"
 	VLAN_DIRTY=0
+
+	if [ "$DO_SDK_EXTRA" -ne 0 ]; then
+		for m_extra in sid64 io0_sdk probe6; do
+			m_rc=0
+			try_write_pbo_diag "$m_extra" || m_rc=$?
+			if [ "$m_rc" -eq 2 ]; then
+				printf 'skip matrix %s: unsupported by kernel (EINVAL)\n' "$m_extra" >&2
+				printf '%s\tSKIP(EINVAL)\t-\t-\t-\t-\t-\n' "$m_extra"
+				continue
+			fi
+			if [ -n "$SDK_EXTRA_APPLIED" ]; then
+				SDK_EXTRA_APPLIED="$SDK_EXTRA_APPLIED $m_extra"
+			else
+				SDK_EXTRA_APPLIED="$m_extra"
+			fi
+			measure_pair "matrix" "$m_extra" "$DEFAULT_MASK3"
+			print_matrix_row "$m_extra"
+		done
+	fi
+}
+
+run_tag2_sweep() {
+	printf 'tag2\tus_rx_err_delta\tg1_rx_delta\tg2_rx_delta\tg3_rx_delta\tpkt_err\ttxerr5\n'
+	if [ ! -e "$TAG2_PARAM" ]; then
+		printf 'skip tag2-sweep: parameter file not found: %s\n' "$TAG2_PARAM" >&2
+		printf 'ALL\tSKIP(MISSING)\t-\t-\t-\t-\t-\n'
+		return 0
+	fi
+	if [ ! -r "$TAG2_PARAM" ] || [ ! -w "$TAG2_PARAM" ]; then
+		printf 'skip tag2-sweep: parameter file not readable/writable: %s\n' "$TAG2_PARAM" >&2
+		printf 'ALL\tSKIP(UNWRITABLE)\t-\t-\t-\t-\t-\n'
+		return 0
+	fi
+
+	TAG2_ORIG=$(cat "$TAG2_PARAM") || die "failed to read $TAG2_PARAM"
+	[ -n "$TAG2_ORIG" ] || die "empty value read from $TAG2_PARAM"
+
+	for t2_val in $TAG2_VALUES; do
+		write_tag2 "$t2_val"
+		measure_pair "tag2" "$t2_val" "$DEFAULT_MASK3"
+		print_matrix_row "$t2_val"
+	done
+
+	write_tag2 "$TAG2_ORIG"
+	TAG2_DIRTY=0
 }
 
 while [ "$#" -gt 0 ]; do
@@ -375,6 +484,11 @@ while [ "$#" -gt 0 ]; do
 		--probe-cmd)
 			[ "$#" -ge 2 ] || { usage >&2; exit 2; }
 			PROBE_CMD=$2
+			shift 2
+			;;
+		--pbo-diag-cmd)
+			[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+			PBO_DIAG_CMD=$2
 			shift 2
 			;;
 		--min-sid)
@@ -414,6 +528,19 @@ while [ "$#" -gt 0 ]; do
 		--oamd-wait)
 			[ "$#" -ge 2 ] || { usage >&2; exit 2; }
 			OAMD_WAIT=$2
+			shift 2
+			;;
+		--sdk-extra)
+			DO_SDK_EXTRA=1
+			shift
+			;;
+		--tag2-sweep)
+			DO_TAG2_SWEEP=1
+			shift
+			;;
+		--tag2-param)
+			[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+			TAG2_PARAM=$2
 			shift 2
 			;;
 		--no-sweep)
@@ -459,6 +586,14 @@ if [ -n "$PROBE_CMD" ] && [ ! -x "$PROBE_CMD" ]; then
 	printf 'ERROR: --probe-cmd is not executable: %s\n' "$PROBE_CMD" >&2
 	exit 2
 fi
+if [ -n "$PBO_DIAG_CMD" ] && [ ! -x "$PBO_DIAG_CMD" ]; then
+	printf 'ERROR: --pbo-diag-cmd is not executable: %s\n' "$PBO_DIAG_CMD" >&2
+	exit 2
+fi
+if [ -z "$TAG2_PARAM" ]; then
+	printf 'ERROR: --tag2-param must be non-empty\n' >&2
+	exit 2
+fi
 
 if [ "$MODE" = "live" ] && [ -z "$PROBE_CMD" ]; then
 	command -v ping6 >/dev/null 2>&1 || die "ping6 not found"
@@ -491,10 +626,18 @@ if [ "$START_OAMD" -ne 0 ]; then
 	fi
 fi
 
+if [ "$DO_MATRIX" -eq 0 ] && [ "$DO_SDK_EXTRA" -ne 0 ]; then
+	printf 'WARN: --sdk-extra ignored because --no-matrix was specified\n' >&2
+fi
+
 if [ "$DO_SWEEP" -ne 0 ]; then
 	run_sid_sweep
 fi
 
 if [ "$DO_MATRIX" -ne 0 ]; then
 	run_diag_matrix
+fi
+
+if [ "$DO_TAG2_SWEEP" -ne 0 ]; then
+	run_tag2_sweep
 fi

@@ -126,6 +126,32 @@ elif [ "$SWEEP_PHASE" = "matrix" ]; then
 		"vlan 1 0")
 			err=$(( err + 4 )); g1=$(( g1 + 10 )); g2=$(( g2 + 4 )); g3=$(( g3 + 11 ))
 			pkt_err="0x00000005"; txerr5=15 ;;
+		"sid64")
+			err=$(( err + 0 )); g1=$(( g1 + 0 )); g2=$(( g2 + 0 )); g3=$(( g3 + 8 ))
+			pkt_err="0x00000006"; txerr5=16 ;;
+		"io0_sdk")
+			err=$(( err + 1 )); g1=$(( g1 + 1 )); g2=$(( g2 + 1 )); g3=$(( g3 + 6 ))
+			pkt_err="0x00000007"; txerr5=17 ;;
+		"probe6")
+			err=$(( err + 2 )); g1=$(( g1 + 2 )); g2=$(( g2 + 2 )); g3=$(( g3 + 4 ))
+			pkt_err="0x00000008"; txerr5=18 ;;
+	esac
+elif [ "$SWEEP_PHASE" = "tag2" ]; then
+	t2=$(cat "$MOCK_TAG2_PARAM")
+	printf '%s|%s\n' "$SWEEP_CASE" "$t2" >> "$state_dir/tag2.log"
+	if [ -n "${MOCK_KILL_CASE:-}" ] && [ "$MOCK_KILL_CASE" = "tag2:$SWEEP_CASE" ]; then
+		kill -TERM "$PPID"
+		exit 0
+	fi
+	if [ -n "${MOCK_FAIL_CASE:-}" ] && [ "$MOCK_FAIL_CASE" = "tag2:$SWEEP_CASE" ]; then
+		exit 1
+	fi
+	case "$SWEEP_CASE" in
+		"0x00b2") err=$(( err + 8 )); g3=$(( g3 + 0 )); txerr5=21 ;;
+		"0x00a2") err=$(( err + 6 )); g3=$(( g3 + 2 )); txerr5=22 ;;
+		"0x0090") err=$(( err + 0 )); g3=$(( g3 + 8 )); txerr5=23 ;;
+		"0x0f90") err=$(( err + 1 )); g3=$(( g3 + 7 )); txerr5=24 ;;
+		"0x0032") err=$(( err + 2 )); g3=$(( g3 + 6 )); txerr5=25 ;;
 	esac
 fi
 
@@ -287,4 +313,223 @@ assert_contains "$out" "case	us_rx_err_delta	g1_rx_delta	g2_rx_delta	g3_rx_delta
 assert_contains "$(cat "$m10/err")" "ping6 -I pon0.202 -c 2 -W 1 ff02::1" "t10 dry-run command"
 assert_eq "$(cat "$m10/dbg/laser")" "0" "t10 laser parked"
 
-printf 'PASS: pppoe_sid_sweep.sh (10 tests: guards, SID 0x7f/0x10/NONE/0x08, TSV matrix + wrap, SIGTERM traps + oamd stop, errors, dry-run)\n'
+# Test 11: --sdk-extra appends sid64, io0_sdk, probe6 via direct pbo_diag writes.
+m11=$(new_mock t11_sdk_extra)
+out=$(MOCK_STATE="$m11/state" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m11/dbg" --probe-cmd "$HOOK" --no-sweep --sdk-extra 2>"$m11/err")
+expected_tsv11=$(printf '%s\n' \
+	'case	us_rx_err_delta	g1_rx_delta	g2_rx_delta	g3_rx_delta	pkt_err	txerr5' \
+	'baseline	1	2	0	3	0x00000001	11' \
+	'aer1	0	4	1	5	0x00000002	12' \
+	'sdk	2	6	2	7	0x00000003	13' \
+	'vlan 0 1	3	8	3	9	0x00000004	14' \
+	'vlan 1 0	4	10	4	11	0x00000005	15' \
+	'sid64	0	0	0	8	0x00000006	16' \
+	'io0_sdk	1	1	1	6	0x00000007	17' \
+	'probe6	2	2	2	4	0x00000008	18')
+assert_eq "$out" "$expected_tsv11" "t11 sdk-extra tsv"
+expected_diag11=$(printf '%s\n' \
+	'baseline|initial' \
+	'aer1|aer1' \
+	'sdk|sdk' \
+	'vlan 0 1|vlan 0 1' \
+	'vlan 1 0|vlan 1 0' \
+	'sid64|sid64' \
+	'io0_sdk|io0_sdk' \
+	'probe6|probe6')
+assert_eq "$(cat "$m11/state/matrix.log")" "$expected_diag11" "t11 pbo_diag sequence"
+assert_contains "$(cat "$m11/err")" "WARN: --sdk-extra applied (sid64 io0_sdk probe6)" "t11 warn"
+assert_eq "$(cat "$m11/dbg/laser")" "0" "t11 laser parked"
+
+# Test 12: --sdk-extra EINVAL skip via --pbo-diag-cmd, non-EINVAL failure, and /dev/full write error.
+MOCK_PBO="$WORK/mock_pbo_diag.sh"
+cat > "$MOCK_PBO" <<'EOF'
+#!/bin/sh
+set -eu
+cmd=$1
+case ",${MOCK_EINVAL_CMDS:-}," in
+	*",$cmd,"*)
+		printf 'printf: write error: Invalid argument\n' >&2
+		exit "${MOCK_EINVAL_RC:-22}"
+		;;
+esac
+case ",${MOCK_ERR_CMDS:-}," in
+	*",$cmd,"*)
+		printf 'printf: write error: I/O error\n' >&2
+		exit 5
+		;;
+esac
+printf '%s\n' "$cmd" > "$DBG/pbo_diag"
+EOF
+chmod +x "$MOCK_PBO"
+
+m12=$(new_mock t12_einval_skip)
+out=$(MOCK_STATE="$m12/state" MOCK_EINVAL_CMDS="sid64,probe6" MOCK_EINVAL_RC=1 \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m12/dbg" --probe-cmd "$HOOK" --pbo-diag-cmd "$MOCK_PBO" \
+	--no-sweep --sdk-extra 2>"$m12/err")
+expected_tsv12=$(printf '%s\n' \
+	'case	us_rx_err_delta	g1_rx_delta	g2_rx_delta	g3_rx_delta	pkt_err	txerr5' \
+	'baseline	1	2	0	3	0x00000001	11' \
+	'aer1	0	4	1	5	0x00000002	12' \
+	'sdk	2	6	2	7	0x00000003	13' \
+	'vlan 0 1	3	8	3	9	0x00000004	14' \
+	'vlan 1 0	4	10	4	11	0x00000005	15' \
+	'sid64	SKIP(EINVAL)	-	-	-	-	-' \
+	'io0_sdk	1	1	1	6	0x00000007	17' \
+	'probe6	SKIP(EINVAL)	-	-	-	-	-')
+assert_eq "$out" "$expected_tsv12" "t12 einval skip tsv (rc=1)"
+assert_contains "$(cat "$m12/err")" "skip matrix sid64: unsupported by kernel (EINVAL)" "t12 sid64 skip stderr"
+assert_contains "$(cat "$m12/err")" "skip matrix probe6: unsupported by kernel (EINVAL)" "t12 probe6 skip stderr"
+assert_contains "$(cat "$m12/err")" "WARN: --sdk-extra applied (io0_sdk)" "t12 only io0_sdk applied"
+assert_eq "$(cat "$m12/dbg/laser")" "0" "t12 laser parked"
+
+m12b=$(new_mock t12b_einval_rc22)
+out=$(MOCK_STATE="$m12b/state" MOCK_EINVAL_CMDS="sid64,io0_sdk,probe6" MOCK_EINVAL_RC=22 \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m12b/dbg" --probe-cmd "$HOOK" --pbo-diag-cmd "$MOCK_PBO" \
+	--no-sweep --sdk-extra 2>"$m12b/err")
+assert_contains "$out" "sid64	SKIP(EINVAL)" "t12b sid64 rc22 skip"
+assert_contains "$out" "io0_sdk	SKIP(EINVAL)" "t12b io0_sdk rc22 skip"
+assert_contains "$out" "probe6	SKIP(EINVAL)" "t12b probe6 rc22 skip"
+case "$(cat "$m12b/err")" in
+	*"WARN: --sdk-extra applied"*) fail "t12b unexpected applied warn when all skipped" ;;
+esac
+assert_eq "$(cat "$m12b/dbg/laser")" "0" "t12b laser parked"
+
+m12c=$(new_mock t12c_io_err)
+rc=0
+MOCK_STATE="$m12c/state" MOCK_ERR_CMDS="sid64" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m12c/dbg" --probe-cmd "$HOOK" --pbo-diag-cmd "$MOCK_PBO" \
+	--no-sweep --sdk-extra >/dev/null 2>"$m12c/err" || rc=$?
+[ "$rc" -ne 0 ] || fail "t12c expected non-zero on non-EINVAL write error"
+assert_contains "$(cat "$m12c/err")" "I/O error" "t12c stderr message"
+assert_eq "$(cat "$m12c/dbg/laser")" "0" "t12c laser parked on error"
+
+rc=0
+sh "$SCRIPT" --dry-run --dbg-dir "$m12c/dbg" --pbo-diag-cmd "$m12c/missing_hook" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "2" "t12d non-executable pbo-diag-cmd rejected"
+
+if [ -e /dev/full ] && [ -w /dev/full ]; then
+	m12e=$(new_mock t12e_dev_full)
+	ln -sf /dev/full "$m12e/dbg/pbo_diag"
+	rc=0
+	sh "$SCRIPT" --dry-run --dbg-dir "$m12e/dbg" --no-sweep >/dev/null 2>"$m12e/err" || rc=$?
+	[ "$rc" -ne 0 ] || fail "t12e expected non-zero writing to /dev/full"
+	assert_eq "$(cat "$m12e/dbg/laser")" "0" "t12e laser parked on /dev/full"
+fi
+
+# Test 13: --sdk-extra SIGTERM during io0_sdk still parks laser=0 and warns.
+m13=$(new_mock t13_term_sdk_extra)
+rc=0
+MOCK_STATE="$m13/state" MOCK_KILL_CASE="io0_sdk" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m13/dbg" --probe-cmd "$HOOK" --no-sweep --sdk-extra \
+	>/dev/null 2>"$m13/err" || rc=$?
+assert_eq "$rc" "143" "t13 exit status on SIGTERM"
+assert_contains "$(cat "$m13/err")" "WARN: --sdk-extra applied (sid64 io0_sdk)" "t13 applied warn on SIGTERM"
+assert_eq "$(cat "$m13/dbg/laser")" "0" "t13 laser parked on SIGTERM"
+
+# Test 14: --tag2-sweep tests all 5 values and restores original decimal value.
+m14=$(new_mock t14_tag2_sweep)
+printf '178\n' > "$m14/pon_tx_tag2"
+out=$(MOCK_STATE="$m14/state" MOCK_TAG2_PARAM="$m14/pon_tx_tag2" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m14/dbg" --probe-cmd "$HOOK" \
+	--no-sweep --no-matrix --tag2-sweep --tag2-param "$m14/pon_tx_tag2" 2>"$m14/err")
+expected_tsv14=$(printf '%s\n' \
+	'tag2	us_rx_err_delta	g1_rx_delta	g2_rx_delta	g3_rx_delta	pkt_err	txerr5' \
+	'0x00b2	8	0	0	0	0x00000000	21' \
+	'0x00a2	6	0	0	2	0x00000000	22' \
+	'0x0090	0	0	0	8	0x00000000	23' \
+	'0x0f90	1	0	0	7	0x00000000	24' \
+	'0x0032	2	0	0	6	0x00000000	25')
+assert_eq "$out" "$expected_tsv14" "t14 tag2 tsv"
+expected_t2=$(printf '%s\n' \
+	'0x00b2|0x00b2' \
+	'0x00a2|0x00a2' \
+	'0x0090|0x0090' \
+	'0x0f90|0x0f90' \
+	'0x0032|0x0032')
+assert_eq "$(cat "$m14/state/tag2.log")" "$expected_t2" "t14 tag2 sequence"
+assert_eq "$(cat "$m14/pon_tx_tag2")" "178" "t14 original pon_tx_tag2 restored"
+assert_eq "$(cat "$m14/dbg/laser")" "0" "t14 laser parked"
+
+# Test 15: --tag2-sweep handles missing, unwritable, unreadable, empty, and empty-arg paths.
+m15=$(new_mock t15_tag2_edges)
+out=$(sh "$SCRIPT" --dry-run --dbg-dir "$m15/dbg" --no-sweep --no-matrix \
+	--tag2-sweep --tag2-param "$m15/missing_param" 2>"$m15/err")
+assert_contains "$out" "ALL	SKIP(MISSING)" "t15a missing skip row"
+assert_contains "$(cat "$m15/err")" "skip tag2-sweep: parameter file not found" "t15a missing stderr"
+assert_eq "$(cat "$m15/dbg/laser")" "0" "t15a laser parked"
+
+if [ "$(id -u)" -ne 0 ]; then
+	m15b=$(new_mock t15b_tag2_ro)
+	printf '178\n' > "$m15b/pon_tx_tag2"
+	chmod 0444 "$m15b/pon_tx_tag2"
+	out=$(sh "$SCRIPT" --dry-run --dbg-dir "$m15b/dbg" --no-sweep --no-matrix \
+		--tag2-sweep --tag2-param "$m15b/pon_tx_tag2" 2>"$m15b/err")
+	chmod 0644 "$m15b/pon_tx_tag2"
+	assert_contains "$out" "ALL	SKIP(UNWRITABLE)" "t15b ro skip row"
+	assert_eq "$(cat "$m15b/pon_tx_tag2")" "178" "t15b ro untouched"
+	assert_eq "$(cat "$m15b/dbg/laser")" "0" "t15b laser parked"
+
+	m15c=$(new_mock t15c_tag2_wo)
+	printf '178\n' > "$m15c/pon_tx_tag2"
+	chmod 0200 "$m15c/pon_tx_tag2"
+	out=$(sh "$SCRIPT" --dry-run --dbg-dir "$m15c/dbg" --no-sweep --no-matrix \
+		--tag2-sweep --tag2-param "$m15c/pon_tx_tag2" 2>"$m15c/err")
+	chmod 0644 "$m15c/pon_tx_tag2"
+	assert_contains "$out" "ALL	SKIP(UNWRITABLE)" "t15c wo skip row"
+	assert_eq "$(cat "$m15c/pon_tx_tag2")" "178" "t15c wo untouched"
+	assert_eq "$(cat "$m15c/dbg/laser")" "0" "t15c laser parked"
+fi
+
+m15d=$(new_mock t15d_tag2_empty)
+: > "$m15d/pon_tx_tag2"
+rc=0
+sh "$SCRIPT" --dry-run --dbg-dir "$m15d/dbg" --no-sweep --no-matrix \
+	--tag2-sweep --tag2-param "$m15d/pon_tx_tag2" >/dev/null 2>"$m15d/err" || rc=$?
+[ "$rc" -ne 0 ] || fail "t15d expected non-zero on empty pon_tx_tag2"
+assert_eq "$(cat "$m15d/dbg/laser")" "0" "t15d laser parked"
+
+rc=0
+sh "$SCRIPT" --dry-run --dbg-dir "$m15/dbg" --tag2-param "" >/dev/null 2>&1 || rc=$?
+assert_eq "$rc" "2" "t15e empty tag2-param rejected"
+
+# Test 16: --tag2-sweep restores original value on SIGTERM and on probe failure.
+m16=$(new_mock t16_tag2_term)
+printf '178\n' > "$m16/pon_tx_tag2"
+rc=0
+MOCK_STATE="$m16/state" MOCK_TAG2_PARAM="$m16/pon_tx_tag2" MOCK_KILL_CASE="tag2:0x0090" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m16/dbg" --probe-cmd "$HOOK" \
+	--no-sweep --no-matrix --tag2-sweep --tag2-param "$m16/pon_tx_tag2" >/dev/null 2>"$m16/err" || rc=$?
+assert_eq "$rc" "143" "t16a exit status on SIGTERM"
+assert_eq "$(cat "$m16/pon_tx_tag2")" "178" "t16a original pon_tx_tag2 restored on SIGTERM"
+assert_eq "$(cat "$m16/dbg/laser")" "0" "t16a laser parked on SIGTERM"
+
+m16b=$(new_mock t16b_tag2_fail)
+printf '178\n' > "$m16b/pon_tx_tag2"
+rc=0
+MOCK_STATE="$m16b/state" MOCK_TAG2_PARAM="$m16b/pon_tx_tag2" MOCK_FAIL_CASE="tag2:0x0f90" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m16b/dbg" --probe-cmd "$HOOK" \
+	--no-sweep --no-matrix --tag2-sweep --tag2-param "$m16b/pon_tx_tag2" >/dev/null 2>"$m16b/err" || rc=$?
+[ "$rc" -ne 0 ] || fail "t16b expected non-zero on probe failure"
+assert_eq "$(cat "$m16b/pon_tx_tag2")" "178" "t16b original pon_tx_tag2 restored on failure"
+assert_eq "$(cat "$m16b/dbg/laser")" "0" "t16b laser parked on failure"
+
+m16c=$(new_mock t16c_combined)
+printf '178\n' > "$m16c/pon_tx_tag2"
+out=$(MOCK_STATE="$m16c/state" MOCK_TARGET_SID=64 MOCK_TAG2_PARAM="$m16c/pon_tx_tag2" \
+	sh "$SCRIPT" --dry-run --dbg-dir "$m16c/dbg" --probe-cmd "$HOOK" \
+	--sdk-extra --tag2-sweep --tag2-param "$m16c/pon_tx_tag2" 2>"$m16c/err")
+assert_contains "$out" "SID: 64 (0x40)" "t16c sweep hit sid 64"
+assert_contains "$out" "sid64	0	0	0	8" "t16c matrix sid64 row"
+assert_contains "$out" "0x0032	2	0	0	6" "t16c tag2 final row"
+assert_eq "$(cat "$m16c/dbg/cnt_mask3")" "fffffe00 ffffffff ffffffff ffffffff" "t16c mask3 restored"
+assert_eq "$(cat "$m16c/pon_tx_tag2")" "178" "t16c pon_tx_tag2 restored"
+assert_eq "$(cat "$m16c/dbg/laser")" "0" "t16c laser parked"
+
+# Test 17: --no-matrix with --sdk-extra warns clearly and parks laser=0.
+m17=$(new_mock t17_nomatrix_extra)
+sh "$SCRIPT" --dry-run --dbg-dir "$m17/dbg" --no-sweep --no-matrix --sdk-extra >/dev/null 2>"$m17/err"
+assert_contains "$(cat "$m17/err")" "WARN: --sdk-extra ignored because --no-matrix was specified" "t17 warn"
+assert_eq "$(cat "$m17/dbg/laser")" "0" "t17 laser parked"
+
+printf 'PASS: pppoe_sid_sweep.sh (17 tests: guards, SID 0x7f/0x10/NONE/0x08, TSV matrix + wrap, sdk-extra + EINVAL skip, tag2-sweep + restore, SIGTERM traps + oamd stop, errors, dry-run)\n'

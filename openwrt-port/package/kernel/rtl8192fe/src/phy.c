@@ -2,6 +2,7 @@
 /* BB/RF/RFE3 initialization, XCAP ramp, ETSI TXAGC clamping, LCK, and CH/BW control. */
 #include <linux/bitops.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
 
@@ -509,12 +510,26 @@ static const u8 rfe3_delta_cckb_n[30] = {
 	6, 6, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8
 };
 
+#define RTL92FE_RF_THER_REG		0x42u
+#define RTL92FE_RF_THER_TRIG_MASK	(BIT(17) | BIT(16))
+#define RTL92FE_RF_THER_TRIG_VAL	0x3u
+#define RTL92FE_RF_THER_VAL_MASK	0xfc00u
+#define RTL92FE_THER_AVG_WINDOW		4u
+#define RTL92FE_THER_AVG_MASK		(RTL92FE_THER_AVG_WINDOW - 1u)
+#define RTL92FE_THER_AVG_WEIGHT		4u
+#define RTL92FE_THER_DELTA_MAX		29
+#define RTL92FE_THER_DEFAULT_CH		6u
+
 void rtl92fe_thermal_reset(struct rtl92fe_priv *priv)
 {
 	priv->ther_triggered = false;
+	priv->ther_valid = false;
 	memset(priv->ther_avg, 0, sizeof(priv->ther_avg));
 	priv->ther_avg_idx = 0;
+	priv->ther_last_raw = 0;
 	priv->ther_cur = 0;
+	priv->ther_delta = 0;
+	priv->ther_last_jiffies = 0;
 	priv->ther_ofs_cck[0] = 0;
 	priv->ther_ofs_cck[1] = 0;
 	priv->ther_ofs_ofdm[0] = 0;
@@ -525,28 +540,31 @@ static u8 rtl92fe_thermal_avg(struct rtl92fe_priv *priv, u8 val)
 {
 	u32 avg_sum = 0, avg_cnt = 0;
 	u8 avg;
-	int i;
+	u32 i;
 
 	priv->ther_avg[priv->ther_avg_idx] = val;
-	priv->ther_avg_idx = (priv->ther_avg_idx + 1u) & 3u;
-	for (i = 0; i < 4; i++) {
+	priv->ther_avg_idx = (priv->ther_avg_idx + 1u) & RTL92FE_THER_AVG_MASK;
+	for (i = 0; i < RTL92FE_THER_AVG_WINDOW; i++) {
 		if (priv->ther_avg[i]) {
 			avg_sum += priv->ther_avg[i];
 			avg_cnt++;
 		}
 	}
-	avg = (u8)((avg_sum + (u32)val * 4u) / (avg_cnt + 4u));
+	avg = (u8)((avg_sum + (u32)val * RTL92FE_THER_AVG_WEIGHT) /
+		   (avg_cnt + RTL92FE_THER_AVG_WEIGHT));
 	priv->ther_cur = avg;
 	return avg;
 }
 
 static void rtl92fe_thermal_update_offsets(struct rtl92fe_priv *priv, u8 avg)
 {
-	int delta = abs((int)avg - (int)priv->cal.ther);
-	int idx = min_t(int, delta, 29);
+	int signed_delta = (int)avg - (int)priv->cal.ther;
+	int delta = abs(signed_delta);
+	int idx = min_t(int, delta, RTL92FE_THER_DELTA_MAX);
 	s8 new_cck[2], new_ofdm[2];
 	u8 ch;
 
+	priv->ther_delta = (s16)signed_delta;
 	if (avg >= priv->cal.ther) {
 		new_ofdm[0] = (s8)rfe3_delta_2ga_p[idx];
 		new_ofdm[1] = (s8)rfe3_delta_2gb_p[idx];
@@ -565,7 +583,8 @@ static void rtl92fe_thermal_update_offsets(struct rtl92fe_priv *priv, u8 avg)
 
 	memcpy(priv->ther_ofs_cck, new_cck, sizeof(new_cck));
 	memcpy(priv->ther_ofs_ofdm, new_ofdm, sizeof(new_ofdm));
-	ch = priv->cur_channel ? clamp_t(u8, priv->cur_channel, 1, 13) : 6;
+	ch = priv->cur_channel ? clamp_t(u8, priv->cur_channel, 1, 13) :
+				 RTL92FE_THER_DEFAULT_CH;
 	rtl92fe_program_txagc_etsi(priv, ch, priv->cur_bw);
 }
 
@@ -578,16 +597,23 @@ void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
 		return;
 
 	if (!priv->ther_triggered) {
-		rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
+		rtl92fe_set_rf_reg(priv, 0, RTL92FE_RF_THER_REG,
+				   RTL92FE_RF_THER_TRIG_MASK,
+				   RTL92FE_RF_THER_TRIG_VAL);
 		priv->ther_triggered = true;
 		return;
 	}
 
-	val = (u8)rtl92fe_get_rf_reg(priv, 0, 0x42, 0xfc00u);
-	rtl92fe_set_rf_reg(priv, 0, 0x42, BIT(17) | BIT(16), 0x3u);
+	val = (u8)rtl92fe_get_rf_reg(priv, 0, RTL92FE_RF_THER_REG,
+				     RTL92FE_RF_THER_VAL_MASK);
+	rtl92fe_set_rf_reg(priv, 0, RTL92FE_RF_THER_REG,
+			   RTL92FE_RF_THER_TRIG_MASK, RTL92FE_RF_THER_TRIG_VAL);
 	if (!val)
 		return;
 
+	priv->ther_last_raw = val;
+	priv->ther_last_jiffies = jiffies;
+	priv->ther_valid = true;
 	avg = rtl92fe_thermal_avg(priv, val);
 	rtl92fe_thermal_update_offsets(priv, avg);
 }

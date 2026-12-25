@@ -225,3 +225,257 @@ CONFIG_PON_RTL9603D=y
         print(f"Patched {kcfg_f}")
     else:
         print(f"Already patched {kcfg_f}")
+
+# 6. realtek-thermal.c: decode signed 19-bit Q8.10 fixed-point to millidegrees C + expose THERMAL_STS_1..4 RO sysfs attrs.
+thermal_f = ow / "target/linux/realtek/files-6.18/drivers/thermal/realtek-thermal.c"
+if thermal_f.is_file():
+    tms = thermal_f.read_text()
+    if "rtl9607_decode_mc" not in tms:
+        inc_anchor = "#include <linux/regmap.h>"
+        inc_new = inc_anchor + "\n#include <linux/sysfs.h>"
+        assert inc_anchor in tms, f"regmap include anchor not found in {thermal_f}"
+        tms = tms.replace(inc_anchor, inc_new, 1)
+
+        def_anchor = "#define RTL9607_TEMP_OUT_FLOAT\t\tGENMASK(9, 0)"
+        def_new = """#define RTL9607_THERMAL_STS_1\t\t0x17c
+#define RTL9607_THERMAL_STS_2\t\t0x180
+#define RTL9607_THERMAL_STS_3\t\t0x184
+#define RTL9607_THERMAL_STS_4\t\t0x188
+#define RTL9607_TEMP_OUT_FLOAT\t\tGENMASK(9, 0)
+#define RTL9607_TEMP_FRAC_BITS\t\t10U
+#define RTL9607_TEMP_TWO_COMP_BASE\tBIT(19)
+#define RTL9607_ADC_OUT_MASK\t\tGENMASK(21, 0)
+#define RTL9607_PWRON_OUT_MASK\t\tGENMASK(21, 0)
+#define RTL9607_PWRON_HIGH_MASK\t\tGENMASK(21, 19)
+#define RTL9607_PWRON_RDY\t\tBIT(22)"""
+        assert def_anchor in tms, f"RTL9607 define anchor not found in {thermal_f}"
+        tms = tms.replace(def_anchor, def_new, 1)
+
+        chip_struct_old = """struct realtek_thermal_chip {
+\tconst struct thermal_zone_device_ops *ops;
+\tint (*init)(struct regmap *regmap);
+};"""
+        chip_struct_new = """struct realtek_thermal_chip {
+\tconst struct thermal_zone_device_ops *ops;
+\tint (*init)(struct regmap *regmap);
+\tconst struct attribute_group *attr_group;
+};"""
+        assert chip_struct_old in tms, f"chip struct anchor not found in {thermal_f}"
+        tms = tms.replace(chip_struct_old, chip_struct_new, 1)
+
+        fn_old = """static int rtl9607_get_temp(struct thermal_zone_device *tz, int *res)
+{
+\tstruct realtek_thermal_priv *priv = thermal_zone_device_priv(tz);
+\tint offset = thermal_zone_get_offset(tz);
+\tint slope = thermal_zone_get_slope(tz);
+\tu32 val;
+\tint ret;
+
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_0, &val);
+\tif (ret)
+\t\treturn ret;
+
+\t/*
+\t * The temperature sensor output consist of sign at bit 18, integer part at bits 17~10
+\t * and fractional point with 0.5 scaling at bits 9~0.
+\t * For simplicity, we only care about the integer part.
+\t */
+\t*res = FIELD_GET(RTL9607_TEMP_OUT_INT, val) * slope + offset;
+
+\treturn 0;
+}"""
+        fn_new = """static int rtl9607_decode_mc(u32 raw)
+{
+\tu32 mag = raw & RTL9607_TEMP_OUT_MASK;
+\tbool neg = !!(mag & RTL9607_TEMP_OUT_SIGN);
+\tu32 int_part, frac_part;
+\tint mc;
+
+\tif (neg)
+\t\tmag = RTL9607_TEMP_TWO_COMP_BASE - mag;
+
+\tint_part = mag >> RTL9607_TEMP_FRAC_BITS;
+\tfrac_part = mag & RTL9607_TEMP_OUT_FLOAT;
+\tmc = (int)(int_part * MILLIDEGREE_PER_DEGREE +
+\t\t   ((frac_part * MILLIDEGREE_PER_DEGREE) >> RTL9607_TEMP_FRAC_BITS));
+\treturn neg ? -mc : mc;
+}
+
+static int rtl9607_get_temp(struct thermal_zone_device *tz, int *res)
+{
+\tstruct realtek_thermal_priv *priv = thermal_zone_device_priv(tz);
+\tint offset = thermal_zone_get_offset(tz);
+\tint slope = thermal_zone_get_slope(tz);
+\tint temp;
+\tu32 val;
+\tint ret;
+
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_0, &val);
+\tif (ret)
+\t\treturn ret;
+
+\ttemp = rtl9607_decode_mc(val);
+\t/* rtl960x.dtsi sets coefficients = <1000 0> for legacy integer-degree output. */
+\tif (slope == MILLIDEGREE_PER_DEGREE)
+\t\tslope = 1;
+\tif (check_mul_overflow(temp, slope, &temp) ||
+\t    check_add_overflow(temp, offset, &temp))
+\t\treturn -ERANGE;
+
+\t*res = temp;
+\treturn 0;
+}
+
+static ssize_t rtl9607_read_sts_mc(struct device *dev, u32 reg, char *buf)
+{
+\tstruct realtek_thermal_priv *priv = dev_get_drvdata(dev);
+\tu32 val;
+\tint ret;
+
+\tret = regmap_read(priv->regmap, reg, &val);
+\tif (ret)
+\t\treturn ret;
+
+\treturn sysfs_emit(buf, "%d\\n", rtl9607_decode_mc(val));
+}
+
+static ssize_t adc_raw_show(struct device *dev, struct device_attribute *attr,
+\t\t\t    char *buf)
+{
+\tstruct realtek_thermal_priv *priv = dev_get_drvdata(dev);
+\tu32 val;
+\tint ret;
+
+\t(void)attr;
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_1, &val);
+\tif (ret)
+\t\treturn ret;
+
+\treturn sysfs_emit(buf, "%u\\n", (u32)FIELD_GET(RTL9607_ADC_OUT_MASK, val));
+}
+static DEVICE_ATTR_RO(adc_raw);
+
+static ssize_t tm_max_mc_show(struct device *dev, struct device_attribute *attr,
+\t\t\t      char *buf)
+{
+\t(void)attr;
+\treturn rtl9607_read_sts_mc(dev, RTL9607_THERMAL_STS_2, buf);
+}
+static DEVICE_ATTR_RO(tm_max_mc);
+
+static ssize_t tm_min_mc_show(struct device *dev, struct device_attribute *attr,
+\t\t\t      char *buf)
+{
+\t(void)attr;
+\treturn rtl9607_read_sts_mc(dev, RTL9607_THERMAL_STS_3, buf);
+}
+static DEVICE_ATTR_RO(tm_min_mc);
+
+static ssize_t pwron_rdy_show(struct device *dev, struct device_attribute *attr,
+\t\t\t      char *buf)
+{
+\tstruct realtek_thermal_priv *priv = dev_get_drvdata(dev);
+\tu32 val;
+\tint ret;
+
+\t(void)attr;
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_4, &val);
+\tif (ret)
+\t\treturn ret;
+
+\treturn sysfs_emit(buf, "%u\\n", (val & RTL9607_PWRON_RDY) ? 1U : 0U);
+}
+static DEVICE_ATTR_RO(pwron_rdy);
+
+static ssize_t pwron_raw_show(struct device *dev, struct device_attribute *attr,
+\t\t\t      char *buf)
+{
+\tstruct realtek_thermal_priv *priv = dev_get_drvdata(dev);
+\tu32 val;
+\tint ret;
+
+\t(void)attr;
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_4, &val);
+\tif (ret)
+\t\treturn ret;
+
+\treturn sysfs_emit(buf, "%u\\n", (u32)FIELD_GET(RTL9607_PWRON_OUT_MASK, val));
+}
+static DEVICE_ATTR_RO(pwron_raw);
+
+static ssize_t pwron_mc_show(struct device *dev, struct device_attribute *attr,
+\t\t\t     char *buf)
+{
+\tstruct realtek_thermal_priv *priv = dev_get_drvdata(dev);
+\tu32 val;
+\tint ret;
+
+\t(void)attr;
+\tret = regmap_read(priv->regmap, RTL9607_THERMAL_STS_4, &val);
+\tif (ret)
+\t\treturn ret;
+\tif (!(val & RTL9607_PWRON_RDY))
+\t\treturn -EAGAIN;
+\tif (val & RTL9607_PWRON_HIGH_MASK)
+\t\treturn -ERANGE;
+
+\treturn sysfs_emit(buf, "%d\\n", rtl9607_decode_mc(val));
+}
+static DEVICE_ATTR_RO(pwron_mc);
+
+static struct attribute *rtl9607_thermal_attrs[] = {
+\t&dev_attr_adc_raw.attr,
+\t&dev_attr_tm_max_mc.attr,
+\t&dev_attr_tm_min_mc.attr,
+\t&dev_attr_pwron_rdy.attr,
+\t&dev_attr_pwron_raw.attr,
+\t&dev_attr_pwron_mc.attr,
+\tNULL,
+};
+
+static const struct attribute_group rtl9607_thermal_group = {
+\t.attrs = rtl9607_thermal_attrs,
+};"""
+        assert fn_old in tms, f"rtl9607_get_temp anchor not found in {thermal_f}"
+        tms = tms.replace(fn_old, fn_new, 1)
+
+        chip_old = """static const struct realtek_thermal_chip rtl9607_chip = {
+\t.ops = &rtl9607_ops,
+\t.init = rtl9607_thermal_init
+};"""
+        chip_new = """static const struct realtek_thermal_chip rtl9607_chip = {
+\t.ops = &rtl9607_ops,
+\t.init = rtl9607_thermal_init,
+\t.attr_group = &rtl9607_thermal_group,
+};"""
+        assert chip_old in tms, f"rtl9607_chip anchor not found in {thermal_f}"
+        tms = tms.replace(chip_old, chip_new, 1)
+
+        probe_old = """\tpriv->regmap = regmap;
+
+\tret = chip->init(priv->regmap);
+\tif (ret)
+\t\treturn ret;
+
+\ttzdev = devm_thermal_of_zone_register(dev, 0, priv, chip->ops);"""
+        probe_new = """\tpriv->regmap = regmap;
+\tplatform_set_drvdata(pdev, priv);
+
+\tret = chip->init(priv->regmap);
+\tif (ret)
+\t\treturn ret;
+
+\tif (chip->attr_group) {
+\t\tret = devm_device_add_group(dev, chip->attr_group);
+\t\tif (ret)
+\t\t\treturn ret;
+\t}
+
+\ttzdev = devm_thermal_of_zone_register(dev, 0, priv, chip->ops);"""
+        assert probe_old in tms, f"probe anchor not found in {thermal_f}"
+        tms = tms.replace(probe_old, probe_new, 1)
+
+        thermal_f.write_text(tms)
+        print(f"Patched {thermal_f}")
+    else:
+        print(f"Already patched {thermal_f}")

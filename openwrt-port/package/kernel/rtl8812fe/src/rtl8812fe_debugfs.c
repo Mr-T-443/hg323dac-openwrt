@@ -29,11 +29,27 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "tx_ok: %lu\n", snap.tx_ok);
 	seq_printf(s, "bcn_ok: %lu\n", snap.bcn_ok);
 	seq_printf(s, "bcn_err: %lu\n", snap.bcn_err);
+	seq_printf(s, "last_bcn_dw4: 0x%08x\n", snap.last_bcn_dw4);
+	seq_printf(s, "last_bcn_dw5: 0x%08x\n", snap.last_bcn_dw5);
+	seq_printf(s, "last_mgmt_dw4: 0x%08x\n", snap.last_mgmt_dw4);
+	seq_printf(s, "last_mgmt_dw5: 0x%08x\n", snap.last_mgmt_dw5);
+	seq_printf(s, "last_data_dw4: 0x%08x\n", snap.last_data_dw4);
+	seq_printf(s, "last_data_dw5: 0x%08x\n", snap.last_data_dw5);
+	seq_printf(s, "last_rx_rssi: %d\n", (int)snap.last_rx_rssi);
+	seq_printf(s, "last_rx_rate: 0x%02x\n", snap.last_rx_rate);
+	seq_printf(s, "last_rx_bw: %u\n", snap.last_rx_bw);
 	if (snap.regs_valid) {
 		seq_printf(s, "R_RCR: 0x%08x\n", snap.rcr);
 		seq_printf(s, "R_MSR: 0x%02x\n", snap.msr);
 		seq_printf(s, "R_CR: 0x%08x\n", snap.cr);
 		seq_printf(s, "R_HISR0: 0x%08x\n", snap.hisr0);
+		seq_printf(s, "R_DATA_SC: 0x%02x\n", snap.data_sc);
+		seq_printf(s, "R_WMAC_TRXPTCL_CTL: 0x%08x\n", snap.trxptcl_ctl);
+		seq_printf(s, "R_CCK_CHECK: 0x%08x\n", snap.cck_check);
+		seq_printf(s, "0x09b0: 0x%08x\n", snap.reg_09b0);
+		seq_printf(s, "0x1a00: 0x%08x\n", snap.reg_1a00);
+		seq_printf(s, "rf18_a: 0x%05x\n", snap.rf18_a);
+		seq_printf(s, "rf18_b: 0x%05x\n", snap.rf18_b);
 	}
 	return 0;
 }

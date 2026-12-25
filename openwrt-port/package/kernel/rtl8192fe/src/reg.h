@@ -45,8 +45,15 @@
 #define  BIT_BKDOK_MSK			BIT(5)
 #define  BIT_MGTDOK_MSK			BIT(6)
 #define  BIT_HIGHDOK_MSK		BIT(7)
+#define  BIT_C2HCMD_MSK			BIT(10)
+#define  BIT_HISR1_IND_MSK		BIT(11)
 #define  BIT_TXBCN0OK_MSK		BIT(25)
 #define  BIT_TXBCN0ERR_MSK		BIT(26)
+/* REG_HIMR1 (0x00b8) / REG_HISR1 (0x00bc) error interrupt bits (88XX / 8192E). */
+#define  BIT_FOVW_MSK			BIT(8)
+#define  BIT_TXFOVW_MSK			BIT(9)
+#define  BIT_RXERR_MSK			BIT(10)
+#define  BIT_TXERR_MSK			BIT(11)
 #define REG_PMC_DBG_CTRL2		0x00cc
 #define REG_EFUSE_ACCESS		0x00cf
 #define REG_SYS_CFG1			0x00f0
@@ -120,8 +127,12 @@
 #define REG_AMPDU_MAX_TIME		0x0456
 #define REG_BCNQ1_BDNY			0x0457
 #define REG_AMPDU_MAX_LENGTH		0x0458
+#define REG_TXRPT_CTRL			0x047c
 #define REG_DATA_SC			0x0483
+#define  DATA_SC_TXSC_20M_MASK		0x0fu
+#define  DATA_SC_TXSC_40M_SHIFT		4
 #define REG_MAX_AGGR_NUM		0x04ca
+#define REG_PTCL_TX_RPT			0x04f0
 #define REG_BCNTCFG			0x0510
 #define REG_SIFS			0x0514
 #define REG_SLOT			0x051b
@@ -171,6 +182,10 @@
 #define REG_MBIDCAMCFG_2		0x062c
 #define REG_USTIME_EDCA			0x0638
 #define REG_EIFS			0x0642
+#define REG_WMAC_TRXPTCL_CTL		0x0668
+#define  BIT_WMAC_TRXPTCL_RFMOD_40M	BIT(7)
+#define  BIT_WMAC_TRXPTCL_RFMOD_80M	BIT(8)
+#define  WMAC_TRXPTCL_RFMOD_MASK	(BIT_WMAC_TRXPTCL_RFMOD_40M | BIT_WMAC_TRXPTCL_RFMOD_80M)
 #define REG_SECCFG			0x0680
 #define REG_RXFLTMAP0			0x06a0
 #define REG_RXFLTMAP1			0x06a2
@@ -246,7 +261,8 @@ struct rtl92fe_tx_desc {
 #define TXDESC_QSEL_HIGH		17
 #define TXDESC_QSEL_MGT			18
 
-/* TX Descriptor dword 3/4 rate and fallback fields (88XX / 8192F 40-byte). */
+/* TX Descriptor dword 2/3/4/5/6 fields (88XX / 8192F 40-byte). */
+#define TX_DW2_SPE_RPT			BIT(19)
 #define TX_DW3_USERATE			BIT(8)
 #define TX_DW3_DISRTSFB			BIT(9)
 #define TX_DW3_DISDATAFB		BIT(10)
@@ -260,6 +276,33 @@ struct rtl92fe_tx_desc {
 #define TX_DW4_RETRY_LIMIT_EN		BIT(17)
 #define TX_DW4_RETRY_LIMIT_SHIFT	18
 #define TX_DW4_RTS_RATE_SHIFT		24
+#define TX_DW5_DATA_SC_MASK		0x0fu
+#define TX_DW5_DATA_SHORT		BIT(4)
+#define TX_DW5_DATA_BW_SHIFT		5
+#define TX_DW5_DATA_BW_40M		(1u << TX_DW5_DATA_BW_SHIFT)
+#define TX_DW5_DATA_STBC_SHIFT		8
+#define TX_DW5_TX_ANT_SHIFT		24
+#define TX_DW6_SW_DEFINE_MASK		0xfffu
+#define TX_DW6_SW_DEFINE_SHIFT		0
+#define TX_DW6_SW_DEFINE_CCX_MASK	0xffu
+
+/* TX_DW5_DATA_SC values from HalComTXDesc.h (note: 8192cd txsc_20 uses 1=upper, 2=lower). */
+#define TX_DATASC_DONT_CARE		0u
+#define TX_DATASC_UPPER			1u
+#define TX_DATASC_LOWER			2u
+#define TX_DATASC_DUPLICATE		3u
+
+/* RX Descriptor dword 2 C2H packet indicator and 88XX C2H event IDs. */
+#define RX_DW2_C2HPKT			BIT(28)
+#define RTL92FE_C2H_MAX_LEN		256u
+#define C2H_88XX_TX_REPORT		0x03u
+#define C2H_88XX_TX_RATE		0x04u
+#define C2H_88XX_TX_RETRY		0x0du
+#define C2H_88XX_EXTEND_IND		0xffu
+#define EXTEND_C2H_88XX_CCX_RPT		0x0fu
+#define C2H_TX_RATE_PKT_MIN_LEN		14u
+#define C2H_TX_RETRY_PKT_MIN_LEN	11u
+#define C2H_CCX_RPT_PKT_LEN		20u
 
 enum rtl92fe_hw_rate {
 	HW_RATE_1M = 0x00,

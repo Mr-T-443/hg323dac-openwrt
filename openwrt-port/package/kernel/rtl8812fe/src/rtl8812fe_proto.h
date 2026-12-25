@@ -233,4 +233,210 @@ static inline bool rtl8812fe_cal_power(const struct rtl8812fe_cal *cal, size_t p
 	return true;
 }
 
+#define RTL8812FE_BW_20MHZ		0U
+#define RTL8812FE_BW_40MHZ		1U
+#define RTL8812FE_BW_80MHZ		2U
+
+#define RTL8812FE_TXSC_DONT_CARE	0U
+#define RTL8812FE_TXSC_20_B_40_A	1U /* 20M upper in 40M / 20_B_40_A in 80M */
+#define RTL8812FE_TXSC_20_A_40_B	2U /* 20M lower in 40M / 20_A_40_B in 80M */
+#define RTL8812FE_TXSC_20_A_40_A	3U /* 20M upmost in 80M */
+#define RTL8812FE_TXSC_20_B_40_B	4U /* 20M lowest in 80M */
+#define RTL8812FE_TXSC_40_A		9U /* 40M upper in 80M */
+#define RTL8812FE_TXSC_40_B		10U /* 40M lower in 80M */
+
+#define RTL8812FE_TX_RATE_6M		0x04U
+#define RTL8812FE_TX_RATE_54M		0x0bU
+#define RTL8812FE_TX_RATE_MCS0		0x0cU
+#define RTL8812FE_TX_RATE_MCS15		0x1bU
+#define RTL8812FE_TX_RATE_VHT1SS_MCS0	0x2cU
+#define RTL8812FE_TX_RATE_VHT1SS_MCS9	0x35U
+#define RTL8812FE_TX_RATE_VHT2SS_MCS0	0x36U
+#define RTL8812FE_TX_RATE_VHT2SS_MCS9	0x3fU
+
+#define RTL8812FE_TX_DW3_USERATE	(1U << 8)
+#define RTL8812FE_TX_DW3_DISDATAFB	(1U << 10)
+#define RTL8812FE_TX_DW3_RTSEN		(1U << 12)
+#define RTL8812FE_TX_DW4_DATA_FB_SH	8U
+#define RTL8812FE_TX_DW4_RTS_FB_SH	13U
+#define RTL8812FE_TX_DW4_RTY_LMT_EN	(1U << 17)
+#define RTL8812FE_TX_DW4_RTSRATE_SH	24U
+#define RTL8812FE_TX_DW5_DATA_SHORT	(1U << 4)
+#define RTL8812FE_TX_DW5_DATA_BW_SH	5U
+#define RTL8812FE_TX_DW5_TX_ANT_SH	24U
+#define RTL8812FE_TX_ANT_AB		3U
+
+#define RTL8812FE_TX_RC_MCS		(1U << 0)
+#define RTL8812FE_TX_RC_VHT_MCS		(1U << 1)
+#define RTL8812FE_TX_RC_SHORT_GI	(1U << 2)
+#define RTL8812FE_TX_RC_BW_40		(1U << 3)
+#define RTL8812FE_TX_RC_BW_80		(1U << 4)
+#define RTL8812FE_TX_RC_USE_RTS		(1U << 5)
+
+struct rtl8812fe_tx_rate_spec {
+	int idx;
+	u8 vht_mcs;
+	u8 vht_nss;
+	u32 flags;
+};
+
+struct rtl8812fe_tx_dw345 {
+	u32 dw3;
+	u32 dw4;
+	u32 dw5;
+};
+
+static inline u8 rtl8812fe_tx_data_sc_byte(u8 pri20, u8 pri40)
+{
+	return (u8)((pri20 & 0x0fU) | ((pri40 & 0x0fU) << 4));
+}
+
+static inline bool rtl8812fe_tx_pri80(u32 adiff, bool above, u8 *pri20, u8 *pri40)
+{
+	if (adiff == 30U) {
+		*pri20 = above ? RTL8812FE_TXSC_20_A_40_A : RTL8812FE_TXSC_20_B_40_B;
+		*pri40 = above ? RTL8812FE_TXSC_40_A : RTL8812FE_TXSC_40_B;
+		return true;
+	}
+	if (adiff == 10U) {
+		*pri20 = above ? RTL8812FE_TXSC_20_B_40_A : RTL8812FE_TXSC_20_A_40_B;
+		*pri40 = above ? RTL8812FE_TXSC_40_A : RTL8812FE_TXSC_40_B;
+		return true;
+	}
+	return false;
+}
+
+static inline bool rtl8812fe_tx_pri_wide(u8 hw_bw, u32 pri_freq, u32 center_freq,
+					 u8 *pri20, u8 *pri40)
+{
+	bool above = pri_freq > center_freq;
+	u32 adiff = above ? pri_freq - center_freq : center_freq - pri_freq;
+
+	if (hw_bw == RTL8812FE_BW_40MHZ) {
+		if (adiff != 10U)
+			return false;
+		*pri20 = above ? RTL8812FE_TXSC_20_B_40_A : RTL8812FE_TXSC_20_A_40_B;
+		return true;
+	}
+	if (hw_bw == RTL8812FE_BW_80MHZ)
+		return rtl8812fe_tx_pri80(adiff, above, pri20, pri40);
+	return false;
+}
+
+static inline bool rtl8812fe_tx_pri_idx(u8 hw_bw, u32 pri_freq, u32 center_freq,
+					u8 *pri20, u8 *pri40)
+{
+	if (!pri20 || !pri40)
+		return false;
+	*pri20 = RTL8812FE_TXSC_DONT_CARE;
+	*pri40 = RTL8812FE_TXSC_DONT_CARE;
+	if (hw_bw == RTL8812FE_BW_20MHZ)
+		return !center_freq || pri_freq == center_freq;
+	if (!pri_freq || !center_freq)
+		return false;
+	return rtl8812fe_tx_pri_wide(hw_bw, pri_freq, center_freq, pri20, pri40);
+}
+
+static inline u8 rtl8812fe_tx_hw_rate(const struct rtl8812fe_tx_rate_spec *r)
+{
+	u8 idx;
+
+	if (!r || r->idx < 0)
+		return RTL8812FE_TX_RATE_6M;
+	if (r->flags & RTL8812FE_TX_RC_VHT_MCS) {
+		u8 mcs = r->vht_mcs > 9U ? 9U : r->vht_mcs;
+
+		return (u8)((r->vht_nss >= 2U ? RTL8812FE_TX_RATE_VHT2SS_MCS0 :
+						RTL8812FE_TX_RATE_VHT1SS_MCS0) + mcs);
+	}
+	idx = (u8)(r->idx > 15 ? 15 : r->idx);
+	if (r->flags & RTL8812FE_TX_RC_MCS)
+		return (u8)(RTL8812FE_TX_RATE_MCS0 + idx);
+	return (u8)(RTL8812FE_TX_RATE_6M + (idx > 7U ? 7U : idx));
+}
+
+static inline u8 rtl8812fe_tx_req_bw(const struct rtl8812fe_tx_rate_spec *r)
+{
+	u32 flags;
+
+	if (!r || r->idx < 0)
+		return RTL8812FE_BW_20MHZ;
+	flags = r->flags;
+	if ((flags & RTL8812FE_TX_RC_VHT_MCS) && (flags & RTL8812FE_TX_RC_BW_80))
+		return RTL8812FE_BW_80MHZ;
+	if ((flags & (RTL8812FE_TX_RC_MCS | RTL8812FE_TX_RC_VHT_MCS)) &&
+	    (flags & (RTL8812FE_TX_RC_BW_40 | RTL8812FE_TX_RC_BW_80)))
+		return RTL8812FE_BW_40MHZ;
+	return RTL8812FE_BW_20MHZ;
+}
+
+static inline void rtl8812fe_tx_data_bw_sc(u8 ch_bw, u8 pri20, u8 pri40,
+					   const struct rtl8812fe_tx_rate_spec *r,
+					   u8 *data_bw, u8 *data_sc)
+{
+	u8 cap = ch_bw > RTL8812FE_BW_80MHZ ? RTL8812FE_BW_20MHZ : ch_bw;
+	u8 bw = rtl8812fe_tx_req_bw(r);
+
+	if (bw > cap)
+		bw = cap;
+	*data_bw = bw;
+	if (bw == cap)
+		*data_sc = RTL8812FE_TXSC_DONT_CARE;
+	else if (bw == RTL8812FE_BW_40MHZ)
+		*data_sc = pri40 & 0x0fU;
+	else
+		*data_sc = pri20 & 0x0fU;
+}
+
+static inline void rtl8812fe_tx_bcn_dw345(u8 ch_bw, u8 pri20,
+					  struct rtl8812fe_tx_dw345 *out)
+{
+	u8 sc = ch_bw == RTL8812FE_BW_20MHZ ? RTL8812FE_TXSC_DONT_CARE :
+					      (u8)(pri20 & 0x0fU);
+
+	if (!out)
+		return;
+	out->dw3 = RTL8812FE_TX_DW3_USERATE | RTL8812FE_TX_DW3_DISDATAFB;
+	out->dw4 = RTL8812FE_TX_RATE_6M |
+		   (RTL8812FE_TX_RATE_6M << RTL8812FE_TX_DW4_RTS_FB_SH) |
+		   (RTL8812FE_TX_RATE_6M << RTL8812FE_TX_DW4_RTSRATE_SH);
+	out->dw5 = (u32)sc | (RTL8812FE_TX_ANT_AB << RTL8812FE_TX_DW5_TX_ANT_SH);
+}
+
+static inline void rtl8812fe_tx_mgmt_dw345(u8 ch_bw, u8 pri20, bool is_bmc_data,
+					   struct rtl8812fe_tx_dw345 *out)
+{
+	if (!out)
+		return;
+	rtl8812fe_tx_bcn_dw345(ch_bw, pri20, out);
+	if (is_bmc_data)
+		out->dw4 |= RTL8812FE_TX_DW4_RTY_LMT_EN;
+}
+
+static inline void rtl8812fe_tx_data_dw345(u8 ch_bw, u8 pri20, u8 pri40,
+					   const struct rtl8812fe_tx_rate_spec *r,
+					   struct rtl8812fe_tx_dw345 *out)
+{
+	u8 data_bw = RTL8812FE_BW_20MHZ;
+	u8 data_sc = RTL8812FE_TXSC_DONT_CARE;
+	u32 flags = r ? r->flags : 0U;
+
+	if (!out)
+		return;
+	rtl8812fe_tx_data_bw_sc(ch_bw, pri20, pri40, r, &data_bw, &data_sc);
+	out->dw3 = RTL8812FE_TX_DW3_USERATE;
+	if (flags & RTL8812FE_TX_RC_USE_RTS)
+		out->dw3 |= RTL8812FE_TX_DW3_RTSEN;
+	out->dw4 = (u32)rtl8812fe_tx_hw_rate(r) |
+		   (RTL8812FE_TX_RATE_6M << RTL8812FE_TX_DW4_DATA_FB_SH) |
+		   (RTL8812FE_TX_RATE_6M << RTL8812FE_TX_DW4_RTS_FB_SH) |
+		   (RTL8812FE_TX_RATE_6M << RTL8812FE_TX_DW4_RTSRATE_SH);
+	out->dw5 = (u32)(data_sc & 0x0fU) |
+		   ((u32)(data_bw & 0x03U) << RTL8812FE_TX_DW5_DATA_BW_SH) |
+		   (RTL8812FE_TX_ANT_AB << RTL8812FE_TX_DW5_TX_ANT_SH);
+	if ((flags & RTL8812FE_TX_RC_SHORT_GI) &&
+	    (flags & (RTL8812FE_TX_RC_MCS | RTL8812FE_TX_RC_VHT_MCS)))
+		out->dw5 |= RTL8812FE_TX_DW5_DATA_SHORT;
+}
+
 #endif

@@ -42,6 +42,30 @@ static void rtl92fe_dbg_stats_counters(struct seq_file *s, struct rtl92fe_priv *
 		   (s64)atomic64_read(&priv->tx_bench_assumed_ack_cnt));
 	seq_printf(s, "bcn_desc_busy: %lld\n",
 		   (s64)atomic64_read(&priv->bcn_desc_busy_cnt));
+	seq_printf(s, "last_data_tx_rate: 0x%02x last_data_tx_bw: %u last_data_tx_mcs: %d last_data_tx_sc: %u\n",
+		   READ_ONCE(priv->last_data_tx_rate),
+		   READ_ONCE(priv->last_data_tx_bw),
+		   READ_ONCE(priv->last_data_tx_mcs),
+		   READ_ONCE(priv->last_data_tx_sc));
+	seq_printf(s, "last_data_tx_dw: dw3=0x%08x dw4=0x%08x dw5=0x%08x\n",
+		   READ_ONCE(priv->last_data_tx_dw3),
+		   READ_ONCE(priv->last_data_tx_dw4),
+		   READ_ONCE(priv->last_data_tx_dw5));
+	seq_printf(s, "tx_data_seeded_cnt: %lld tx_data_hw_ra_cnt: %lld\n",
+		   (s64)atomic64_read(&priv->tx_data_seeded_cnt),
+		   (s64)atomic64_read(&priv->tx_data_hw_ra_cnt));
+	seq_printf(s, "c2h_rx_cnt: %llu c2h_last_cmd: 0x%02x c2h_last_seq: %u c2h_malformed_cnt: %llu c2h_irq_cnt: %llu\n",
+		   READ_ONCE(priv->rx_c2h_cnt), READ_ONCE(priv->c2h_last_cmd),
+		   READ_ONCE(priv->c2h_last_seq), READ_ONCE(priv->c2h_malformed_cnt),
+		   READ_ONCE(priv->c2h_irq_cnt));
+	seq_printf(s, "c2h_ccx_ok_cnt: %llu c2h_ccx_fail_cnt: %llu c2h_ccx_last_macid: %u c2h_ccx_last_swdef: %u c2h_ccx_last_state: %u\n",
+		   READ_ONCE(priv->c2h_ccx_ok_cnt), READ_ONCE(priv->c2h_ccx_fail_cnt),
+		   READ_ONCE(priv->c2h_ccx_last_macid), READ_ONCE(priv->c2h_ccx_last_swdef),
+		   READ_ONCE(priv->c2h_ccx_last_state));
+	seq_printf(s, "c2h_txrpt_cnt: %llu c2h_txrpt_ok_cnt: %llu c2h_txrpt_fail_cnt: %llu c2h_txrpt_last_macid: %u c2h_txrpt_last_rate: 0x%02x c2h_txretry_cnt: %llu\n",
+		   READ_ONCE(priv->c2h_txrpt_cnt), READ_ONCE(priv->c2h_txrpt_ok_cnt),
+		   READ_ONCE(priv->c2h_txrpt_fail_cnt), READ_ONCE(priv->c2h_txrpt_last_macid),
+		   READ_ONCE(priv->c2h_txrpt_last_rate), READ_ONCE(priv->c2h_txretry_cnt));
 	seq_printf(s, "rx_host_idx: %u rx_tag: 0x%04x lck_ok: %u iqk_ok: %u\n",
 		   priv->rxq.host_idx, priv->rxq.rx_tag,
 		   priv->lck_ok ? 1 : 0, priv->iqk_ok ? 1 : 0);
@@ -114,6 +138,14 @@ static void rtl92fe_dbg_stats_live(struct seq_file *s, struct rtl92fe_priv *priv
 	seq_printf(s, "retry_limit: 0x%04x ampdu_retry: %u\n",
 		   rtl_r16(priv, REG_RETRY_LIMIT),
 		   (unsigned int)!!(fwhw & FWHW_TXQ_CTRL_AMPDU_RETRY));
+	{
+		u32 trxptcl = rtl_r32(priv, REG_WMAC_TRXPTCL_CTL);
+
+		seq_printf(s, "data_sc: 0x%02x wmac_trxptcl: 0x%08x rfmod40: %u himr1: 0x%08x\n",
+			   rtl_r8(priv, REG_DATA_SC), trxptcl,
+			   (unsigned int)!!(trxptcl & BIT_WMAC_TRXPTCL_RFMOD_40M),
+			   rtl_r32(priv, REG_HIMR1));
+	}
 	seq_printf(s, "dwbcn208: 0x%08x bcntcfg510: 0x%08x tbtt540: 0x%08x bcnsp554: 0x%08x\n",
 		   rtl_r32(priv, REG_DWBCN0_CTRL),
 		   rtl_r32(priv, REG_BCNTCFG),
@@ -206,6 +238,46 @@ static int rtl92fe_dbg_cal_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(rtl92fe_dbg_cal);
 
+static const char *rtl92fe_ht40_label(const struct rtl92fe_priv *priv)
+{
+	if (!priv->cur_bw)
+		return "HT20";
+	if (priv->cur_primary_ch == 2)
+		return "HT40+";
+	if (priv->cur_primary_ch == 1)
+		return "HT40-";
+	return "HT40?";
+}
+
+static int rtl92fe_dbg_sta_info_show(struct seq_file *s, void *unused)
+{
+	struct rtl92fe_priv *priv = s->private;
+	u8 i;
+
+	mutex_lock(&priv->conf_mutex);
+	seq_printf(s, "mode: %s ch=%u pri_ch=%u bw=%u pri_idx=%u\n",
+		   rtl92fe_ht40_label(priv), priv->cur_channel, priv->cur_rx_ch,
+		   priv->cur_bw ? 40u : 20u, priv->cur_primary_ch);
+	for (i = 1; i < RTL92FE_MAX_MACIDS; i++) {
+		const struct rtl92fe_sta *rsta = priv->stas[i];
+
+		if (!rsta || !rsta->valid)
+			continue;
+		seq_printf(s, "macid=%u addr=%pM ht=%u bw=%u mcs_mask=%02x,%02x ampdu_tid=0x%04x last_tx_rate=0x%02x last_tx_bw=%u last_tx_mcs=%d\n",
+			   rsta->macid, rsta->addr,
+			   rsta->ht_supported ? 1u : 0u,
+			   rsta->bw40 ? 40u : 20u,
+			   rsta->mcs_mask[0], rsta->mcs_mask[1],
+			   READ_ONCE(rsta->ampdu_tid_mask),
+			   READ_ONCE(rsta->last_tx_rate),
+			   READ_ONCE(rsta->last_tx_bw),
+			   READ_ONCE(rsta->last_tx_mcs));
+	}
+	mutex_unlock(&priv->conf_mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(rtl92fe_dbg_sta_info);
+
 void rtl92fe_debugfs_init(struct rtl92fe_priv *priv)
 {
 	if (!priv->hw->wiphy->debugfsdir)
@@ -220,6 +292,8 @@ void rtl92fe_debugfs_init(struct rtl92fe_priv *priv)
 			    &rtl92fe_dbg_stats_fops);
 	debugfs_create_file("cal", 0444, priv->dbgfs_dir, priv,
 			    &rtl92fe_dbg_cal_fops);
+	debugfs_create_file("sta_info", 0444, priv->dbgfs_dir, priv,
+			    &rtl92fe_dbg_sta_info_fops);
 }
 
 void rtl92fe_debugfs_exit(struct rtl92fe_priv *priv)

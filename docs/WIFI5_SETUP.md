@@ -2,11 +2,11 @@
 
 Setup guide for staging and enabling the 5 GHz `RTL8812FR` (`10ec:f812`, `pcie0`, `HAL 8812FE`) radio alongside the built-in 2.4 GHz `RTL8192FR` (`10ec:818c`, `pcie1`) radio on **Netlink / V-SOL `HG323DAC` HW V4.1** using [`hg323dac-dualband-router.config`](../openwrt-port/config/hg323dac-dualband-router.config).
 
-> **Live status** — Both configured APs started automatically in about 30 seconds on CI image `51748868730` (`1c1ad13`). A phone completed WPA2, received a DHCP lease and exchanged traffic on each band. **Start with HT20** on channels 6 and 36 to reproduce the [live test](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof). Wide-channel reliability and throughput remain under test.
+> **Live status** — Both configured APs started automatically in about 30 seconds on CI image `51748868730` (`1c1ad13`). On CI image `51759454801` (`7508a3b`), 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump) and 2.4 GHz recorded **`3.5 ms`** ping / **`-30 dBm`** / **`0`** drops. **Start with HT20** on channels 6 and 36 to reproduce the [live test](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof); `HT40+`/`VHT80` TX invisibility is tracked below. Use [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) for repeatable SSH bench checks.
 >
 > Optical laser TX stays off by default (`laser=0`, `gpio0-2` and `gpio0-4` high). Never commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, `r15-8192fe-cal.bin`, stock HS XML exports, MAC addresses, IP addresses other than the documented bench addresses, LOIDs, credentials, or Wi-Fi passphrases. HW V4.1 has **no physical USB connector** populated (USB drivers are intentionally omitted).
 
-**Related:** [2.4 GHz Wi-Fi Setup](WIFI24_SETUP.md) · [Installation & Recovery](INSTALLATION.md) · [Phase 6 RTL8812FR Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 RTL8812FR Bench Runbook](PHASE6_RTL8812FR_TESTING.md) · [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [`tools/gen_8812fe_cal.py`](../tools/gen_8812fe_cal.py) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts)
+**Related:** [2.4 GHz Wi-Fi Setup](WIFI24_SETUP.md) · [Installation & Recovery](INSTALLATION.md) · [Phase 6 RTL8812FR Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 RTL8812FR Bench Runbook](PHASE6_RTL8812FR_TESTING.md) · [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) · [`tools/gen_8812fe_cal.py`](../tools/gen_8812fe_cal.py) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts)
 
 ---
 
@@ -35,7 +35,7 @@ The native `mac80211` driver ([`rtl8812fe_mac80211.c`](../openwrt-port/package/k
   - `VHT`: `MAX_MPDU_LENGTH_11454`, `SHORT_GI_80`, `RXLDPC`, **2SS MCS `0–9`** (`rx_mcs_map=tx_mcs_map=0xfffa`).
   - Interface limits: `max_interfaces=2` (`1` AP + `1` STA), `num_different_channels=1`.
 - **Bring-up progression** — Verify `HT20` on channel 36 first. Treat `HT40+` (36/40) and `VHT80` (center 42) as experiments. Set the actual two-letter country code for your location. The vendor `TXPWR_LMT` table lacks an `IN` column, so runtime TX power limits depend on `wireless-regdb`.
-- **No `debugfs` entries yet:** Unlike `rtl8192fe`, `rtl8812fe_mac80211.c` does not currently export `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/*`; use `iw`, `hostapd`/`logread`, and `dmesg` counters (Section 6).
+- **`debugfs` & `PHYSTS` (merged in `60fe22f`):** `cc55343` wired `PHYSTS` RX metadata and added read-only `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/stats` (live verification pending on the next CI image). On older images without it, use `iw`, `hostapd`/`logread`, and `dmesg` counters (Section 6).
 
 ### 2.1 VHT80 support in wpad-basic-mbedtls
 
@@ -149,7 +149,12 @@ Apply the configuration once with `wifi reload`. For the automatic startup check
 
 On `1c1ad13`, both APs ran at `20 dBm`. The phone completed authentication, association, the WPA2 four-way handshake (`RSN/CCMP`) and DHCP on each band. The APs counted 1431 RX / 186 TX packets on `phy0-ap0` (channel 6) and 319 RX / 47 TX on `phy1-ap0` (channel 36). The 5 GHz phone answered 4/4 pings with 0% loss.
 
-For a [width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison), change only the 5 GHz `htmode` to `HT40+` or `VHT80` in separate trials. Verify the actual width with `iw dev`, repeat the join and traffic checks, then restore `HT20`. All three widths recorded zero beacon errors, but the wider modes showed less traffic.
+On CI image `51759454801` (`7508a3b`):
+- 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8 on `1c1ad13`).
+- 2.4 GHz recorded **`3.5 ms`** ping, **`-30 dBm`** signal, and **`0`** drops.
+- `HT40+`/`VHT80` logged RX **`+50`** OK, but TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+
+For a [width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison), use `./tools/bench_wifi.sh ab-widths 10` (which cycles `HT20`/`HT40+`/`VHT80` and restores the original `htmode` via trap) or change only the 5 GHz `htmode` manually, verify the actual width with `iw dev`, and restore `HT20`.
 
 ### Live VHT80 result
 

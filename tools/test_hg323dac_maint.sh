@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Host-only tests. Run a copy with device paths rooted in an empty fixture.
 set -euo pipefail
-unset LASER MAC_SET TRACKING EXPECTED_ACTIONS UCI_FAIL
+unset LASER MAC_SET TRACKING EXPECTED_ACTIONS UCI_FAIL OAMD_MODE WAN_UP
 cd "$(dirname "$0")/.."
 helper=openwrt-port/target/linux/realtek/base-files/usr/sbin/hg323dac-maint
 root=$(mktemp -d "$PWD/.maint-test.XXXXXXXX")
@@ -43,7 +43,40 @@ case "${0#./} $*" in
         [ "${TRACKING:-}" = unsynced ] || exit 1
         printf 'Leap status: Not synchronised\nStratum: 0\n' ;;
     'bin/ip -4 route show default') exit 1 ;;
-    'usr/sbin/oamd -s'|'usr/sbin/pon-track -c') exit 1 ;;
+    'usr/sbin/oamd -s')
+        case "${OAMD_MODE:-fail}" in
+            up_ok)
+                printf 'state up\nregistered 1\noam_complete 1\nauth ok\n' ;;
+            up_unreg)
+                printf 'state up\nregistered 0\noam_complete 1\nauth ok\n' ;;
+            up_no_oam)
+                printf 'state up\nregistered 1\noam_complete 0\nauth ok\n' ;;
+            operational)
+                printf 'state OPERATIONAL\n' ;;
+            down)
+                printf 'state down\nregistered 0\noam_complete 0\n' ;;
+            registering)
+                printf 'state registering\nregistered 0\noam_complete 0\n' ;;
+            garbage)
+                printf 'not valid status output\nstate upx\n' ;;
+            empty)
+                ;;
+            *)
+                exit 1 ;;
+        esac ;;
+    'usr/sbin/pon-track -c') exit 1 ;;
+    'bin/ubus call network.interface.wan status')
+        if [ "${WAN_UP:-0}" = "1" ]; then
+            printf '{"up":true}\n'
+        else
+            printf '{"up":false}\n'
+        fi ;;
+    'bin/jsonfilter -e @.up')
+        if [ "${WAN_UP:-0}" = "1" ]; then
+            echo true
+        else
+            echo false
+        fi ;;
     'etc/init.d/oamd restart'|'sbin/ifup wan')
         echo "${0#./} $*" >> actions
         exit 1 ;;
@@ -95,4 +128,51 @@ check 0 'tx_safety tripped; refusing reconnect' reconnect
 echo 'tx_safety: tripped=0' > "$debug/status"
 EXPECTED_ACTIONS=$'etc/init.d/oamd restart\nsbin/ifup wan' check 0 'bringing up wan' reconnect
 check 0 'backing off (30s remaining)' reconnect
-echo 'PASS: hg323dac-maint usage, ntp-check, pon-health, reconnect and safety guards'
+
+# Wire ubus/jsonfilter stubs for full OAM/WAN matrix regression tests.
+ln -s ../stub bin/ubus
+ln -s ../stub bin/jsonfilter
+
+# 1. Healthy live oamd format: state up + registered 1 + oam_complete 1 + wan UP => NO restart, reset backoff
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=up_ok WAN_UP=1 check 0 'OAM healthy and wan UP; nothing to do' reconnect
+[[ ! -e tmp/hg323dac-maint.backoff ]] || fail "backoff not reset on healthy session"
+
+# 2. pon-health surfaces oam_complete line from real oamd format
+OAMD_MODE=up_ok check 0 $'state up\nregistered 1\noam_complete 1\nauth ok' pon-health
+
+# 3. Legacy compat format: state OPERATIONAL + wan UP => NO restart
+OAMD_MODE=operational WAN_UP=1 check 0 'OAM healthy and wan UP; nothing to do' reconnect
+
+# 4. state up + registered 0 + wan UP => MUST restart oamd only
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=up_unreg WAN_UP=1 EXPECTED_ACTIONS='etc/init.d/oamd restart' check 0 'restarting oamd' reconnect
+
+# 5. state up + oam_complete 0 + wan UP => MUST restart oamd only
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=up_no_oam WAN_UP=1 EXPECTED_ACTIONS='etc/init.d/oamd restart' check 0 'restarting oamd' reconnect
+
+# 6. state down + wan UP => MUST restart oamd only
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=down WAN_UP=1 EXPECTED_ACTIONS='etc/init.d/oamd restart' check 0 'restarting oamd' reconnect
+
+# 7. state registering + wan DOWN => MUST restart oamd AND ifup wan
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=registering WAN_UP=0 EXPECTED_ACTIONS=$'etc/init.d/oamd restart\nsbin/ifup wan' check 0 'bringing up wan' reconnect
+
+# 8. empty or garbage oamd output + wan UP => MUST restart oamd only
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=empty WAN_UP=1 EXPECTED_ACTIONS='etc/init.d/oamd restart' check 0 'restarting oamd' reconnect
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=garbage WAN_UP=1 EXPECTED_ACTIONS='etc/init.d/oamd restart' check 0 'restarting oamd' reconnect
+
+# 9. Healthy OAM + wan DOWN => MUST ifup wan only (must NOT restart oamd)
+rm -f tmp/hg323dac-maint.backoff
+OAMD_MODE=up_ok WAN_UP=0 EXPECTED_ACTIONS='sbin/ifup wan' check 0 'bringing up wan' reconnect
+
+# 10. Safety guard: laser=0 must remain no-op even when OAM and WAN are down
+rm -f tmp/hg323dac-maint.backoff
+LASER=0 OAMD_MODE=down WAN_UP=0 check 0 'laser!=1; safe no-op' reconnect
+[[ ! -e tmp/hg323dac-maint.backoff ]] || fail "backoff started with laser=0"
+
+echo 'PASS: hg323dac-maint usage, ntp-check, pon-health, reconnect, oamd format matrix and safety guards'

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Standalone host C11 test for RTL8192FE TXDESC DW3/DW4 rate & fallback invariants. */
+/* Standalone host C11 test for RTL8192FE TXDESC DW2-DW6, HT40+, and C2H parsers. */
 #include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define SEED				0x8192fe01U
-#define FUZZ_ITERS			100000U
+#define FUZZ_ITERS			250000U
 
 #if defined(__GNUC__) || defined(__clang__)
 #define TEST_NOINLINE __attribute__((noinline))
@@ -16,7 +17,20 @@
 #endif
 
 /* Exact constants mirrored from openwrt-port/package/kernel/rtl8192fe/src/reg.h. */
+#define BIT_C2HCMD_MSK			(1U << 10)
+#define BIT_HISR1_IND_MSK		(1U << 11)
+#define BIT_FOVW_MSK			(1U << 8)
+#define BIT_TXFOVW_MSK			(1U << 9)
+#define BIT_RXERR_MSK			(1U << 10)
+#define BIT_TXERR_MSK			(1U << 11)
 #define FWHW_TXQ_CTRL_AMPDU_RETRY	(1U << 7)
+#define DATA_SC_TXSC_20M_MASK		0x0fU
+#define DATA_SC_TXSC_40M_SHIFT		4U
+#define BIT_WMAC_TRXPTCL_RFMOD_40M	(1U << 7)
+#define BIT_WMAC_TRXPTCL_RFMOD_80M	(1U << 8)
+#define WMAC_TRXPTCL_RFMOD_MASK		(BIT_WMAC_TRXPTCL_RFMOD_40M | BIT_WMAC_TRXPTCL_RFMOD_80M)
+
+#define TX_DW2_SPE_RPT			(1U << 19)
 #define TX_DW3_USERATE			(1U << 8)
 #define TX_DW3_DISRTSFB			(1U << 9)
 #define TX_DW3_DISDATAFB		(1U << 10)
@@ -42,6 +56,37 @@
 #define TX_DW4_RTS_RATE_MASK		(0x7fU << TX_DW4_RTS_RATE_SHIFT)
 #define TX_DW4_MGMT_RETRY_LIMIT		16U
 
+#define TX_DW5_DATA_SC_MASK		0x0fU
+#define TX_DW5_DATA_SHORT		(1U << 4)
+#define TX_DW5_DATA_BW_SHIFT		5U
+#define TX_DW5_DATA_BW_40M		(1U << TX_DW5_DATA_BW_SHIFT)
+#define TX_DW5_DATA_BW_MASK		(0x03U << TX_DW5_DATA_BW_SHIFT)
+#define TX_DW5_DATA_STBC_SHIFT		8U
+#define TX_DW5_DATA_STBC_MASK		(0x03U << TX_DW5_DATA_STBC_SHIFT)
+#define TX_DW5_TX_ANT_SHIFT		24U
+#define TX_DW5_TX_ANT_MASK		(0x0fU << TX_DW5_TX_ANT_SHIFT)
+
+#define TX_DW6_SW_DEFINE_MASK		0xfffU
+#define TX_DW6_SW_DEFINE_SHIFT		0U
+#define TX_DW6_SW_DEFINE_CCX_MASK	0xffU
+
+#define TX_DATASC_DONT_CARE		0U
+#define TX_DATASC_UPPER			1U
+#define TX_DATASC_LOWER			2U
+#define TX_DATASC_DUPLICATE		3U
+
+#define RX_DW2_C2HPKT			(1U << 28)
+#define RTL92FE_C2H_MAX_LEN		256U
+#define RTL92FE_MAX_MACIDS		32U
+#define C2H_88XX_TX_REPORT		0x03U
+#define C2H_88XX_TX_RATE		0x04U
+#define C2H_88XX_TX_RETRY		0x0dU
+#define C2H_88XX_EXTEND_IND		0xffU
+#define EXTEND_C2H_88XX_CCX_RPT		0x0fU
+#define C2H_TX_RATE_PKT_MIN_LEN		14U
+#define C2H_TX_RETRY_PKT_MIN_LEN	11U
+#define C2H_CCX_RPT_PKT_LEN		20U
+
 #define HW_RATE_1M			0x00U
 #define HW_RATE_6M			0x04U
 #define HW_RATE_54M			0x0bU
@@ -49,6 +94,11 @@
 #define HW_RATE_MCS7			0x13U
 #define HW_RATE_MCS8			0x14U
 #define HW_RATE_MCS15			0x1bU
+
+#define CHAN_WIDTH_20_NOHT		0U
+#define CHAN_WIDTH_20			1U
+#define CHAN_WIDTH_40			2U
+#define CHAN_WIDTH_80			3U
 
 _Static_assert((TX_DW3_USERATE & TX_DW3_DISRTSFB) == 0U, "DW3 USERATE/DISRTSFB");
 _Static_assert((TX_DW3_USERATE & TX_DW3_DISDATAFB) == 0U, "DW3 USERATE/DISDATAFB");
@@ -62,12 +112,24 @@ _Static_assert((TX_DW4_DATA_RATE_FB_MASK & TX_DW4_RTS_RATE_FB_MASK) == 0U, "DW4 
 _Static_assert((TX_DW4_RTS_RATE_FB_MASK & TX_DW4_RETRY_LIMIT_EN) == 0U, "DW4 RTS_FB/RL_EN");
 _Static_assert((TX_DW4_RETRY_LIMIT_EN & TX_DW4_RETRY_LIMIT_MASK) == 0U, "DW4 RL_EN/RL");
 _Static_assert((TX_DW4_RETRY_LIMIT_MASK & TX_DW4_RTS_RATE_MASK) == 0U, "DW4 RL/RTS_RATE");
+_Static_assert((TX_DW5_DATA_SC_MASK & TX_DW5_DATA_SHORT) == 0U, "DW5 SC/SHORT");
+_Static_assert((TX_DW5_DATA_SHORT & TX_DW5_DATA_BW_MASK) == 0U, "DW5 SHORT/BW");
+_Static_assert((TX_DW5_DATA_BW_MASK & TX_DW5_DATA_STBC_MASK) == 0U, "DW5 BW/STBC");
+_Static_assert((TX_DW5_DATA_STBC_MASK & TX_DW5_TX_ANT_MASK) == 0U, "DW5 STBC/ANT");
+_Static_assert((TX_DW2_SPE_RPT & ((1U << 12) | (1U << 17) | (7U << 20))) == 0U,
+	       "DW2 SPE_RPT overlap");
+_Static_assert((TX_DW6_SW_DEFINE_CCX_MASK & ~TX_DW6_SW_DEFINE_MASK) == 0U,
+	       "DW6 SW_DEFINE mask");
 _Static_assert(HW_RATE_MCS15 == HW_RATE_MCS0 + 15U, "HT MCS15 encoding");
 _Static_assert(HW_RATE_MCS8 == HW_RATE_MCS7 + 1U, "HT 2SS contiguous");
 
 struct tx_rate_case {
 	uint8_t hw_rate;
 	uint8_t max_agg;
+	uint8_t cur_bw;
+	uint8_t cur_primary_ch;
+	uint8_t data_sc;
+	uint8_t sw_define;
 	bool is_mgmt;
 	bool is_mcast;
 	bool no_ack;
@@ -77,6 +139,12 @@ struct tx_rate_case {
 	bool use_hw_ra;
 	bool use_rts;
 	bool agg;
+	bool bw40;
+	bool sgi;
+	bool short_pre;
+	bool stbc;
+	bool tx2path;
+	bool spe_rpt;
 };
 
 struct seed_case {
@@ -97,6 +165,32 @@ struct tx_flag_inputs {
 	bool data_use_hw_ra;
 	bool ctrl_port;
 	bool req_status;
+	bool enable_c2h_txrpt;
+	bool is_mcast;
+};
+
+struct c2h_state {
+	uint64_t malformed_cnt;
+	uint64_t ccx_ok_cnt;
+	uint64_t ccx_fail_cnt;
+	uint64_t txrpt_cnt;
+	uint64_t txrpt_ok_cnt;
+	uint64_t txrpt_fail_cnt;
+	uint64_t txretry_cnt;
+	uint8_t last_cmd;
+	uint8_t last_seq;
+	uint8_t ccx_last_macid;
+	uint8_t ccx_last_swdef;
+	uint8_t ccx_last_state;
+	uint8_t txrpt_last_macid;
+	uint8_t txrpt_last_rate;
+};
+
+struct chan_result {
+	uint8_t pri_ch;
+	uint8_t cen_ch;
+	uint8_t bw;
+	uint8_t pri_idx;
 };
 
 static uint32_t rng = SEED;
@@ -150,6 +244,25 @@ static uint8_t fls8(uint8_t mask)
 	return pos;
 }
 
+static uint16_t le16_read(const uint8_t *p)
+{
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8U));
+}
+
+static uint32_t le32_read(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8U) |
+	       ((uint32_t)p[2] << 16U) | ((uint32_t)p[3] << 24U);
+}
+
+static void le32_write(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)(v & 0xffU);
+	p[1] = (uint8_t)((v >> 8U) & 0xffU);
+	p[2] = (uint8_t)((v >> 16U) & 0xffU);
+	p[3] = (uint8_t)((v >> 24U) & 0xffU);
+}
+
 static uint8_t hw_rate_from_txinfo(int idx, bool is_mcs, uint8_t fallback)
 {
 	if (idx < 0)
@@ -196,8 +309,30 @@ static void derive_tx_flags(const struct tx_flag_inputs *in, struct tx_rate_case
 	p->fixed_basic = in->fixed_basic;
 	p->no_ack = in->no_ack;
 	p->no_cck = in->no_cck;
+	p->is_mcast = in->is_mcast;
 	p->allow_fb = !in->fixed_basic && !in->no_ack && !in->no_cck && !in->dis_data_fb;
 	p->use_hw_ra = p->allow_fb && in->data_use_hw_ra && !in->ctrl_port && !in->req_status;
+	p->spe_rpt = in->enable_c2h_txrpt && !in->no_ack && !in->is_mcast;
+}
+
+static TEST_NOINLINE uint8_t next_sw_define(uint8_t *seq)
+{
+	uint8_t cur = *seq;
+	uint8_t next = (cur == 0xffU) ? 1U : (uint8_t)(cur + 1U);
+
+	*seq = next;
+	return next;
+}
+
+static uint32_t pack_dw2(const struct tx_rate_case *p)
+{
+	uint32_t dw2 = 0U;
+
+	if (p->agg)
+		dw2 |= (1U << 12);
+	if (p->spe_rpt)
+		dw2 |= TX_DW2_SPE_RPT;
+	return dw2;
 }
 
 static uint32_t pack_dw3(const struct tx_rate_case *p)
@@ -242,6 +377,170 @@ static uint32_t pack_dw4(const struct tx_rate_case *p)
 	return pack_dw4_with_fb(p, TX_DW4_DATA_RATE_FB_MAX, TX_DW4_RTS_RATE_FB_MAX);
 }
 
+static uint32_t pack_dw5(struct tx_rate_case *p)
+{
+	bool bw40 = p->bw40 && p->hw_rate >= HW_RATE_MCS0 && p->cur_bw;
+	uint32_t dw5 = p->tx2path ? (3U << TX_DW5_TX_ANT_SHIFT) :
+				    (1U << TX_DW5_TX_ANT_SHIFT);
+
+	p->data_sc = TX_DATASC_DONT_CARE;
+	if (p->sgi || p->short_pre)
+		dw5 |= TX_DW5_DATA_SHORT;
+	if (bw40) {
+		dw5 |= TX_DW5_DATA_BW_40M;
+	} else if (p->cur_bw && p->cur_primary_ch) {
+		p->data_sc = (uint8_t)(p->cur_primary_ch & TX_DW5_DATA_SC_MASK);
+		dw5 |= p->data_sc;
+	}
+	if (p->stbc)
+		dw5 |= (1U << TX_DW5_DATA_STBC_SHIFT);
+	return dw5;
+}
+
+static uint32_t pack_dw6(struct tx_rate_case *p, uint8_t *seq)
+{
+	if (!p->spe_rpt) {
+		p->sw_define = 0U;
+		return 0U;
+	}
+	p->sw_define = next_sw_define(seq);
+	return ((uint32_t)p->sw_define & TX_DW6_SW_DEFINE_CCX_MASK) <<
+	       TX_DW6_SW_DEFINE_SHIFT;
+}
+
+static uint32_t sync_wmac_rfmod(uint32_t ctl, uint8_t bw)
+{
+	if (ctl == 0xffffffffU)
+		return ctl;
+	ctl &= ~WMAC_TRXPTCL_RFMOD_MASK;
+	if (bw)
+		ctl |= BIT_WMAC_TRXPTCL_RFMOD_40M;
+	return ctl;
+}
+
+static int freq_to_ch_2g(int freq)
+{
+	if (freq < 2412 || freq > 2472 || ((freq - 2407) % 5) != 0)
+		return 0;
+	return (freq - 2407) / 5;
+}
+
+static bool ht40_pri_idx(int pri_freq, int cen_freq, int pri_ch, uint8_t *pri_idx)
+{
+	if (cen_freq == pri_freq + 10 && pri_ch <= 9) {
+		*pri_idx = 2U;
+		return true;
+	}
+	if (cen_freq == pri_freq - 10 && pri_ch >= 5) {
+		*pri_idx = 1U;
+		return true;
+	}
+	return false;
+}
+
+static bool parse_chandef(int pri_freq, int cen_freq, uint32_t width,
+			  struct chan_result *out)
+{
+	int pri_ch = freq_to_ch_2g(pri_freq);
+	int cen_ch = freq_to_ch_2g(cen_freq);
+
+	if (pri_ch < 1 || pri_ch > 13 || cen_ch < 1 || cen_ch > 13)
+		return false;
+	if (width == CHAN_WIDTH_20_NOHT || width == CHAN_WIDTH_20) {
+		out->bw = 0U;
+		out->pri_idx = 0U;
+	} else if (width == CHAN_WIDTH_40 &&
+		   ht40_pri_idx(pri_freq, cen_freq, pri_ch, &out->pri_idx)) {
+		out->bw = 1U;
+	} else {
+		return false;
+	}
+	out->pri_ch = (uint8_t)pri_ch;
+	out->cen_ch = (uint8_t)cen_ch;
+	return true;
+}
+
+/* Exact mirror of rtl92fe_parse_c2h_* in dma.c. */
+static void parse_c2h_tx_rate(struct c2h_state *st, const uint8_t *buf, uint32_t len)
+{
+	if (len < C2H_TX_RATE_PKT_MIN_LEN) {
+		st->malformed_cnt++;
+		return;
+	}
+	for (uint32_t i = 0U; i < 2U; i++) {
+		const uint8_t *e = buf + 2U + i * 6U;
+		uint8_t macid = e[0];
+		uint16_t txok = le16_read(e + 1U);
+		uint16_t txfail = le16_read(e + 3U);
+		uint8_t init_rate = e[5];
+
+		if (macid == 0U || macid == 0xffU)
+			continue;
+		if (macid >= RTL92FE_MAX_MACIDS || init_rate > HW_RATE_MCS15) {
+			st->malformed_cnt++;
+			continue;
+		}
+		st->txrpt_cnt++;
+		st->txrpt_ok_cnt += txok;
+		st->txrpt_fail_cnt += txfail;
+		st->txrpt_last_macid = macid;
+		st->txrpt_last_rate = init_rate;
+	}
+}
+
+static void parse_c2h_ccx_rpt(struct c2h_state *st, const uint8_t *buf, uint32_t len)
+{
+	uint32_t dw0, dw1;
+	uint8_t macid, swdef, tx_state;
+
+	if (len != C2H_CCX_RPT_PKT_LEN) {
+		st->malformed_cnt++;
+		return;
+	}
+	dw0 = le32_read(buf + 4U);
+	dw1 = le32_read(buf + 8U);
+	macid = (uint8_t)((dw0 >> 16U) & 0x7fU);
+	swdef = (uint8_t)((dw1 >> 16U) & 0xffU);
+	tx_state = (uint8_t)((dw1 >> 30U) & 0x03U);
+	if (macid >= RTL92FE_MAX_MACIDS) {
+		st->malformed_cnt++;
+		return;
+	}
+	st->ccx_last_macid = macid;
+	st->ccx_last_swdef = swdef;
+	st->ccx_last_state = tx_state;
+	if (tx_state == 0U)
+		st->ccx_ok_cnt++;
+	else
+		st->ccx_fail_cnt++;
+}
+
+static void parse_c2h_pkt(struct c2h_state *st, const uint8_t *buf, uint32_t len)
+{
+	uint8_t cmd_id;
+
+	if (!buf || len < 2U || len > RTL92FE_C2H_MAX_LEN) {
+		st->malformed_cnt++;
+		return;
+	}
+	cmd_id = buf[0];
+	st->last_cmd = cmd_id;
+	st->last_seq = buf[1];
+	if (cmd_id == C2H_88XX_TX_RATE) {
+		parse_c2h_tx_rate(st, buf, len);
+	} else if (cmd_id == C2H_88XX_TX_RETRY) {
+		if (len < C2H_TX_RETRY_PKT_MIN_LEN)
+			st->malformed_cnt++;
+		else
+			st->txretry_cnt++;
+	} else if (cmd_id == C2H_88XX_EXTEND_IND) {
+		if (len < 3U)
+			st->malformed_cnt++;
+		else if (buf[2] == EXTEND_C2H_88XX_CCX_RPT)
+			parse_c2h_ccx_rpt(st, buf, len);
+	}
+}
+
 static TEST_NOINLINE void test_bitfield_invariants(void)
 {
 	static const uint32_t dw4_fields[] = {
@@ -259,6 +558,10 @@ static TEST_NOINLINE void test_bitfield_invariants(void)
 		seen |= dw4_fields[i];
 	}
 	CHECK(FWHW_TXQ_CTRL_AMPDU_RETRY == 0x80U);
+	CHECK(BIT_C2HCMD_MSK == (1U << 10));
+	CHECK(BIT_HISR1_IND_MSK == (1U << 11));
+	CHECK(RX_DW2_C2HPKT == (1U << 28));
+	CHECK(WMAC_TRXPTCL_RFMOD_MASK == ((1U << 7) | (1U << 8)));
 	CHECK((seen & (1U << 7)) == 0U);
 	CHECK((seen & (1U << 31)) == 0U);
 }
@@ -295,7 +598,6 @@ static TEST_NOINLINE void test_ht_mcs_clamping(void)
 		else
 			CHECK(r == (uint8_t)(HW_RATE_MCS0 + seeds[i]));
 	}
-	/* 1SS fallback when tx2path, calibration, or peer mcs_mask1 is absent. */
 	sc.seed_param = 12;
 	sc.tx2path = false;
 	CHECK(seed_ht_data_rate(&sc) == HW_RATE_MCS7);
@@ -305,7 +607,6 @@ static TEST_NOINLINE void test_ht_mcs_clamping(void)
 	sc.cal_loaded = true;
 	sc.mcs_mask1 = 0U;
 	CHECK(seed_ht_data_rate(&sc) == HW_RATE_MCS7);
-	/* Lower peer mask caps seed; missing HT support or mask0 keeps fallback. */
 	sc.mcs_mask0 = 0x0fU;
 	CHECK(seed_ht_data_rate(&sc) == (uint8_t)(HW_RATE_MCS0 + 3U));
 	sc.mcs_mask0 = 0U;
@@ -321,7 +622,6 @@ static TEST_NOINLINE void test_no_fallback_modes(void)
 	struct tx_flag_inputs in = { 0 };
 	uint32_t dw3, dw4;
 
-	/* Bulk HT data with fallback enabled and default USERATE=1. */
 	derive_tx_flags(&in, &p);
 	dw3 = pack_dw3(&p);
 	dw4 = pack_dw4(&p);
@@ -331,7 +631,6 @@ static TEST_NOINLINE void test_no_fallback_modes(void)
 	CHECK(((dw4 & TX_DW4_RTS_RATE_FB_MASK) >> TX_DW4_RTS_RATE_FB_SHIFT) == TX_DW4_RTS_RATE_FB_MAX);
 	CHECK((dw4 & TX_DW4_RETRY_LIMIT_EN) == 0U);
 
-	/* Bench FW RA mode clears USERATE only on eligible bulk data. */
 	in.data_use_hw_ra = true;
 	derive_tx_flags(&in, &p);
 	CHECK((pack_dw3(&p) & TX_DW3_USERATE) == 0U);
@@ -343,7 +642,6 @@ static TEST_NOINLINE void test_no_fallback_modes(void)
 	derive_tx_flags(&in, &p);
 	CHECK((pack_dw3(&p) & TX_DW3_USERATE) != 0U);
 
-	/* Management frame: no fallback, retry limit enabled at 16. */
 	in = (struct tx_flag_inputs){ .fixed_basic = true, .data_use_hw_ra = true };
 	p.is_mgmt = true;
 	p.agg = false;
@@ -353,13 +651,11 @@ static TEST_NOINLINE void test_no_fallback_modes(void)
 	dw4 = pack_dw4(&p);
 	CHECK((dw3 & (TX_DW3_USERATE | TX_DW3_DISDATAFB | TX_DW3_DISRTSFB)) ==
 	      (TX_DW3_USERATE | TX_DW3_DISDATAFB | TX_DW3_DISRTSFB));
-	CHECK((dw4 & TX_DW4_DATA_RATE_FB_MASK) == 0U);
-	CHECK((dw4 & TX_DW4_RTS_RATE_FB_MASK) == 0U);
+	CHECK((dw4 & (TX_DW4_DATA_RATE_FB_MASK | TX_DW4_RTS_RATE_FB_MASK)) == 0U);
 	CHECK((dw4 & TX_DW4_RETRY_LIMIT_EN) != 0U);
 	CHECK(((dw4 & TX_DW4_RETRY_LIMIT_MASK) >> TX_DW4_RETRY_LIMIT_SHIFT) ==
 	      TX_DW4_MGMT_RETRY_LIMIT);
 
-	/* No-ACK frame: no fallback, retry limit enabled at 0. */
 	p.is_mgmt = false;
 	in = (struct tx_flag_inputs){ .no_ack = true };
 	derive_tx_flags(&in, &p);
@@ -369,7 +665,6 @@ static TEST_NOINLINE void test_no_fallback_modes(void)
 	      (TX_DW3_DISDATAFB | TX_DW3_DISRTSFB));
 	CHECK((dw4 & TX_DW4_RETRY_LIMIT_EN) != 0U);
 	CHECK((dw4 & TX_DW4_RETRY_LIMIT_MASK) == 0U);
-	CHECK((dw4 & (TX_DW4_DATA_RATE_FB_MASK | TX_DW4_RTS_RATE_FB_MASK)) == 0U);
 }
 
 static TEST_NOINLINE void test_fixed_and_rty_bounds(void)
@@ -389,7 +684,6 @@ static TEST_NOINLINE void test_fixed_and_rty_bounds(void)
 	derive_tx_flags(&in, &p);
 	CHECK((pack_dw4(&p) & (TX_DW4_DATA_RATE_FB_MASK | TX_DW4_RTS_RATE_FB_MASK)) == 0U);
 
-	/* DATA_RTY_LOWEST_RATE bounds never bleed into adjacent DW4 fields. */
 	in = (struct tx_flag_inputs){ 0 };
 	derive_tx_flags(&in, &p);
 	for (uint32_t dfb = 0U; dfb <= 0xffU; dfb++) {
@@ -411,23 +705,182 @@ static TEST_NOINLINE void test_fixed_and_rty_bounds(void)
 	CHECK(can_seed(true, false, true, false, false, false, true, 0));
 }
 
-static TEST_NOINLINE void verify_fuzz_descriptors(const struct tx_rate_case *p,
-						  uint32_t dw3, uint32_t dw4)
+static TEST_NOINLINE void check_chandef_ok(int pri_f, int cen_f, uint32_t w,
+					   uint8_t exp_bw, uint8_t exp_pri)
 {
-	CHECK((dw3 & TX_DW3_PORT_ID) == 0U);
+	static struct chan_result cr;
+
+	CHECK(parse_chandef(pri_f, cen_f, w, &cr));
+	CHECK(cr.bw == exp_bw && cr.pri_idx == exp_pri);
+}
+
+static TEST_NOINLINE void test_chandef_and_rfmod(void)
+{
+	static struct chan_result cr;
+
+	check_chandef_ok(2412, 2412, CHAN_WIDTH_20, 0U, 0U);
+	check_chandef_ok(2412, 2422, CHAN_WIDTH_40, 1U, 2U);
+	check_chandef_ok(2452, 2462, CHAN_WIDTH_40, 1U, 2U);
+	check_chandef_ok(2432, 2422, CHAN_WIDTH_40, 1U, 1U);
+	check_chandef_ok(2472, 2462, CHAN_WIDTH_40, 1U, 1U);
+	CHECK(!parse_chandef(2457, 2467, CHAN_WIDTH_40, &cr)); /* ch10 HT40+ invalid */
+	CHECK(!parse_chandef(2427, 2417, CHAN_WIDTH_40, &cr)); /* ch4 HT40- invalid */
+	CHECK(!parse_chandef(2412, 2412, CHAN_WIDTH_80, &cr));
+	CHECK(sync_wmac_rfmod(0x00050100U, 1U) == 0x00050080U);
+	CHECK(sync_wmac_rfmod(0x00050180U, 0U) == 0x00050000U);
+	CHECK(sync_wmac_rfmod(0xffffffffU, 1U) == 0xffffffffU);
+}
+
+static TEST_NOINLINE void check_matrix_entry(uint8_t cur_bw, uint8_t pri,
+					     uint8_t rate, bool tx2path, uint8_t *seq)
+{
+	static struct tx_rate_case p;
+	uint32_t dw2, dw3, dw4, dw5, dw6;
+	bool expect_bw40 = cur_bw && rate >= HW_RATE_MCS0;
+
+	p = (struct tx_rate_case){
+		.hw_rate = rate, .cur_bw = cur_bw, .cur_primary_ch = pri,
+		.allow_fb = true, .bw40 = true, .sgi = true,
+		.stbc = true, .tx2path = tx2path, .spe_rpt = true
+	};
+	dw2 = pack_dw2(&p);
+	dw3 = pack_dw3(&p);
+	dw4 = pack_dw4(&p);
+	dw5 = pack_dw5(&p);
+	dw6 = pack_dw6(&p, seq);
+	CHECK((dw2 & TX_DW2_SPE_RPT) != 0U);
+	CHECK((dw3 & TX_DW3_USERATE) != 0U);
+	CHECK((dw4 & TX_DW4_RATE_MASK) == rate);
+	CHECK(((dw5 & TX_DW5_DATA_BW_MASK) != 0U) == expect_bw40);
+	CHECK((dw5 & TX_DW5_DATA_SC_MASK) == (expect_bw40 ? TX_DATASC_DONT_CARE : pri));
+	CHECK((dw5 & TX_DW5_DATA_SHORT) != 0U);
+	CHECK(((dw5 & TX_DW5_DATA_STBC_MASK) >> TX_DW5_DATA_STBC_SHIFT) == 1U);
+	CHECK(((dw5 & TX_DW5_TX_ANT_MASK) >> TX_DW5_TX_ANT_SHIFT) == (tx2path ? 3U : 1U));
+	CHECK(p.sw_define != 0U && dw6 == p.sw_define);
+}
+
+static TEST_NOINLINE void test_ht_bw_sc_matrix(void)
+{
+	static const uint8_t rates[] = { HW_RATE_1M, HW_RATE_6M, HW_RATE_54M,
+					 HW_RATE_MCS0, HW_RATE_MCS7, HW_RATE_MCS8, HW_RATE_MCS15 };
+	static const struct { uint8_t cur_bw; uint8_t pri; } modes[] = {
+		{ 0U, 0U }, /* HT20 */
+		{ 1U, 2U }, /* HT40+ (pri lower, txsc_20=2) */
+		{ 1U, 1U }, /* HT40- (pri upper, txsc_20=1) */
+	};
+	uint8_t seq = 0xfeU;
+
+	test_chandef_and_rfmod();
+	for (size_t m = 0; m < sizeof(modes) / sizeof(modes[0]); m++)
+		for (size_t r = 0; r < sizeof(rates) / sizeof(rates[0]); r++)
+			check_matrix_entry(modes[m].cur_bw, modes[m].pri,
+					   rates[r], (r & 1U) != 0U, &seq);
+	seq = 0xfeU;
+	CHECK(next_sw_define(&seq) == 0xffU);
+	CHECK(next_sw_define(&seq) == 0x01U);
+}
+
+static void build_valid_ccx(uint8_t *buf, uint8_t seq, uint8_t macid,
+			    uint8_t swdef, uint8_t state)
+{
+	memset(buf, 0, C2H_CCX_RPT_PKT_LEN);
+	buf[0] = C2H_88XX_EXTEND_IND;
+	buf[1] = seq;
+	buf[2] = EXTEND_C2H_88XX_CCX_RPT;
+	buf[3] = 0x10U;
+	le32_write(buf + 4U, ((uint32_t)macid << 16U));
+	le32_write(buf + 8U, ((uint32_t)swdef << 16U) | ((uint32_t)state << 30U));
+}
+
+static TEST_NOINLINE void test_c2h_valid_frames(struct c2h_state *st, uint8_t *buf)
+{
+	buf[0] = C2H_88XX_TX_RATE;
+	buf[1] = 0x22U;
+	buf[2] = 3U; buf[3] = 0x05U; buf[4] = 0x01U; buf[5] = 0x02U; buf[6] = 0x00U; buf[7] = HW_RATE_MCS7;
+	buf[8] = 0xffU;
+	parse_c2h_pkt(st, buf, 14U);
+	CHECK(st->last_cmd == C2H_88XX_TX_RATE && st->last_seq == 0x22U);
+	CHECK(st->txrpt_cnt == 1U && st->txrpt_ok_cnt == 0x0105U && st->txrpt_fail_cnt == 2U);
+	CHECK(st->txrpt_last_macid == 3U && st->txrpt_last_rate == HW_RATE_MCS7);
+	buf[8] = 0U;
+	parse_c2h_pkt(st, buf, 16U);
+	CHECK(st->txrpt_cnt == 2U && st->malformed_cnt == 0U);
+	memset(buf, 0, 11U);
+	buf[0] = C2H_88XX_TX_RETRY;
+	buf[1] = 0x33U;
+	parse_c2h_pkt(st, buf, 11U);
+	CHECK(st->txretry_cnt == 1U && st->malformed_cnt == 0U);
+	build_valid_ccx(buf, 0x44U, 5U, 0x7aU, 0U);
+	parse_c2h_pkt(st, buf, C2H_CCX_RPT_PKT_LEN);
+	build_valid_ccx(buf, 0x45U, 5U, 0x7bU, 2U);
+	parse_c2h_pkt(st, buf, C2H_CCX_RPT_PKT_LEN);
+	CHECK(st->ccx_ok_cnt == 1U && st->ccx_fail_cnt == 1U && st->ccx_last_state == 2U);
+}
+
+static TEST_NOINLINE void test_c2h_parsers_valid_and_errors(void)
+{
+	static uint8_t buf[RTL92FE_C2H_MAX_LEN + 16U];
+	static struct c2h_state st;
+
+	memset(&st, 0, sizeof(st));
+	memset(buf, 0, sizeof(buf));
+	test_c2h_valid_frames(&st, buf);
+	buf[0] = C2H_88XX_TX_REPORT;
+	buf[1] = 0x55U;
+	parse_c2h_pkt(&st, buf, 8U);
+	buf[0] = C2H_88XX_EXTEND_IND;
+	buf[2] = 0x1dU;
+	parse_c2h_pkt(&st, buf, 6U);
+	CHECK(st.malformed_cnt == 0U);
+	parse_c2h_pkt(&st, NULL, 10U);
+	parse_c2h_pkt(&st, buf, 0U);
+	parse_c2h_pkt(&st, buf, 1U);
+	parse_c2h_pkt(&st, buf, RTL92FE_C2H_MAX_LEN + 1U);
+	parse_c2h_pkt(&st, buf, UINT32_MAX);
+	buf[0] = C2H_88XX_EXTEND_IND;
+	parse_c2h_pkt(&st, buf, 2U);
+	buf[2] = EXTEND_C2H_88XX_CCX_RPT;
+	parse_c2h_pkt(&st, buf, 19U);
+	parse_c2h_pkt(&st, buf, 21U);
+	buf[0] = C2H_88XX_TX_RATE;
+	parse_c2h_pkt(&st, buf, 13U);
+	buf[0] = C2H_88XX_TX_RETRY;
+	parse_c2h_pkt(&st, buf, 10U);
+	build_valid_ccx(buf, 1U, 32U, 9U, 0U);
+	parse_c2h_pkt(&st, buf, C2H_CCX_RPT_PKT_LEN);
+	memset(buf, 0, 14U);
+	buf[0] = C2H_88XX_TX_RATE;
+	buf[2] = 1U;
+	buf[7] = HW_RATE_MCS15 + 1U;
+	buf[8] = 0xffU;
+	parse_c2h_pkt(&st, buf, 14U);
+	CHECK(st.malformed_cnt == 12U);
+}
+
+static TEST_NOINLINE void test_c2h_bit_flips(void)
+{
+	static uint8_t base[C2H_CCX_RPT_PKT_LEN];
+	static uint8_t tmp[C2H_CCX_RPT_PKT_LEN];
+	struct c2h_state st;
+
+	build_valid_ccx(base, 0x11U, 4U, 0x55U, 0U);
+	for (size_t i = 0; i < sizeof(base); i++) {
+		for (unsigned b = 0; b < 8U; b++) {
+			memcpy(tmp, base, sizeof(base));
+			tmp[i] ^= (uint8_t)(1U << b);
+			memset(&st, 0, sizeof(st));
+			parse_c2h_pkt(&st, tmp, sizeof(tmp));
+			CHECK(st.ccx_last_macid < RTL92FE_MAX_MACIDS);
+			CHECK(st.ccx_last_state <= 3U);
+			CHECK((st.ccx_ok_cnt + st.ccx_fail_cnt) <= 1U);
+		}
+	}
+}
+
+static TEST_NOINLINE void verify_fuzz_dw4_retry(const struct tx_rate_case *p, uint32_t dw4)
+{
 	CHECK(((dw4 & TX_DW4_RTS_RATE_MASK) >> TX_DW4_RTS_RATE_SHIFT) == HW_RATE_6M);
 	CHECK((dw4 & TX_DW4_RATE_MASK) == (p->hw_rate & TX_DW4_RATE_MASK));
-	CHECK(((dw3 & TX_DW3_USERATE) != 0U) == !p->use_hw_ra);
-	CHECK(((dw3 & TX_DW3_DISDATAFB) != 0U) == !p->allow_fb);
-	CHECK(((dw3 & TX_DW3_DISRTSFB) != 0U) == !p->allow_fb);
-	CHECK(((dw3 & TX_DW3_RTSEN) != 0U) == (p->use_rts && !p->is_mcast));
-	if (p->agg) {
-		uint32_t magg = (dw3 & TX_DW3_MAX_AGG_MASK) >> TX_DW3_MAX_AGG_SHIFT;
-
-		CHECK(magg >= 1U && magg <= TX_DW3_MAX_AGG_MAX);
-	} else {
-		CHECK((dw3 & TX_DW3_MAX_AGG_MASK) == 0U);
-	}
 	if (p->no_ack)
 		CHECK((dw4 & TX_DW4_RETRY_LIMIT_EN) && !(dw4 & TX_DW4_RETRY_LIMIT_MASK));
 	else if (p->is_mgmt)
@@ -438,67 +891,127 @@ static TEST_NOINLINE void verify_fuzz_descriptors(const struct tx_rate_case *p,
 		CHECK((dw4 & (TX_DW4_RETRY_LIMIT_EN | TX_DW4_RETRY_LIMIT_MASK)) == 0U);
 }
 
-static TEST_NOINLINE void fuzz_tx_rates(void)
+static TEST_NOINLINE void verify_fuzz_descriptors(const struct tx_rate_case *p,
+						  uint32_t dw2, uint32_t dw3,
+						  uint32_t dw4, uint32_t dw5,
+						  uint32_t dw6)
 {
-	uint32_t fb_enabled = 0U;
-	uint32_t seeded_2ss = 0U;
+	bool expect_bw40 = p->bw40 && p->hw_rate >= HW_RATE_MCS0 && p->cur_bw;
+	uint32_t magg = (dw3 & TX_DW3_MAX_AGG_MASK) >> TX_DW3_MAX_AGG_SHIFT;
+	uint32_t exp_sc = expect_bw40 ? 0U : (p->cur_bw ? (p->cur_primary_ch & 0x0fU) : 0U);
 
+	CHECK(((dw2 & TX_DW2_SPE_RPT) != 0U) == p->spe_rpt);
+	CHECK((dw3 & TX_DW3_PORT_ID) == 0U);
+	CHECK(((dw3 & TX_DW3_USERATE) != 0U) == !p->use_hw_ra);
+	CHECK(((dw3 & TX_DW3_DISDATAFB) != 0U) == !p->allow_fb);
+	CHECK(((dw3 & TX_DW3_DISRTSFB) != 0U) == !p->allow_fb);
+	CHECK(((dw3 & TX_DW3_RTSEN) != 0U) == (p->use_rts && !p->is_mcast));
+	CHECK(p->agg ? (magg >= 1U && magg <= TX_DW3_MAX_AGG_MAX) : (magg == 0U));
+	CHECK(((dw5 & TX_DW5_DATA_BW_MASK) != 0U) == expect_bw40);
+	CHECK((dw5 & TX_DW5_DATA_SC_MASK) == exp_sc);
+	CHECK(p->spe_rpt ? (dw6 >= 1U && dw6 <= 255U) : (dw6 == 0U));
+	verify_fuzz_dw4_retry(p, dw4);
+}
+
+static TEST_NOINLINE void fuzz_one_c2h(struct c2h_state *st, uint32_t w0, uint32_t w1)
+{
+	static uint8_t pkt[RTL92FE_C2H_MAX_LEN + 44U];
+	uint32_t len = w0 % sizeof(pkt);
+	uint32_t mode = (w1 >> 28U) & 3U;
+
+	for (uint32_t i = 0U; i < len && i < 24U; i++)
+		pkt[i] = (uint8_t)((w0 ^ (w1 >> (i & 15U))) + i * 17U);
+	if (mode == 0U && len >= 3U) {
+		pkt[0] = C2H_88XX_EXTEND_IND;
+		pkt[2] = EXTEND_C2H_88XX_CCX_RPT;
+	} else if (mode == 1U && len >= 1U) {
+		pkt[0] = C2H_88XX_TX_RATE;
+	} else if (mode == 2U && len >= 1U) {
+		pkt[0] = C2H_88XX_TX_RETRY;
+	}
+	parse_c2h_pkt(st, pkt, len);
+	CHECK(st->ccx_last_macid < RTL92FE_MAX_MACIDS);
+	CHECK(st->txrpt_last_macid < RTL92FE_MAX_MACIDS);
+}
+
+struct fuzz_stats {
+	uint32_t fb_enabled;
+	uint32_t seeded_2ss;
+	uint32_t bw40_cnt;
+};
+
+static TEST_NOINLINE void fuzz_one_tx(uint32_t w0, uint32_t w1,
+				      uint8_t *seq, struct fuzz_stats *fs)
+{
+	static struct tx_flag_inputs in;
+	static struct seed_case sc;
+	static struct tx_rate_case p;
+	uint32_t dw2, dw3, dw4, dw5, dw6;
+
+	in = (struct tx_flag_inputs){
+		.fixed_basic = !!(w0 & 1U), .no_ack = !!(w0 & 2U),
+		.no_cck = !!(w0 & 4U), .dis_data_fb = !!(w0 & 8U),
+		.data_use_hw_ra = !!(w0 & 16U), .ctrl_port = !!(w0 & 32U),
+		.req_status = !!(w0 & 64U), .enable_c2h_txrpt = !!(w0 & (1U << 24)),
+		.is_mcast = !!(w0 & 4096U)
+	};
+	sc = (struct seed_case){
+		.seed_param = (int)(w1 & 0x3fU) - 16, .ht_supported = !!(w0 & 128U),
+		.mcs_mask0 = (uint8_t)((w1 >> 8) & 0xffU),
+		.mcs_mask1 = (uint8_t)((w1 >> 16) & 0xffU),
+		.cal_loaded = !!(w0 & 256U), .tx2path = !!(w0 & 512U),
+		.fallback = hw_rate_from_txinfo((int)((w1 >> 24) & 0x1fU) - 4,
+						!!(w0 & 1024U), HW_RATE_1M)
+	};
+	p = (struct tx_rate_case){
+		.hw_rate = sc.fallback, .max_agg = (uint8_t)((w0 >> 16) & 0xffU),
+		.cur_bw = (uint8_t)(!!(w0 & (1U << 25))),
+		.cur_primary_ch = (uint8_t)((w0 >> 26) & 3U),
+		.is_mgmt = !!(w0 & 2048U), .use_rts = !!(w0 & 8192U),
+		.agg = !!(w0 & 16384U), .bw40 = !!(w0 & (1U << 28)),
+		.sgi = !!(w0 & (1U << 29)), .short_pre = !!(w0 & (1U << 30)),
+		.stbc = !!(w0 & (1U << 31)), .tx2path = sc.cal_loaded && sc.tx2path
+	};
+	derive_tx_flags(&in, &p);
+	if (can_seed(p.allow_fb, p.use_hw_ra, !!(w0 & 32768U),
+		     in.ctrl_port, in.req_status, !!(w0 & 65536U),
+		     !!(w0 & 1024U), (int)((w1 >> 24) & 3U))) {
+		p.hw_rate = seed_ht_data_rate(&sc);
+		CHECK(p.hw_rate <= HW_RATE_MCS15);
+		fs->seeded_2ss += (p.hw_rate >= HW_RATE_MCS8) ? 1U : 0U;
+	}
+	dw2 = pack_dw2(&p);
+	dw3 = pack_dw3(&p);
+	dw4 = pack_dw4_with_fb(&p, (uint8_t)(w1 >> 2), (uint8_t)(w1 >> 10));
+	dw5 = pack_dw5(&p);
+	dw6 = pack_dw6(&p, seq);
+	verify_fuzz_descriptors(&p, dw2, dw3, dw4, dw5, dw6);
+	fs->fb_enabled += (p.allow_fb && !p.no_ack && !p.is_mgmt) ? 1U : 0U;
+	fs->bw40_cnt += (dw5 & TX_DW5_DATA_BW_40M) ? 1U : 0U;
+}
+
+static TEST_NOINLINE void fuzz_tx_and_c2h(void)
+{
+	static struct c2h_state st;
+	static struct fuzz_stats fs;
+	uint8_t seq = 0U;
+
+	memset(&st, 0, sizeof(st));
+	memset(&fs, 0, sizeof(fs));
 	for (iteration = 0U; iteration < FUZZ_ITERS; iteration++) {
 		uint32_t w0 = random_word();
 		uint32_t w1 = random_word();
-		static struct tx_flag_inputs in;
-		static struct seed_case sc;
-		static struct tx_rate_case p;
-		bool may_seed;
-		uint32_t dw3, dw4;
 
-		in = (struct tx_flag_inputs){
-			.fixed_basic = !!(w0 & 1U),
-			.no_ack = !!(w0 & 2U),
-			.no_cck = !!(w0 & 4U),
-			.dis_data_fb = !!(w0 & 8U),
-			.data_use_hw_ra = !!(w0 & 16U),
-			.ctrl_port = !!(w0 & 32U),
-			.req_status = !!(w0 & 64U)
-		};
-		sc = (struct seed_case){
-			.seed_param = (int)(w1 & 0x3fU) - 16,
-			.ht_supported = !!(w0 & 128U),
-			.mcs_mask0 = (uint8_t)((w1 >> 8) & 0xffU),
-			.mcs_mask1 = (uint8_t)((w1 >> 16) & 0xffU),
-			.cal_loaded = !!(w0 & 256U),
-			.tx2path = !!(w0 & 512U),
-			.fallback = hw_rate_from_txinfo((int)((w1 >> 24) & 0x1fU) - 4,
-							!!(w0 & 1024U), HW_RATE_1M)
-		};
-		p = (struct tx_rate_case){
-			.hw_rate = sc.fallback,
-			.max_agg = (uint8_t)((w0 >> 16) & 0xffU),
-			.is_mgmt = !!(w0 & 2048U),
-			.is_mcast = !!(w0 & 4096U),
-			.use_rts = !!(w0 & 8192U),
-			.agg = !!(w0 & 16384U)
-		};
-
-		derive_tx_flags(&in, &p);
-		may_seed = can_seed(p.allow_fb, p.use_hw_ra, !!(w0 & 32768U),
-				    in.ctrl_port, in.req_status, !!(w0 & 65536U),
-				    !!(w0 & 1024U), (int)((w1 >> 24) & 3U));
-		if (may_seed) {
-			p.hw_rate = seed_ht_data_rate(&sc);
-			CHECK(p.hw_rate <= HW_RATE_MCS15);
-			if (p.hw_rate >= HW_RATE_MCS8)
-				seeded_2ss++;
-		}
-		dw3 = pack_dw3(&p);
-		dw4 = pack_dw4_with_fb(&p, (uint8_t)(w1 >> 2), (uint8_t)(w1 >> 10));
-		verify_fuzz_descriptors(&p, dw3, dw4);
-		if (p.allow_fb && !p.no_ack && !p.is_mgmt)
-			fb_enabled++;
+		fuzz_one_tx(w0, w1, &seq, &fs);
+		fuzz_one_c2h(&st, w0 ^ 0x5a5a5a5aU, w1);
 	}
-	CHECK(fb_enabled > 0U && seeded_2ss > 0U);
-	printf("Fuzz TX rates: %u total, %u fallback-enabled, %u 2SS-seeded\n",
-	       FUZZ_ITERS, fb_enabled, seeded_2ss);
+	CHECK(fs.fb_enabled > 0U && fs.seeded_2ss > 0U && fs.bw40_cnt > 0U);
+	CHECK(st.malformed_cnt > 0U && (st.ccx_ok_cnt + st.ccx_fail_cnt) > 0U);
+	CHECK(st.txrpt_cnt > 0U && st.txretry_cnt > 0U);
+	printf("Fuzz: %u iters, fb=%u, 2ss=%u, bw40=%u, ccx=%llu/%llu, txrpt=%llu, malformed=%llu\n",
+	       FUZZ_ITERS, fs.fb_enabled, fs.seeded_2ss, fs.bw40_cnt,
+	       (unsigned long long)st.ccx_ok_cnt, (unsigned long long)st.ccx_fail_cnt,
+	       (unsigned long long)st.txrpt_cnt, (unsigned long long)st.malformed_cnt);
 }
 
 int main(void)
@@ -507,7 +1020,10 @@ int main(void)
 	test_ht_mcs_clamping();
 	test_no_fallback_modes();
 	test_fixed_and_rty_bounds();
-	fuzz_tx_rates();
-	printf("rtl8192fe TX rates passed (%u fuzz iterations)\n", FUZZ_ITERS);
+	test_ht_bw_sc_matrix();
+	test_c2h_parsers_valid_and_errors();
+	test_c2h_bit_flips();
+	fuzz_tx_and_c2h();
+	printf("rtl8192fe TX rates + HT40 + C2H passed (%u fuzz iterations)\n", FUZZ_ITERS);
 	return 0;
 }

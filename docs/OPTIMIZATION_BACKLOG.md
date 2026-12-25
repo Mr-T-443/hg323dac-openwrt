@@ -4,7 +4,7 @@ Prioritized, measurable, evidence-backed backlog from the audit at `19c0ca5`, wi
 
 > **Guardrails:** Keep optical TX strictly OFF by default (`laser=0`, `gpio0-2` high, `gpio0-4` high), never erase/write `mtd0`–`mtd3`, keep `pcie0` disabled in the default DTS until M6 passes, preserve zero OpenSSL / zero Python / zero `fw3` / zero USB / zero VoIP invariants on release editions, and keep unit-specific calibration/firmware blobs outside git.
 
-**Related:** [Task Tracker](../TASK.md) · [CI Build Speed](CI_BUILD_SPEED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [Phase 1 Boot](PHASE1_BOOT_VERIFIED.md) · [Phase 3 Persistent NAND](PHASE3_VERIFIED.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 6 2.4 GHz Bring-Up](PHASE6_RTL8192FR_BRINGUP.md) · [Phase 6 5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 5 GHz Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 6 Wi-Fi Research](PHASE6_WIFI_RESEARCH.md) · [2.4 GHz Setup](WIFI24_SETUP.md) · [5 GHz Setup](WIFI5_SETUP.md) · [Installation](INSTALLATION.md)
+**Related:** [Task Tracker](../TASK.md) · [CI Build Speed](CI_BUILD_SPEED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [Phase 1 Boot](PHASE1_BOOT_VERIFIED.md) · [Phase 3 Persistent NAND](PHASE3_VERIFIED.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 6 2.4 GHz Bring-Up](PHASE6_RTL8192FR_BRINGUP.md) · [Phase 6 5 GHz Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 5 GHz Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 6 Wi-Fi Research](PHASE6_WIFI_RESEARCH.md) · [2.4 GHz Setup](WIFI24_SETUP.md) · [5 GHz Setup](WIFI5_SETUP.md) · [Installation](INSTALLATION.md) · [`tools/bench_wifi.sh`](../tools/bench_wifi.sh)
 
 ---
 
@@ -16,7 +16,7 @@ Prioritized, measurable, evidence-backed backlog from the audit at `19c0ca5`, wi
 | `WIFI-05` | 5 GHz channel width and concurrency | Four-segment TXBD, primary channel and TX fallback | **P1** | Merged `1c1ad13`, `0efb173`. AP+STA open | Retest HT40+ and VHT80 against HT20 |
 | `RAM-01` | System RAM | `~63 MiB` `MemAvailable` budget under full dual-band + router stack | **P1** | Pending M6 soak | 15–30 min dual-band + SQM/DoH/`chrony`/LuCI soak |
 | `CPU-01` | SMP / IRQ | 4-VPE IRQ affinity (`eth0` vs `rtl8192fe` vs `rtl8812fe`) | **P1** | `eth0` pinned; Wi-Fi unpinned | `/proc/interrupts` spread across distinct cores |
-| `WIFI-02` | 5 GHz RX metadata | PHYSTS signal, rate and width | **P2** | Helper merged `6422c56`, integration open | Verify RSSI and RX rates on a client |
+| `WIFI-02` | 5 GHz RX metadata & `debugfs` | `PHYSTS` signal, rate, width + `stats` | **P2** | Merged `6422c56`, `cc55343` (`60fe22f`) | Verify RSSI, RX rates & `stats` live |
 | `WIFI-03` | TX status on both radios | Join ACK workaround and TX rate reporting | **P2** | Merged `1c1ad13`, `0efb173`. Hardware ACKs open | Compare reachable and unreachable peers |
 | `WIFI-04` | TX throughput on both radios | HT rate seed and AMPDU retry on 2.4 GHz | **P2** | Merged `2babc06`. 5 GHz aggregation open | Measure both directions and verify Block Ack |
 | `RAM-02` | 5 GHz (`rtl8812fe`) | Ring sizing (`6x64` TX, `128x3072 B` RX) & zero-copy RX vs throughput | **P2** | Audited | Resident DMA MiB vs `iperf3` Mbps / `RDU` drops |
@@ -158,14 +158,14 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 
 ## 5. Wi-Fi progress and live tests (`WIFI-01`–`WIFI-05`)
 
-**Verified on hardware** — On [CI image `51748868730` at `1c1ad13`](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof), both APs started automatically. A phone completed WPA2, DHCP and bidirectional traffic on each HT20 AP (channels 6 and 36). The [width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) showed no TX progress at HT40+ and limited RX at VHT80.
+**Verified on hardware** — On [CI image `51748868730` at `1c1ad13`](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof), both APs started automatically. On **CI image `51759454801` (`7508a3b`)**, 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8), and 2.4 GHz recorded **`3.5 ms`** ping, **`-30 dBm`** signal, and **`0`** drops. At `HT40+`/`VHT80`, RX logged **`+50`** OK while TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
 
-**Pending on hardware** — Use the `dualband-router` image from CI `51759454801` for the cold-start checks in Section 1, join regressions, width comparison and throughput tests below. Record results separately from the earlier HT20 test. Features marked open still need implementation.
+**Pending on hardware** — Build and verify `60fe22f` (with merged `rtl8812fe` `debugfs`/`PHYSTS` and `rtl8192fe` `retry_limit`/`ampdu_retry` `debugfs`) plus the `DW5` fix, then run the cold-start checks, width comparison, and soak tests via [`tools/bench_wifi.sh`](../tools/bench_wifi.sh).
 
 ### `WIFI-02` — 5 GHz RX metadata
 
-- **Merged** — `6422c56` added [`rtl8812fe_rx_meta()`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.c). It bounds-checks the RX descriptor and buffer, extracts rate and width, and returns optional Jaguar3 PHYSTS RSSI with a validity flag.
-- **Open** — Enable PHYSTS delivery, filter firmware events and connect the helper to [mac80211 RX delivery](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_mac80211.c). The fixed `-60 dBm` and `rate_idx=0` values cannot establish link quality. After integration, check that signal changes with distance and that MCS and width match the received traffic.
+- **Merged** — `6422c56` added [`rtl8812fe_rx_meta()`](../openwrt-port/package/kernel/rtl8812fe/src/rtl8812fe_rx.c), and `cc55343` (`60fe22f`) wired `PHYSTS` RX metadata into `rtl8812fe_mac80211.c` alongside read-only `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/stats`.
+- **Pending live check** — Confirm signal changes with distance and MCS/width match received traffic on the next CI image.
 
 ### `WIFI-03` — TX status and join ACKs
 
@@ -174,18 +174,18 @@ Physical DDR2 is `128 MiB` (`~117.9 MiB` `MemTotal` after kernel and two `1 MiB`
 
 ### `WIFI-04` — HT rates and AMPDU
 
-- **Merged** — `2babc06` sets `data_ht_seed_mcs=7` on `rtl8192fe`. When bulk HT traffic starts at MCS 0, the driver seeds a peer-supported rate up to MCS 7 by default, permits hardware fallback and enables hardware AMPDU retry. Compare downlink throughput and retries at near and far positions. The seed is an initial rate.
+- **Merged** — `2babc06` sets `data_ht_seed_mcs=7` on `rtl8192fe` and enables hardware AMPDU retry; `8699aee` (`60fe22f`) added `retry_limit` / `ampdu_retry` `debugfs` knobs and host TX rate test [`tools/test_rtl8192fe_rates.c`](../tools/test_rtl8192fe_rates.c). Compare downlink throughput and retries at near and far positions. The seed is an initial rate.
 - **Open** — `rtl8812fe` still needs per-station MAC IDs, `AMPDU_AGGREGATION`, `.ampdu_action` and TX descriptor aggregation fields. Verify Block Ack negotiation in a capture and compare throughput and stalls against the unaggregated baseline.
 
 ### `WIFI-05` — 5 GHz channel width and AP+STA
 
 - **Merged** — `1c1ad13` enabled 4-segment TXBD (`BIT(12)`) and used `cur_pri_ch` for RX frequency. In `0efb173`, `pri_idx_from_chandef()` derives the primary 20/40 MHz indices for `txsc`. MAC bandwidth and `REG_DATA_SC` now agree with TX descriptor DW5 (`DATA_BW` and `DATA_SC`), with hardware TX fallback enabled for data.
-- **Pending live test** — Keep 2.4 GHz at HT20. On channel 36 compare HT20, HT40+ and VHT80 (center channel 42). Check actual widths, repeated joins, DHCP, ping loss, RX/TX progress, beacon errors and sustained throughput. Return to HT20 on regression.
+- **Pending live fix & retest** — On `51759454801` (`7508a3b`), 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump), while `HT40+`/`VHT80` logged RX `+50` OK with TX invisible (root cause: `DW5` in `bcn_download_pkt` and management `tx_fill_desc`). After fixing those two paths, re-run `./tools/bench_wifi.sh ab-widths 10` on channel 36 (`HT20`, `HT40+`, `VHT80`) and return to `HT20` on regression.
 - **Open** — Concurrent AP+STA on one radio still needs two distinct addresses (`wiphy->addresses`, `wiphy->n_addresses = 2`), per-peer MAC IDs in TX descriptors and per-port TSF handling. Check EDCA programming and address filtering. Verify both interfaces pass traffic together on one channel without cfg80211 warnings. The two-radio AP test exercises a different configuration.
 
 ### Dual-band `iperf3` test
 
-Keep `laser=0`. On one wired LAN host, run two independent servers in separate terminals. Set `WIRED_HOST` locally on each Wi-Fi client to that host's LAN address.
+Keep `laser=0` (verify with `./tools/bench_wifi.sh pon-safety`). You can automate sequential, simultaneous, width A/B, and CSV soak checks via [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) (`iperf-seq`, `iperf-simul`, `ab-widths`, `soak`; add `--dry-run` to inspect SSH commands first), or run manually against a wired LAN host:
 
 ```sh
 iperf3 -s -p 5201

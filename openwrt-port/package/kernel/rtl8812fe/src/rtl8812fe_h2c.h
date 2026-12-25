@@ -25,19 +25,20 @@
 #define RTL8812FE_REG_HMEBOX0		0x01d0U
 #define RTL8812FE_REG_HMEBOX0_EX	0x01f0U
 
-/* Realtek 88XX / RTL8812F H2C command IDs. */
+/* Realtek 88XX / RTL8812F H2C command IDs (Hal88XXFirmware.h / halmac). */
 #define RTL8812FE_H2C_CMD_MACID_CFG	0x40U
 #define RTL8812FE_H2C_CMD_RSSI_SETTING	0x42U
-#define RTL8812FE_H2C_CMD_AP_REQ_TXRPT	0x44U
+#define RTL8812FE_H2C_CMD_AP_REQ_TXRPT	0x43U
 
-/* Bitmasks for H2C_CMD_MACID_CFG byte 1..2. */
-#define RTL8812FE_MACID_CFG_BW_SHIFT	0U
-#define RTL8812FE_MACID_CFG_BW_MASK	0x03U
-#define RTL8812FE_MACID_CFG_SGI_BIT	(1U << 2)
-#define RTL8812FE_MACID_CFG_LDPC_BIT	(1U << 3)
-#define RTL8812FE_MACID_CFG_STBC_BIT	(1U << 4)
-#define RTL8812FE_MACID_CFG_NO_UPDATE	(1U << 5)
+/* Bitmasks for H2C_CMD_MACID_CFG byte 2 (SGI/RAID) and byte 3 (flags). */
 #define RTL8812FE_MACID_CFG_RAID_MASK	0x1fU
+#define RTL8812FE_MACID_CFG_SGI_BIT	(1U << 7)	/* byte 2 bit 7 */
+#define RTL8812FE_MACID_CFG_BW_SHIFT	0U		/* byte 3 bits 1:0 */
+#define RTL8812FE_MACID_CFG_BW_MASK	0x03U
+#define RTL8812FE_MACID_CFG_LDPC_BIT	(1U << 2)	/* byte 3 bit 2 */
+#define RTL8812FE_MACID_CFG_NO_UPDATE	(1U << 3)	/* byte 3 bit 3 */
+#define RTL8812FE_MACID_CFG_VHT_EN	(1U << 4)	/* byte 3 bit 4 (WHT_EN) */
+#define RTL8812FE_MACID_CFG_DISPT	(1U << 6)	/* byte 3 bit 6 (DisableTXPowerTraining) */
 
 /* Rate-mask bit positions (88XX 32-bit rate bitmap for 5 GHz). */
 #define RTL8812FE_RMASK_OFDM_SHIFT	4U
@@ -64,13 +65,13 @@
 #define RTL8812FE_C2H_TX_RETRY_MIN_LEN	11U
 #define RTL8812FE_C2H_CCX_RPT_LEN	20U
 
-/* Rate-ID assignments for 5 GHz (88XX convention; no CCK in 5 GHz). */
+/* ARFR Rate-ID assignments for 5 GHz (MRateIdxToARFRId88XX in Hal88XXFirmware.c). */
 enum rtl8812fe_raid {
-	RTL8812FE_RAID_OFDM		= 3U,	/* 5 GHz legacy 6..54 Mbps */
-	RTL8812FE_RAID_HT_1SS		= 4U,	/* 5 GHz HT 1SS MCS 0..7 */
-	RTL8812FE_RAID_HT_2SS		= 5U,	/* 5 GHz HT 2SS MCS 0..15 */
-	RTL8812FE_RAID_VHT_1SS		= 7U,	/* 5 GHz VHT 1SS MCS 0..9 */
-	RTL8812FE_RAID_VHT_2SS		= 8U,	/* 5 GHz VHT 2SS MCS 0..9 */
+	RTL8812FE_RAID_HT_2SS		= 4U,	/* 5 GHz HT 2SS MCS 0..15 */
+	RTL8812FE_RAID_HT_1SS		= 5U,	/* 5 GHz HT 1SS MCS 0..7 */
+	RTL8812FE_RAID_OFDM		= 7U,	/* 5 GHz legacy 6..54 Mbps */
+	RTL8812FE_RAID_VHT_2SS		= 9U,	/* 5 GHz VHT 2SS MCS 0..9 */
+	RTL8812FE_RAID_VHT_1SS		= 10U,	/* 5 GHz VHT 1SS MCS 0..9 */
 };
 
 enum rtl8812fe_h2c_status {

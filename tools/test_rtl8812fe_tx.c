@@ -374,8 +374,9 @@ static TEST_NOINLINE void test_h2c_encode(void)
 
 	CHECK(rtl8812fe_h2c_encode_macid_cfg(&mcfg, pkt) == RTL8812FE_H2C_OK);
 	CHECK(pkt[0] == RTL8812FE_H2C_CMD_MACID_CFG && pkt[1] == 1U);
-	CHECK(pkt[2] == RTL8812FE_RAID_VHT_2SS);
-	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_SGI_BIT | RTL8812FE_MACID_CFG_LDPC_BIT));
+	CHECK(pkt[2] == (RTL8812FE_RAID_VHT_2SS | RTL8812FE_MACID_CFG_SGI_BIT));
+	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_LDPC_BIT |
+			 RTL8812FE_MACID_CFG_VHT_EN | RTL8812FE_MACID_CFG_DISPT));
 	CHECK(rtl8812fe_get32(pkt + 4) == 0xffc3ff0fU);
 
 	mcfg.macid = 128U;
@@ -383,12 +384,14 @@ static TEST_NOINLINE void test_h2c_encode(void)
 	CHECK(rtl8812fe_h2c_encode_macid_cfg(NULL, pkt) == RTL8812FE_H2C_ERR_ARG);
 
 	CHECK(rtl8812fe_h2c_encode_rssi(&rcfg, pkt) == RTL8812FE_H2C_OK);
-	CHECK(pkt[0] == RTL8812FE_H2C_CMD_RSSI_SETTING && pkt[2] == 65U && pkt[3] == 1U);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_RSSI_SETTING && pkt[2] == 0U &&
+	      pkt[3] == 65U && pkt[4] == 1U);
 	rcfg.rssi = 101U;
 	CHECK(rtl8812fe_h2c_encode_rssi(&rcfg, pkt) == RTL8812FE_H2C_ERR_RANGE);
 
 	CHECK(rtl8812fe_h2c_encode_txrpt_req(&treq, pkt) == RTL8812FE_H2C_OK);
-	CHECK(pkt[0] == RTL8812FE_H2C_CMD_AP_REQ_TXRPT && pkt[2] == 1U);
+	CHECK(pkt[0] == RTL8812FE_H2C_CMD_AP_REQ_TXRPT && pkt[0] == 0x43U &&
+	      pkt[2] == 0xffU && pkt[3] == 1U);
 	treq.rpt_type = 2U;
 	CHECK(rtl8812fe_h2c_encode_txrpt_req(&treq, pkt) == RTL8812FE_H2C_ERR_RANGE);
 }
@@ -419,24 +422,29 @@ static TEST_NOINLINE void test_h2c_ra_helpers(void)
 
 	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht80, pkt) == RTL8812FE_H2C_OK);
 	CHECK(pkt[0] == RTL8812FE_H2C_CMD_MACID_CFG && pkt[1] == 2U);
-	CHECK(pkt[2] == RTL8812FE_RAID_VHT_2SS);
-	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_SGI_BIT |
-			 RTL8812FE_MACID_CFG_LDPC_BIT));
+	CHECK(pkt[2] == (RTL8812FE_RAID_VHT_2SS | RTL8812FE_MACID_CFG_SGI_BIT));
+	CHECK(pkt[2] == 0x89U);
+	CHECK(pkt[3] == (RTL8812FE_BW_80MHZ | RTL8812FE_MACID_CFG_LDPC_BIT |
+			 RTL8812FE_MACID_CFG_VHT_EN | RTL8812FE_MACID_CFG_DISPT));
+	CHECK(pkt[3] == 0x56U);
 	CHECK(rtl8812fe_get32(pkt + 4) == 0xfffffff0U);
 
 	CHECK(rtl8812fe_h2c_build_ra_pkt(&vht20, pkt) == RTL8812FE_H2C_OK);
-	CHECK(pkt[2] == RTL8812FE_RAID_VHT_1SS);
+	CHECK(pkt[2] == RTL8812FE_RAID_VHT_1SS && pkt[2] == 10U);
+	CHECK(pkt[3] == (RTL8812FE_BW_20MHZ | RTL8812FE_MACID_CFG_VHT_EN |
+			 RTL8812FE_MACID_CFG_DISPT));
 	CHECK(((rtl8812fe_get32(pkt + 4) >> RTL8812FE_RMASK_VHT_1SS_SHIFT) & 0x3ffU) == 0x1ffU);
 
 	CHECK(rtl8812fe_h2c_build_ra_pkt(&ht40, pkt) == RTL8812FE_H2C_OK);
-	CHECK(pkt[2] == RTL8812FE_RAID_HT_2SS);
-	CHECK(pkt[3] == (RTL8812FE_BW_40MHZ | RTL8812FE_MACID_CFG_SGI_BIT));
+	CHECK(pkt[2] == (RTL8812FE_RAID_HT_2SS | RTL8812FE_MACID_CFG_SGI_BIT));
+	CHECK(pkt[3] == (RTL8812FE_BW_40MHZ | RTL8812FE_MACID_CFG_DISPT));
 	CHECK(rtl8812fe_get32(pkt + 4) == (RTL8812FE_RMASK_OFDM_ALL |
 					   RTL8812FE_RMASK_HT_1SS_ALL |
 					   RTL8812FE_RMASK_HT_2SS_ALL));
 
 	CHECK(rtl8812fe_h2c_build_ra_pkt(&ofdm, pkt) == RTL8812FE_H2C_OK);
-	CHECK(pkt[2] == RTL8812FE_RAID_OFDM);
+	CHECK(pkt[2] == RTL8812FE_RAID_OFDM && pkt[2] == 7U);
+	CHECK(pkt[3] == RTL8812FE_MACID_CFG_DISPT);
 	CHECK(rtl8812fe_get32(pkt + 4) == RTL8812FE_RMASK_OFDM_ALL);
 
 	CHECK(rtl8812fe_h2c_build_ra_pkt(NULL, pkt) == RTL8812FE_H2C_ERR_ARG);

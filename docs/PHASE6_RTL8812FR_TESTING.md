@@ -1,6 +1,6 @@
-# Phase 6 — `RTL8812FR` (`5 GHz`, `10ec:f812`, `pcie0`) Live Bench Runbook (`M2b -> M4`)
+# Phase 6 — `RTL8812FR` (`5 GHz`, `10ec:f812`, `pcie0`) Live Bench Runbook (`M2b -> M6`)
 
-Operator runbook for live RAM-boot validation of `RTL8812FR` (`HAL 8812FE`, `pcie0`, `0x18b20000`) from **M2b** (opt-in `probe_fw=1` FW boot) through **M3** (RX-only & thermal delta) and **M4** (non-DFS `20 MHz` safety gates).
+Use this runbook to stage the opt-in test image, check 5 GHz AP operation and measure client performance. Sections 4–7 cover the original probe, RX and TX milestones. For the current `mac80211` driver, use the [M5 and M6 checks](#8-m5-and-m6-checks) after staging and reviewing the TX safety gates.
 
 > **Safety & privacy baseline:**
 > - Optical TX stays strictly OFF (`laser=0`, `gpio0-2` high, `gpio0-4` high, `epon_auto_init=0`).
@@ -37,17 +37,13 @@ ls -l <local-cal-dir>/hg323-8812fe-cal.bin   # expect 798 bytes, -rw-------
 
 ## 2. Build Opt-In `hg323dac-wifi5-test.config` with `wifi5-test.dts`
 
-[`hg323dac-wifi5-test.config`](../openwrt-port/config/hg323dac-wifi5-test.config) keeps `kmod-rtl8812fe=m` as an opt-in loadable module while preserving the 2.4 GHz baseline. Before running a local/scratch RAM-boot build, swap the DTS **in your local OpenWrt staging copy only** (do not modify the default DTS in git):
+[`hg323dac-wifi5-test.config`](../openwrt-port/config/hg323dac-wifi5-test.config) keeps `kmod-rtl8812fe=m` as an opt-in loadable module while preserving the 2.4 GHz baseline. [`apply-port.sh`](../scripts/apply-port.sh) stages the PCIe0 overlay automatically for this profile. It renames the base DTS and rewrites the overlay include in the OpenWrt tree. A manual copy would undo that rewrite.
 
 ```sh
-# 1. Stage port into your OpenWrt checkout
+# 1. Stage the port and test overlay
 ./scripts/apply-port.sh <openwrt-dir> hg323dac-wifi5-test.config
 
-# 2. For the pcie0-enabled test build ONLY, overlay wifi5-test.dts into the OpenWrt tree
-cp openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts \
-   <openwrt-dir>/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts
-
-# 3. Build initramfs-kernel.bin (RAM-boot test only)
+# 2. Build initramfs-kernel.bin (RAM-boot test only)
 make -C <openwrt-dir> -j"$(nproc)"
 ```
 *(Remember to keep the default `rtl9607_netlink_hg323dac-v41.dts` untouched in git; when measuring isolated `pcie0` thermal draw, also test `&pcie1` disabled vs enabled.)*
@@ -63,6 +59,8 @@ bootm 0x83000000
 
 ## 3. Stage Firmware & Calibration Offline (`0600`)
 
+The test profile builds `kmod-rtl8812fe` separately (`=m`). Install the matching module package from the same build on the RAM-booted board before using `modprobe`.
+
 ```sh
 # From host (replace <router-ip> and local dirs)
 scp -O <local-fw-dir>/rtl8812Ffw.bin root@<router-ip>:/lib/firmware/rtlwifi/rtl8812Ffw.bin
@@ -77,6 +75,8 @@ ls -la /lib/firmware/rtlwifi/rtl8812Ffw.bin /lib/firmware/rtlwifi/hg323-8812fe-c
 ---
 
 ## 4. `M2b` — `probe_fw=0` vs. `probe_fw=1` Checks
+
+These historical checks apply only to the M2b probe module. The current driver registers a radio and has no `probe_fw` parameter.
 
 ### A. Safe Default Bind (`probe_fw=0`)
 ```sh
@@ -119,9 +119,9 @@ free -m
 
 ---
 
-## 6. `M3` — RX-Only Verification (Once RX Ring Path Is Wired)
+## 6. `M3` — RX-Only Verification
 
-*Prerequisite: complete `rtl8812fe` RX descriptor/ring integration (`M3` code milestone) before running live packet capture.*
+The M3 capture on channel 36 recorded `irq=166 ok=166 crc_bad=0 parse_err=0` with TX off.
 
 ```sh
 iw reg set <COUNTRY>   # e.g. IN or ETSI
@@ -145,8 +145,33 @@ Do **not** enable RF TX or hostapd beaconing until every gate below passes:
 
 ---
 
-## 8. Clean Rollback
+## 8. M5 and M6 checks
 
-- **Runtime stop (keeps wired LAN & 2.4 GHz intact):** `modprobe -r rtl8812fe`.
+### Reference results on the bench
+
+| CI image | Revision | Live result |
+|---|---|---|
+| `51735513063` | `4674275` | Cold boot registered `phy1`. Startup reported `cal=1`, `irq=31`. Traffic counters were `rx_ok=21 rx_err=0 tx_ok=2` at `45.0 °C`. |
+| `51739176508` | `19c0ca5` | After W2 hardening (`73f3f40`), `rmmod rtl8812fe` followed by `modprobe rtl8812fe` completed cleanly. |
+| `51741216956` | `5716859` | The `+@DRIVER_11AC_SUPPORT` fix enabled a VHT80 AP on channel 36 (5180 MHz, center 5210 MHz, 20.00 dBm). The board recorded `bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95`, `43.0 °C` and `63.1 MiB` of `MemAvailable`. |
+
+### Recheck startup and beaconing
+
+1. Load `rtl8812fe` with `modprobe`. Check `iw dev` and `iw phy phy1 info` for the 5 GHz radio. Verify the PHY mapping after each reload.
+2. Follow the [5 GHz setup guide](WIFI5_SETUP.md) with local credentials. Confirm `AP-ENABLED` in `logread`, check channel width with `iw dev` and inspect the driver stop counters in `dmesg` after bringing down the AP.
+3. Repeat after a soft reboot on a build containing `5962fdd` and `f11e0a2`. A stale `0xc078` can survive while the MAC is power-gated (`R_CR=0xeaeaeaea`). The first commit added `ensure_mac_powered_on()` for this case. The second extracted `load_cal_once()` to keep `load_fw_and_cal()` at `CC <= 10`. Both changes still need verification on a rebuilt image.
+
+### Client and dual-band checklist
+
+- [x] The user saw **`HG323_5G_AC80` on a phone** during the channel 36 test.
+- [ ] Associate a 5 GHz client and confirm it appears in `iw dev <ap5g-ifname> station dump`. Run `iperf3 -s` on a wired LAN host. From the Wi-Fi client, run `iperf3 -c <wired-host>` and repeat with `-R`. Record both rates and channel width. Keep station identifiers private.
+- [ ] Repeat under simultaneous traffic on the `phy0` (2.4 GHz) and `phy1` (5 GHz) APs for 15–30 minutes in the closed enclosure. Check both clients stay connected and record temperature, `MemAvailable` and beacon errors.
+- [ ] Add the `dualband-router` overlay selection to `apply-port.sh` and the edition to `weekly-release.yml` after the coexistence test.
+
+---
+
+## 9. Clean Rollback
+
+- **Runtime stop** — Bring down the [5 GHz AP](WIFI5_SETUP.md#7-rollback) before running `modprobe -r rtl8812fe`.
 - **Exit RAM-boot test:** Power cycle — persistent SPI-NAND remains untouched.
 - **Persistent revert (if ever flashed):** Flash a verified `wired-router` or `wifi24-test` `sysupgrade` image (`pcie0` disabled) and remove unused 5 GHz blobs from `/lib/firmware/rtlwifi/` if desired.

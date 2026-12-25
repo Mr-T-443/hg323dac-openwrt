@@ -50,14 +50,16 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 4
       matrix:
         include:
           - edition: wired-router
             config_file: hg323dac-wired-router.config
           - edition: wifi24-router
             config_file: hg323dac-wifi24-router.config
-          # dualband-router awaits M6 phy1 VHT/beacon sign-off.
+          # dualband-router awaits cold-boot + phone throughput validation of f11e0a2.
+          - edition: dualband-router
+            config_file: hg323dac-dualband-router.config
           - edition: minimal-onu
             config_file: hg323dac-minimal-onu.config
 
@@ -182,13 +184,13 @@ jobs:
             CONFIG_PACKAGE_baresip \
             CONFIG_PACKAGE_baresip-mod-rtkfxs \
             CONFIG_REALTEK_RTL9603D_RTKFXS; do
-            if grep -q "^${bad}=y" "${CFG}"; then
-              echo "ERROR: forbidden release symbol enabled: ${bad}=y" >&2
+            if grep -qE "^${bad}=[ym]" "${CFG}"; then
+              echo "ERROR: forbidden release symbol enabled: ${bad}" >&2
               exit 1
             fi
           done
 
-          if [ "${EDITION}" = "wired-router" ] || [ "${EDITION}" = "wifi24-router" ]; then
+          if [ "${EDITION}" = "wired-router" ] || [ "${EDITION}" = "wifi24-router" ] || [ "${EDITION}" = "dualband-router" ]; then
             for req in \
               CONFIG_PACKAGE_firewall4 \
               CONFIG_PACKAGE_luci-app-firewall \
@@ -211,7 +213,7 @@ jobs:
                 exit 1
               fi
             done
-            if [ "${EDITION}" = "wifi24-router" ]; then
+            if [ "${EDITION}" = "wifi24-router" ] || [ "${EDITION}" = "dualband-router" ]; then
               for req in \
                 CONFIG_PACKAGE_kmod-rtl8192fe \
                 CONFIG_PACKAGE_wireless-regdb \
@@ -219,12 +221,18 @@ jobs:
                 CONFIG_PACKAGE_rtl8192fu-firmware; do
                 grep -q "^${req}=y" "${CFG}" || { echo "ERROR: ${EDITION} missing ${req}=y" >&2; exit 1; }
               done
-              for drop in CONFIG_PACKAGE_kmod-usb-core CONFIG_PACKAGE_kmod-rtl8812fe; do
-                if grep -q "^${drop}=y" "${CFG}"; then
-                  echo "ERROR: ${EDITION} should omit ${drop}=y" >&2
+              if grep -qE '^CONFIG_PACKAGE_(kmod-usb[^=]*|usbutils)=[ym]' "${CFG}"; then
+                echo "ERROR: ${EDITION} should omit USB packages" >&2
+                exit 1
+              fi
+              if [ "${EDITION}" = "wifi24-router" ]; then
+                if grep -qE '^CONFIG_PACKAGE_kmod-rtl8812fe=[ym]' "${CFG}"; then
+                  echo "ERROR: ${EDITION} should omit CONFIG_PACKAGE_kmod-rtl8812fe" >&2
                   exit 1
                 fi
-              done
+              else
+                grep -q '^CONFIG_PACKAGE_kmod-rtl8812fe=y' "${CFG}" || { echo "ERROR: ${EDITION} missing CONFIG_PACKAGE_kmod-rtl8812fe=y" >&2; exit 1; }
+              fi
             fi
           elif [ "${EDITION}" = "minimal-onu" ]; then
             for req in \
@@ -253,6 +261,16 @@ jobs:
             done
           else
             echo "ERROR: no release checks defined for ${EDITION}" >&2
+            exit 1
+          fi
+          DTS="openwrt/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts"
+          if [ "${EDITION}" = "dualband-router" ]; then
+            if ! grep -q 'rtl9607_netlink_hg323dac-v41-base.dts' "${DTS}" || ! grep -q '^&pcie0' "${DTS}"; then
+              echo "ERROR: ${EDITION} missing staged &pcie0 DTS overlay in ${DTS}" >&2
+              exit 1
+            fi
+          elif grep -q '^&pcie0' "${DTS}"; then
+            echo "ERROR: ${EDITION} unexpectedly staged &pcie0 DTS overlay in ${DTS}" >&2
             exit 1
           fi
           echo "Edition invariants passed for ${EDITION}"
@@ -304,6 +322,11 @@ jobs:
               if grep -qE '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}"; then
                 echo "ERROR: forbidden package found in manifest for ${{ matrix.edition }}" >&2
                 grep -E '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}" >&2
+                exit 1
+              fi
+              if [ "${{ matrix.edition }}" = "dualband-router" ] && grep -qE '^(kmod-usb|usbutils|rtkfxs)' "${mf}"; then
+                echo "ERROR: forbidden USB/FXS package found in manifest for ${{ matrix.edition }}" >&2
+                grep -E '^(kmod-usb|usbutils|rtkfxs)' "${mf}" >&2
                 exit 1
               fi
             fi
@@ -423,6 +446,7 @@ jobs:
             ### Editions
             - **`wired-router`** (`hg323dac-wired-router.config`): LuCI + `luci-app-onu`, `fw4` + `luci-app-firewall`, SQM/CAKE + LuCI, dual-stack `https-dns-proxy` + LuCI, non-NTS `chrony` (IPv4-only LAN NTP), `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`). `mosquitto` is omitted by default in generic releases.
             - **`wifi24-router`** (`hg323dac-wifi24-router.config`) adds 2.4 GHz Wi-Fi to the wired router stack with `kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb` and `wpad-basic-mbedtls`. The radio requires your unit's calibration file. See `docs/WIFI24_SETUP.md`.
+            - **`dualband-router`** (`hg323dac-dualband-router.config`): adds 5 GHz Wi-Fi (`kmod-rtl8812fe`, `&pcie0` DTS overlay via `rtl9607_netlink_hg323dac-v41-wifi5-test.dts`) to the `wifi24-router` stack (`kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb`, `wpad-basic-mbedtls`), with zero USB packages. **Awaits cold-boot + phone throughput validation of `f11e0a2`.** Unit calibration and 5 GHz firmware blobs are never bundled; stage locally (`0600`). See `docs/WIFI5_SETUP.md`.
             - **`minimal-onu`** (`hg323dac-minimal-onu.config`): ultra-lean EPON ONU / bridge profile with `fw4`, minimal LuCI + `luci-app-onu`, `oamd`, `pon-track`, `ethtool`, C-only `i2c-tools`, `uboot-envtools`, `mtd`, and `ubi-utils` (drops `sqm`, `https-dns-proxy`, `chrony`, `mosquitto`, `hg323dac-tidy`, `iperf3`, `ppp`, and `dnsmasq`; access at static `192.168.5.1`).
 
             ### Safety & Hardening
@@ -453,7 +477,7 @@ jobs:
                   [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
                 done
           done
-          for ed in wired-router wifi24-router minimal-onu; do
+          for ed in wired-router wifi24-router dualband-router minimal-onu; do
             prefix="hg323-ccache-v1-${OPENWRT_COMMIT}-${ed}-"
             gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \

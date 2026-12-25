@@ -13,21 +13,30 @@
 #define RXDESC_SHIFT_MASK	0x03U
 #define RXDESC_PHYST		(1U << 26)
 
-#define RXDESC_DW3_OFFSET	12U
-#define RXDESC_DW4_OFFSET	16U
-/* Note: HalComRXDesc.h defines DW4[5:4] as BW on 8881A/8192E; verify live
- * RTL8812F silicon against Jaguar3 PHYSTS rxsc before relying on DW4[5:4].
- */
-#define RXDESC_DW4_BW_SHIFT	4U
-#define RXDESC_DW4_BW_MASK	0x03U
-#define RXDESC_BW_CODE_20	0U
-#define RXDESC_BW_CODE_40	1U
-#define RXDESC_BW_CODE_80	2U
+#define RXDESC_DW1_OFFSET	4U
+#define RXDESC_DW1_AMSDU	(1U << 13)
+#define RXDESC_DW1_PAGGR	(1U << 15)
+#define RXDESC_DW1_MF		(1U << 27)
 
-/* Jaguar3 (PHYSTS 3rd type) layout used by RTL8812F (2T2R, paths A/B). */
+#define RXDESC_DW2_OFFSET	8U
+#define RXDESC_DW2_C2H		(1U << 28)
+#define RXDESC_DW2_FCS_OK	(1U << 31)
+
+#define RXDESC_DW3_OFFSET	12U
+
+/* Jaguar3 (PHYSTS 3rd type) layout used by RTL8812F (2T2R, paths A/B).
+ * Byte 5 holds l_rxsc in [3:0] and ht_rxsc in [7:4] on pages 0..5.
+ */
 #define PHYSTS_OFF_PAGE		0U
 #define PHYSTS_OFF_PWDB_A	1U
 #define PHYSTS_OFF_PWDB_B	2U
+#define PHYSTS_OFF_RXSC		5U
+#define PHYSTS_RXSC_MASK	0x0fU
+#define PHYSTS_RXSC_SHIFT_HT	4U
+#define PHYSTS_RXSC_FULL_BW	0U
+#define PHYSTS_RXSC_20_MAX	8U
+#define PHYSTS_RXSC_40_MIN	9U
+#define PHYSTS_RXSC_40_MAX	12U
 #define PHYSTS_PAGE_MASK	0x0fU
 #define PHYSTS_PAGE_CCK		0U
 #define PHYSTS_PAGE_OFDM_MAX	5U
@@ -77,17 +86,22 @@ static bool validate_rx_frame(const u8 *bd, size_t bd_len, const u8 *buf,
 	return true;
 }
 
-static u8 decode_bw_mhz(u32 bw_code)
+static bool decode_rxsc_bw_mhz(u8 rxsc, u8 *bw_out)
 {
-	switch (bw_code) {
-	case RXDESC_BW_CODE_40:
-		return RTL8812FE_RX_BW_40MHZ;
-	case RXDESC_BW_CODE_80:
-		return RTL8812FE_RX_BW_80MHZ;
-	case RXDESC_BW_CODE_20:
-	default:
-		return RTL8812FE_RX_BW_20MHZ;
+	if (rxsc == PHYSTS_RXSC_FULL_BW) {
+		*bw_out = RTL8812FE_RX_BW_20MHZ;
+		return false;
 	}
+	if (rxsc <= PHYSTS_RXSC_20_MAX) {
+		*bw_out = RTL8812FE_RX_BW_20MHZ;
+		return true;
+	}
+	if (rxsc <= PHYSTS_RXSC_40_MAX) {
+		*bw_out = RTL8812FE_RX_BW_40MHZ;
+		return true;
+	}
+	*bw_out = RTL8812FE_RX_BW_80MHZ;
+	return true;
 }
 
 static int8_t clamp_rssi_dbm(int raw_pwdb)
@@ -114,24 +128,37 @@ static int select_physts_pwdb(const u8 *phy, u8 page)
 	return best;
 }
 
-static bool decode_physts_rssi(const u8 *phy, u16 phy_len, int8_t *rssi_out)
+static void decode_physts_info(const u8 *phy, u16 phy_len,
+			       struct rtl8812fe_rx_metadata *meta)
 {
-	u8 page;
+	u8 page, rxsc_byte;
 	int pwdb;
 
 	if (phy_len < RTL8812FE_RX_PHYSTS_MIN_LEN)
-		return false;
+		return;
 
 	page = phy[PHYSTS_OFF_PAGE] & PHYSTS_PAGE_MASK;
 	if (page > PHYSTS_PAGE_OFDM_MAX)
-		return false;
+		return;
+
+	rxsc_byte = phy[PHYSTS_OFF_RXSC];
+	if (page == PHYSTS_PAGE_CCK) {
+		meta->rxsc = rxsc_byte & PHYSTS_RXSC_MASK;
+		meta->bw_mhz = RTL8812FE_RX_BW_20MHZ;
+		meta->has_bw = true;
+	} else if (meta->rx_rate <= RTL8812FE_RATE_54M) {
+		meta->rxsc = rxsc_byte & PHYSTS_RXSC_MASK;
+		meta->has_bw = decode_rxsc_bw_mhz(meta->rxsc, &meta->bw_mhz);
+	} else {
+		meta->rxsc = (u8)(rxsc_byte >> PHYSTS_RXSC_SHIFT_HT);
+		meta->has_bw = decode_rxsc_bw_mhz(meta->rxsc, &meta->bw_mhz);
+	}
 
 	pwdb = select_physts_pwdb(phy, page);
-	if (pwdb < 0)
-		return false;
-
-	*rssi_out = clamp_rssi_dbm(pwdb);
-	return true;
+	if (pwdb >= 0) {
+		meta->rssi_dbm = clamp_rssi_dbm(pwdb);
+		meta->has_rssi = true;
+	}
 }
 
 bool rtl8812fe_rx_parse(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_len,
@@ -155,19 +182,28 @@ bool rtl8812fe_rx_meta(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_le
 {
 	struct rx_frame_info info;
 	struct rtl8812fe_rx_metadata meta = { 0 };
-	u32 dw3, dw4;
+	u32 dw1, dw2, dw3;
 
 	if (!out || !validate_rx_frame(bd, bd_len, buf, buf_len, &info))
 		return false;
 
+	dw1 = rtl8812fe_get32(buf + RXDESC_DW1_OFFSET);
+	dw2 = rtl8812fe_get32(buf + RXDESC_DW2_OFFSET);
 	dw3 = rtl8812fe_get32(buf + RXDESC_DW3_OFFSET);
-	dw4 = rtl8812fe_get32(buf + RXDESC_DW4_OFFSET);
+
 	meta.rx_rate = (u8)(dw3 & RTL8812FE_RX_RATE_MASK);
-	meta.bw_mhz = decode_bw_mhz((dw4 >> RXDESC_DW4_BW_SHIFT) & RXDESC_DW4_BW_MASK);
+	meta.bw_mhz = RTL8812FE_RX_BW_20MHZ;
 	meta.physt = !!(info.dw0 & RXDESC_PHYST);
-	if (meta.physt && info.drv_info >= RTL8812FE_RX_PHYSTS_MIN_LEN) {
-		meta.has_rssi = decode_physts_rssi(buf + sizeof(struct rtl8812fe_rxdesc),
-						   info.drv_info, &meta.rssi_dbm);
+	meta.is_amsdu = !!(dw1 & RXDESC_DW1_AMSDU);
+	meta.is_agg = !!(dw1 & RXDESC_DW1_PAGGR);
+	meta.more_frag = !!(dw1 & RXDESC_DW1_MF);
+	meta.is_c2h = !!(dw2 & RXDESC_DW2_C2H);
+	meta.fcs_ok = !!(dw2 & RXDESC_DW2_FCS_OK);
+
+	if (meta.physt && !meta.is_c2h &&
+	    info.drv_info >= RTL8812FE_RX_PHYSTS_MIN_LEN) {
+		decode_physts_info(buf + sizeof(struct rtl8812fe_rxdesc),
+				   info.drv_info, &meta);
 	}
 	*out = meta;
 	return true;

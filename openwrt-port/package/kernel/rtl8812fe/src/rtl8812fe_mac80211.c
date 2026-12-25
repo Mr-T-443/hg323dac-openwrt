@@ -1231,23 +1231,30 @@ static void ensure_mac_powered_on(struct r8812f_priv *p)
 	mdelay(1);
 }
 
+static void load_cal_once(struct r8812f_priv *p)
+{
+	const struct firmware *cal_fw = NULL;
+
+	if (p->cal_loaded ||
+	    request_firmware(&cal_fw, RTL8812FE_CAL_NAME, &p->pdev->dev))
+		return;
+	if (cal_fw->size == sizeof(p->cal) &&
+	    rtl8812fe_cal_valid((const struct rtl8812fe_cal *)cal_fw->data,
+				cal_fw->size)) {
+		memcpy(&p->cal, cal_fw->data, sizeof(p->cal));
+		p->cal_loaded = true;
+	}
+	release_firmware(cal_fw);
+}
+
 static int load_fw_and_cal(struct r8812f_priv *p)
 {
-	const struct firmware *fw = NULL, *cal_fw = NULL;
+	const struct firmware *fw = NULL;
 	u32 cfg1, ver;
 	enum rtl8812fe_result res;
 	int rc = 0;
 
-	if (!p->cal_loaded &&
-	    !request_firmware(&cal_fw, RTL8812FE_CAL_NAME, &p->pdev->dev)) {
-		if (cal_fw->size == sizeof(p->cal) &&
-		    rtl8812fe_cal_valid((const struct rtl8812fe_cal *)cal_fw->data,
-					cal_fw->size)) {
-			memcpy(&p->cal, cal_fw->data, sizeof(p->cal));
-			p->cal_loaded = true;
-		}
-		release_firmware(cal_fw);
-	}
+	load_cal_once(p);
 	if (ioread16(p->mmio + R_MCUFW_CTRL) == 0xc078U) {
 		if (ioread32(p->mmio + R_CR) == 0xeaeaeaeaU)
 			ensure_mac_powered_on(p);

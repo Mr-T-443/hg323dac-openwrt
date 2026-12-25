@@ -291,69 +291,90 @@ static int gn25l95_a2_word(struct gn25l95 *gn, unsigned int a2, u16 *val)
  * as sfp.c reports them: the alarm thresholds as crit and lcrit, the
  * warning thresholds as max and min.
  */
+static int gn25l95_hwmon_limit(u32 attr, u32 crit, u32 lcrit, u32 max, u32 min)
+{
+	if (attr == crit)
+		return GN25L95_HIGH_ALARM;
+	if (attr == lcrit)
+		return GN25L95_LOW_ALARM;
+	if (attr == max)
+		return GN25L95_HIGH_WARN;
+	if (attr == min)
+		return GN25L95_LOW_WARN;
+	return -1;
+}
+
+static int gn25l95_hwmon_a2_addr(enum hwmon_sensor_types type, u32 attr,
+				 int channel, enum gn25l95_ddm *ddm,
+				 unsigned int *a2)
+{
+	int limit;
+
+	switch (type) {
+	case hwmon_temp:
+		*ddm = GN25L95_TEMP;
+		limit = gn25l95_hwmon_limit(attr, hwmon_temp_crit,
+					    hwmon_temp_lcrit, hwmon_temp_max,
+					    hwmon_temp_min);
+		break;
+	case hwmon_in:
+		*ddm = GN25L95_VCC;
+		limit = gn25l95_hwmon_limit(attr, hwmon_in_crit,
+					    hwmon_in_lcrit, hwmon_in_max,
+					    hwmon_in_min);
+		break;
+	case hwmon_curr:
+		*ddm = GN25L95_BIAS;
+		limit = gn25l95_hwmon_limit(attr, hwmon_curr_crit,
+					    hwmon_curr_lcrit, hwmon_curr_max,
+					    hwmon_curr_min);
+		break;
+	case hwmon_power:
+		*ddm = channel ? GN25L95_RX : GN25L95_TX;
+		limit = gn25l95_hwmon_limit(attr, hwmon_power_crit,
+					    hwmon_power_lcrit, hwmon_power_max,
+					    hwmon_power_min);
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	*a2 = limit < 0 ? GN25L95_A2_WORD(*ddm) : GN25L95_A2_LIMIT(*ddm, limit);
+	return 0;
+}
+
+static long gn25l95_hwmon_scale(enum gn25l95_ddm ddm, u16 raw)
+{
+	switch (ddm) {
+	case GN25L95_TEMP:
+		return DIV_ROUND_CLOSEST((long)(s16)raw * 1000, 256);
+	case GN25L95_BIAS:
+		return DIV_ROUND_CLOSEST((long)raw, 500);
+	case GN25L95_VCC:
+	default:
+		return DIV_ROUND_CLOSEST((long)raw, 10);
+	}
+}
+
 static int gn25l95_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 			      u32 attr, int channel, long *val)
 {
 	struct gn25l95 *gn = dev_get_drvdata(dev);
 	enum gn25l95_ddm ddm;
 	unsigned int a2;
-	int limit;
 	u16 raw;
 	int err;
 
-	switch (type) {
-	case hwmon_temp:
-		ddm = GN25L95_TEMP;
-		limit = attr == hwmon_temp_crit ? GN25L95_HIGH_ALARM :
-			attr == hwmon_temp_lcrit ? GN25L95_LOW_ALARM :
-			attr == hwmon_temp_max ? GN25L95_HIGH_WARN :
-			attr == hwmon_temp_min ? GN25L95_LOW_WARN : -1;
-		break;
-	case hwmon_in:
-		ddm = GN25L95_VCC;
-		limit = attr == hwmon_in_crit ? GN25L95_HIGH_ALARM :
-			attr == hwmon_in_lcrit ? GN25L95_LOW_ALARM :
-			attr == hwmon_in_max ? GN25L95_HIGH_WARN :
-			attr == hwmon_in_min ? GN25L95_LOW_WARN : -1;
-		break;
-	case hwmon_curr:
-		ddm = GN25L95_BIAS;
-		limit = attr == hwmon_curr_crit ? GN25L95_HIGH_ALARM :
-			attr == hwmon_curr_lcrit ? GN25L95_LOW_ALARM :
-			attr == hwmon_curr_max ? GN25L95_HIGH_WARN :
-			attr == hwmon_curr_min ? GN25L95_LOW_WARN : -1;
-		break;
-	case hwmon_power:
-		ddm = channel ? GN25L95_RX : GN25L95_TX;
-		limit = attr == hwmon_power_crit ? GN25L95_HIGH_ALARM :
-			attr == hwmon_power_lcrit ? GN25L95_LOW_ALARM :
-			attr == hwmon_power_max ? GN25L95_HIGH_WARN :
-			attr == hwmon_power_min ? GN25L95_LOW_WARN : -1;
-		break;
-	default:
-		return -EOPNOTSUPP;
-	}
+	err = gn25l95_hwmon_a2_addr(type, attr, channel, &ddm, &a2);
+	if (err)
+		return err;
 
-	a2 = limit < 0 ? GN25L95_A2_WORD(ddm) : GN25L95_A2_LIMIT(ddm, limit);
 	scoped_guard(gn25l95, gn)
 		err = gn25l95_a2_word(gn, a2, &raw);
 	if (err)
 		return err;
 
-	switch (ddm) {
-	case GN25L95_TEMP:
-		*val = DIV_ROUND_CLOSEST((long)(s16)raw * 1000, 256);
-		break;
-	case GN25L95_VCC:
-		*val = DIV_ROUND_CLOSEST((long)raw, 10);
-		break;
-	case GN25L95_BIAS:
-		*val = DIV_ROUND_CLOSEST((long)raw, 500);
-		break;
-	default:
-		*val = DIV_ROUND_CLOSEST((long)raw, 10);
-		break;
-	}
+	*val = gn25l95_hwmon_scale(ddm, raw);
 	return 0;
 }
 
@@ -521,12 +542,47 @@ static int gn25l95_tx_bias(struct gn25l95 *gn, u16 *tx, u16 *bias)
  * to 0 or a bias above GN25L95_LEVEL_BIAS_MAX gives -ERANGE; the caller then
  * puts mode 0 back.
  */
+static bool gn25l95_level_reached(u16 tx, u16 target, int step)
+{
+	return step < 0 ? tx <= target : tx >= target;
+}
+
+static int gn25l95_level_step(struct gn25l95 *gn, int apc, u16 *tx, u16 *bias)
+{
+	if (apc < 0 || apc > gn->apcset0)
+		return -ERANGE;
+	return gn25l95_write(gn, GN25L95_A2 + GN25L95_TBL2_APCSET, apc) ?:
+	       gn25l95_tx_bias(gn, tx, bias);
+}
+
+static int gn25l95_level_search(struct gn25l95 *gn, unsigned int mode,
+				u8 cur, u16 tx, u16 bias, u16 target)
+{
+	int step = tx > target ? -1 : 1;
+	int apc = cur;
+	int i, err;
+
+	for (i = 0; i <= U8_MAX; i++) {
+		if (!tx || bias > GN25L95_LEVEL_BIAS_MAX)
+			return -ERANGE;
+		if (gn25l95_level_reached(tx, target, step)) {
+			gn->apcset[mode] = apc;
+			return 0;
+		}
+		apc += step;
+		err = gn25l95_level_step(gn, apc, &tx, &bias);
+		if (err)
+			return err;
+	}
+	return -ERANGE;
+}
+
 static int gn25l95_level_set(struct gn25l95 *gn, unsigned int mode,
 			     bool measure)
 {
 	const u16 apc_reg = GN25L95_A2 + GN25L95_TBL2_APCSET;
-	u16 tx, bias, target;
-	int apc, step, i, err;
+	u16 tx, bias;
+	int err;
 	u8 cur;
 
 	if (!mode)
@@ -546,26 +602,8 @@ static int gn25l95_level_set(struct gn25l95 *gn, unsigned int mode,
 	}
 	if (!gn->p0)
 		return -ENODATA;
-	target = gn->p0 >> mode;
 
-	apc = cur;
-	step = tx > target ? -1 : 1;
-	for (i = 0; i <= U8_MAX; i++) {
-		if (!tx || bias > GN25L95_LEVEL_BIAS_MAX)
-			return -ERANGE;
-		if (step < 0 ? tx <= target : tx >= target) {
-			gn->apcset[mode] = apc;
-			return 0;
-		}
-		apc += step;
-		if (apc < 0 || apc > gn->apcset0)
-			return -ERANGE;
-		err = gn25l95_write(gn, apc_reg, apc) ?:
-		      gn25l95_tx_bias(gn, &tx, &bias);
-		if (err)
-			return err;
-	}
-	return -ERANGE;
+	return gn25l95_level_search(gn, mode, cur, tx, bias, gn->p0 >> mode);
 }
 
 /* Write four password bytes to A2h 0x7b..0x7e (RAM password latch). */
@@ -675,12 +713,93 @@ static int gn25l95_refused(struct gn25l95 *gn, int err)
  * table writes would reach the EEPROM or the bus refuses them; -ENODATA or
  * -ERANGE when the level could not be set; or the error of a failed transfer.
  */
+static unsigned int gn25l95_cur_mode(const struct gn25l95 *gn)
+{
+	return gn->mode < GN25L95_LEVEL_MODES ? gn->mode : 0;
+}
+
+static int gn25l95_level_apply(struct gn25l95 *gn, unsigned int mode,
+			       bool measure)
+{
+	int err;
+
+	err = gn25l95_level_set(gn, mode, measure);
+	if (!err) {
+		gn->mode = mode;
+		return 0;
+	}
+	if (gn25l95_level_set(gn, 0, false)) {
+		/*
+		 * Neither the mode nor mode 0: the optics are at no known
+		 * level, which the next request and the next bring-up both
+		 * try to leave.
+		 */
+		dev_err(&gn->client->dev,
+			"transmit power level not restored to mode 0\n");
+		gn->mode = U8_MAX;
+	} else {
+		gn->mode = 0;
+	}
+	return err;
+}
+
+static int gn25l95_power_level_preflight(const struct gn25l95 *gn,
+					 unsigned int mode, bool measure)
+{
+	if (!gn->ref || mode >= GN25L95_LEVEL_MODES)
+		return -EOPNOTSUPP;
+	if (!measure && mode && !gn->apcset[mode])
+		return -ENODATA;
+	return 0;
+}
+
+static int gn25l95_set_power_level_locked(struct gn25l95 *gn, unsigned int mode,
+					  bool measure, u16 *tx, u16 *bias,
+					  u8 *apc)
+{
+	u8 tabsel;
+	int err;
+
+	err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
+	if (err)
+		return err;
+	err = gn25l95_t2_show(gn);
+	if (!err)
+		err = gn25l95_level_apply(gn, mode, measure);
+	gn25l95_t2_hide(gn, tabsel);
+	if (err)
+		return err;
+	if (measure)
+		gn25l95_tx_bias(gn, tx, bias);
+	*apc = mode ? gn->apcset[mode] : gn->apcset0;
+	return 0;
+}
+
+static void gn25l95_power_level_log(struct gn25l95 *gn, bool measure,
+				    unsigned int now, u16 tx, u16 bias, u8 apc)
+{
+	/*
+	 * Before ranging the ONU may step through the modes every few
+	 * serial-number requests for as long as the OLT does not answer, so
+	 * that line is rate-limited.
+	 */
+	if (measure)
+		dev_info(&gn->client->dev,
+			 "transmit power level mode %u: %u.%u uW, bias %u.%02u mA, set point %02x\n",
+			 now, tx / 10, tx % 10, bias / 500, bias % 500 / 5,
+			 apc);
+	else
+		dev_info_ratelimited(&gn->client->dev,
+				     "transmit power level mode %u at set point %02x, not measured\n",
+				     now, apc);
+}
+
 static int gn25l95_set_power_level(struct pon_optics *optics, unsigned int mode,
 				   bool measure, unsigned int *now)
 {
 	struct gn25l95 *gn = container_of(optics, struct gn25l95, optics);
 	u16 tx = 0, bias = 0;
-	u8 tabsel, apc = 0;
+	u8 apc = 0;
 	int err;
 
 	scoped_guard(gn25l95, gn) {
@@ -688,91 +807,52 @@ static int gn25l95_set_power_level(struct pon_optics *optics, unsigned int mode,
 			*now = mode;
 			return 0;
 		}
-		*now = gn->mode < GN25L95_LEVEL_MODES ? gn->mode : 0;
-		if (!gn->ref || mode >= GN25L95_LEVEL_MODES)
-			return -EOPNOTSUPP;
-		if (!measure && mode && !gn->apcset[mode])
-			return -ENODATA;
-
-		err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
+		*now = gn25l95_cur_mode(gn);
+		err = gn25l95_power_level_preflight(gn, mode, measure);
 		if (err)
 			return err;
-		err = gn25l95_t2_show(gn);
-		if (!err) {
-			err = gn25l95_level_set(gn, mode, measure);
-			if (!err) {
-				gn->mode = mode;
-			} else if (gn25l95_level_set(gn, 0, false)) {
-				/*
-				 * Neither the mode nor mode 0: the optics are
-				 * at no known level, which the next request and
-				 * the next bring-up both try to leave.
-				 */
-				dev_err(&gn->client->dev,
-					"transmit power level not restored to mode 0\n");
-				gn->mode = U8_MAX;
-			} else {
-				gn->mode = 0;
-			}
-		}
-		gn25l95_t2_hide(gn, tabsel);
-		if (!err && measure)
-			gn25l95_tx_bias(gn, &tx, &bias);
-		if (!err)
-			apc = mode ? gn->apcset[mode] : gn->apcset0;
-		*now = gn->mode < GN25L95_LEVEL_MODES ? gn->mode : 0;
+		err = gn25l95_set_power_level_locked(gn, mode, measure,
+						     &tx, &bias, &apc);
+		*now = gn25l95_cur_mode(gn);
 	}
 
-	/*
-	 * Before ranging the ONU may step through the modes every few
-	 * serial-number requests for as long as the OLT does not answer, so
-	 * that line is rate-limited.
-	 */
-	if (!err && measure)
-		dev_info(&gn->client->dev,
-			 "transmit power level mode %u: %u.%u uW, bias %u.%02u mA, set point %02x\n",
-			 *now, tx / 10, tx % 10, bias / 500, bias % 500 / 5,
-			 apc);
-	else if (!err)
-		dev_info_ratelimited(&gn->client->dev,
-				     "transmit power level mode %u at set point %02x, not measured\n",
-				     *now, apc);
+	if (!err)
+		gn25l95_power_level_log(gn, measure, *now, tx, bias, apc);
 	return err;
 }
 
-/*
- * The factory configuration, under the driver's lock; see gn25l95_start().
- */
-static int __gn25l95_factory(struct gn25l95 *gn)
+static int gn25l95_factory_read(struct gn25l95 *gn, u8 *er, u8 *apc)
 {
-	const u16 er_reg = GN25L95_A2 + GN25L95_TBL2_ER_CTRL;
-	const u16 apc_reg = GN25L95_A2 + GN25L95_TBL2_APCSET;
-	struct device *dev = &gn->client->dev;
-	u8 tabsel, eectl, er, apc, apc0, rb_er, rb_apc;
+	u8 eectl;
 	int err;
 
-	err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
-	if (err)
-		return err;
-
-	/* Show the table; from here every path puts the page select back. */
 	err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02) ?:
 	      gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, &eectl) ?:
-	      gn25l95_read(gn, er_reg, &er) ?:
-	      gn25l95_read(gn, apc_reg, &apc);
+	      gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_ER_CTRL, er) ?:
+	      gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_APCSET, apc);
 	if (err)
-		goto out;
+		return err;
 
 	/*
 	 * Unless both PERSIST_OFF bits are set, the part could copy a table
 	 * write into its EEPROM: nothing in the table is written then.
 	 */
 	if ((eectl & GN25L95_TBL2_PERSIST_OFF) != GN25L95_TBL2_PERSIST_OFF) {
-		dev_warn(dev, "EEPROM updates are enabled (C7h %02x); the configuration table is left alone rather than written to the EEPROM\n",
+		dev_warn(&gn->client->dev,
+			 "EEPROM updates are enabled (C7h %02x); the configuration table is left alone rather than written to the EEPROM\n",
 			 eectl);
-		err = -EPERM;
-		goto out;
+		return -EPERM;
 	}
+	return 0;
+}
+
+static int gn25l95_factory_apply(struct gn25l95 *gn, u8 er, u8 apc)
+{
+	const u16 er_reg = GN25L95_A2 + GN25L95_TBL2_ER_CTRL;
+	const u16 apc_reg = GN25L95_A2 + GN25L95_TBL2_APCSET;
+	struct device *dev = &gn->client->dev;
+	u8 apc0, rb_er, rb_apc;
+	int err;
 
 	/*
 	 * The set point of level mode 0 is the one found at the first bring-up
@@ -786,12 +866,11 @@ static int __gn25l95_factory(struct gn25l95 *gn)
 	      gn25l95_read(gn, er_reg, &rb_er) ?:
 	      gn25l95_read(gn, apc_reg, &rb_apc);
 	if (err)
-		goto out;
+		return err;
 	if (!(rb_er & GN25L95_TBL2_ER_CTRL_AUTO) || rb_apc != apc0) {
 		dev_warn(dev, "the factory configuration did not take: ER control %02x, set point %02x\n",
 			 rb_er, rb_apc);
-		err = -EIO;
-		goto out;
+		return -EIO;
 	}
 
 	gn->apcset0 = apc0;
@@ -799,7 +878,26 @@ static int __gn25l95_factory(struct gn25l95 *gn)
 	gn->mode = 0;
 	dev_info(dev, "the module runs its factory configuration: automatic ER loop on (ER control %02x -> %02x), set point %02x -> %02x\n",
 		 er, rb_er, apc, rb_apc);
-out:
+	return 0;
+}
+
+/*
+ * The factory configuration, under the driver's lock; see gn25l95_start().
+ */
+static int __gn25l95_factory(struct gn25l95 *gn)
+{
+	u8 tabsel, er, apc;
+	int err;
+
+	err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
+	if (err)
+		return err;
+
+	/* Show the table; from here every path puts the page select back. */
+	err = gn25l95_factory_read(gn, &er, &apc);
+	if (!err)
+		err = gn25l95_factory_apply(gn, er, apc);
+
 	/* Leave the page select as it was found. */
 	gn25l95_t2_hide(gn, tabsel);
 	return err;

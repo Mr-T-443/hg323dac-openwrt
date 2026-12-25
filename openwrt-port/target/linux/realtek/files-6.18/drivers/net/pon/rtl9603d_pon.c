@@ -2748,6 +2748,25 @@ static void rtl9603d_oam_dump_entry(struct seq_file *s,
 	seq_printf(s, "  32: %32ph\n", d + 32);
 }
 
+static void rtl9603d_oam_dump_cf_dbg(struct seq_file *s, struct rtl9603d_pon *p)
+{
+	u32 cf_cfg = 0, cf_en = 0;
+
+	if (p->switch_regmap) {
+		regmap_read(p->switch_regmap, RTL9603D_SW_CF_CFG, &cf_cfg);
+		regmap_read(p->switch_regmap, RTL9603D_SW_CF_EN, &cf_en);
+	}
+	if (p->pbo_ready && p->pbo) {
+		seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x probe_us=0x%08x probe_ds=0x%08x\n",
+			   cf_cfg, cf_en,
+			   readl(p->pbo + RTL9603D_PBO_US_PROBE_SEL),
+			   readl(p->pbo + RTL9603D_PBO_DS_PROBE_SEL));
+		return;
+	}
+	seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x probe_us=n/a probe_ds=n/a\n",
+		   cf_cfg, cf_en);
+}
+
 static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 {
 	struct rtl9603d_pon *p = s->private;
@@ -2890,6 +2909,7 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 		seq_printf(s, "sw_vlan: aft=0x%08x ing=0x%08x ctrl=0x%08x svlan=0x%08x pb45=0x%08x egr5=0x%x egr9=0x%x mlen5=%u txerr5=%u misc=0x%08x\n",
 			   aft, ing, vctl, svctl, pb45, egr5, egr9, mlen5, txerr5, misc);
 	}
+	rtl9603d_oam_dump_cf_dbg(s, p);
 
 	rx_cnt = READ_ONCE(p->oam_rx_seq);
 	start = rx_cnt > OAM_DUMP_SLOTS ? rx_cnt - OAM_DUMP_SLOTS : 0;
@@ -3125,6 +3145,74 @@ static int rtl9603d_pbo_diag_vlan(struct rtl9603d_pon *p, char *args)
 	return 0;
 }
 
+static int rtl9603d_pbo_diag_sid64(struct rtl9603d_pon *p)
+{
+	unsigned int sid;
+
+	if (!p->pbo_ready || !p->pbo)
+		return -ENODEV;
+
+	/* Mirror EPON SIDs 0..9 to 64..73 (dal_rtl9607c_ponmac.c:571-579,7963-7971). */
+	for (sid = 0; sid < 10U; sid++) {
+		u32 sq = readl(p->pbo + RTL9603D_PBO_US_SID2QID + 4U * (sid / 4U));
+		u32 sv = readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 4U * (sid / 32U));
+		unsigned int qid = (sq >> ((sid % 4U) * 7U)) & 0x7fU;
+		bool valid = !!(sv & BIT(sid % 32U));
+
+		rtl9603d_pbo_sid2qid_set(p, sid + 64U, qid);
+		rtl9603d_pbo_sidvalid_set(p, sid + 64U, valid);
+	}
+	dev_info(p->dev, "pbo_diag sid64 mirrored 0..9->64..73: sv0=0x%08x sv2=0x%08x\n",
+		 readl(p->pbo + RTL9603D_PBO_US_SIDVALID),
+		 readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 8));
+	return 0;
+}
+
+static int rtl9603d_pbo_diag_io0_sdk(struct rtl9603d_pon *p)
+{
+	if (!p->pbo_ready || !p->pbo)
+		return -ENODEV;
+	writel(RTL9603D_PBO_IO_CMD_0_US_SDK_VAL, p->pbo + RTL9603D_PBO_US_DMA_CTRL);
+	dev_info(p->dev, "pbo_diag io0_sdk io0=0x%08x\n",
+		 readl(p->pbo + RTL9603D_PBO_US_DMA_CTRL));
+	return 0;
+}
+
+static int rtl9603d_pbo_diag_probe6(struct rtl9603d_pon *p)
+{
+	if (!p->pbo_ready || !p->pbo)
+		return -ENODEV;
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_PROBE_SEL,
+			 RTL9603D_PBO_PROBE_DBG_FUNC_B6,
+			 RTL9603D_PBO_PROBE_DBG_FUNC_B6);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_PROBE_SEL,
+			 RTL9603D_PBO_PROBE_DBG_FUNC_B6,
+			 RTL9603D_PBO_PROBE_DBG_FUNC_B6);
+	dev_info(p->dev, "pbo_diag probe6 us=0x%08x ds=0x%08x\n",
+		 readl(p->pbo + RTL9603D_PBO_US_PROBE_SEL),
+		 readl(p->pbo + RTL9603D_PBO_DS_PROBE_SEL));
+	return 0;
+}
+
+static int rtl9603d_pbo_diag_dispatch(struct rtl9603d_pon *p, char *s)
+{
+	if (!strcmp(s, "aer1"))
+		return rtl9603d_pbo_diag_aer(p, true);
+	if (!strcmp(s, "aer0"))
+		return rtl9603d_pbo_diag_aer(p, false);
+	if (!strcmp(s, "sdk"))
+		return rtl9603d_pbo_diag_sdk(p);
+	if (!strcmp(s, "sid64"))
+		return rtl9603d_pbo_diag_sid64(p);
+	if (!strcmp(s, "io0_sdk"))
+		return rtl9603d_pbo_diag_io0_sdk(p);
+	if (!strcmp(s, "probe6"))
+		return rtl9603d_pbo_diag_probe6(p);
+	if (!strncmp(s, "vlan ", 5))
+		return rtl9603d_pbo_diag_vlan(p, s + 5);
+	return -EINVAL;
+}
+
 static ssize_t rtl9603d_pbo_diag_write(struct file *file,
 				       const char __user *ubuf,
 				       size_t count, loff_t *ppos)
@@ -3142,16 +3230,7 @@ static ssize_t rtl9603d_pbo_diag_write(struct file *file,
 	s = strim(buf);
 
 	mutex_lock(&p->lock);
-	if (!strcmp(s, "aer1"))
-		err = rtl9603d_pbo_diag_aer(p, true);
-	else if (!strcmp(s, "aer0"))
-		err = rtl9603d_pbo_diag_aer(p, false);
-	else if (!strcmp(s, "sdk"))
-		err = rtl9603d_pbo_diag_sdk(p);
-	else if (!strncmp(s, "vlan ", 5))
-		err = rtl9603d_pbo_diag_vlan(p, s + 5);
-	else
-		err = -EINVAL;
+	err = rtl9603d_pbo_diag_dispatch(p, s);
 	mutex_unlock(&p->lock);
 	return err ? err : (ssize_t)count;
 }

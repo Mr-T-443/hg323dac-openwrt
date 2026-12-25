@@ -14,6 +14,7 @@
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/netdevice.h>
 #include <linux/of_net.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
@@ -86,6 +87,8 @@
 #define R_RRSR				0x0440U
 #define R_CCK_CHECK			0x0454U
 #define R_BCNQ1_BDNY_V1			0x0456U
+#define R_AMPDU_MAX_LENGTH		0x0458U
+#define R_MAX_AGGR_NUM			0x04caU
 #define R_DATA_SC			0x0483U
 #define R_EDCA_VO			0x0500U
 #define R_EDCA_VI			0x0504U
@@ -175,7 +178,10 @@
 
 /* Rings & buffers */
 #define R8812F_NUM_TXQ			6U
-#define R8812F_TX_RING_SZ		64U
+#define R8812F_TX_RING_SZ		128U
+#define R8812F_TX_STOP_THRESH		4U
+#define R8812F_TX_WAKE_THRESH		16U
+#define R8812F_NAPI_BUDGET		64
 #define R8812F_RX_BUF_SZ		3072U
 #define R8812F_TXDESC_SZ		48U
 #define R8812F_MAX_BCN_LEN		512U
@@ -183,10 +189,17 @@
 #define R8812F_QSEL_BCN			0x10U
 #define R8812F_QSEL_HIGH		0x11U
 #define R8812F_QSEL_MGT			0x12U
-#define R8812F_RATE_6M			4U
-#define R8812F_RATE_MCS0		0x0cU
-#define R8812F_RATE_VHT1SS_MCS0		0x2cU
-#define R8812F_RATE_VHT2SS_MCS0		0x36U
+#define R8812F_DW2_AGG_EN		BIT(12)
+#define R8812F_DW2_AMPDU_DENSITY_SH	20U
+#define R8812F_DW3_MAX_AGG_SH		17U
+#define R8812F_DW4_DATA_FB_MASK		(0x1fU << 8)
+#define R8812F_DW4_RTS_FB_MASK		(0x0fU << 13)
+#define R8812F_DW4_DATA_FB_MAX		(0x1fU << 8)
+#define R8812F_DW4_RTS_FB_MAX		(0x0fU << 13)
+
+static int vht_max_mcs = -1;
+module_param(vht_max_mcs, int, 0644);
+MODULE_PARM_DESC(vht_max_mcs, "Cap TX VHT MCS index (-1=unchanged, 0..9=max MCS)");
 
 enum r8812f_qid {
 	Q_MGNT = 0,
@@ -229,6 +242,8 @@ struct r8812f_vif {
 struct r8812f_sta {
 	u8 macid;
 	bool valid;
+	u16 ampdu_tid_mask;
+	u8 ampdu_max_agg[8];
 };
 
 struct r8812f_priv {
@@ -255,7 +270,8 @@ struct r8812f_priv {
 	struct mutex conf_lock;
 	spinlock_t himr_lock;
 	spinlock_t bcn_lock;
-	struct work_struct rx_work;
+	struct net_device *napi_dev;
+	struct napi_struct napi;
 	struct work_struct bcn_work;
 	struct r8812f_vif *vifs[R8812F_MAX_VIFS];
 	struct ieee80211_vif *bcn_vif;
@@ -272,7 +288,13 @@ struct r8812f_priv {
 	struct r8812f_rx_ring rx;
 	unsigned long rx_ok_cnt;
 	unsigned long rx_err_cnt;
+	unsigned long rx_rdu_cnt;
 	unsigned long tx_ok_cnt;
+	unsigned long tx_drop_full_cnt;
+	unsigned long tx_q_stop_cnt;
+	unsigned long napi_polls_cnt;
+	unsigned long ampdu_tx_ok_cnt;
+	unsigned long ampdu_active_cnt;
 	unsigned long bcn_ok_cnt;
 	unsigned long bcn_err_cnt;
 	u32 last_bcn_dw4;
@@ -778,7 +800,7 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 	iowrite16(0x0e0eU, p->mmio + R_RESP_SIFS_OFDM);
 	iowrite16(0x0040U, p->mmio + R_EIFS);
 	iowrite16(0x3030U, p->mmio + R_RETRY_LIMIT);
-	iowrite32(0x000001ffU, p->mmio + R_RRSR);
+	iowrite32(0x00000fffU, p->mmio + R_RRSR);
 	iowrite8(0x21U, p->mmio + R_ACKTO);
 	iowrite8(0x84U, p->mmio + R_BBPSF_CTRL_2);
 	iowrite32(0x002fa226U, p->mmio + R_EDCA_VO);
@@ -794,6 +816,8 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 	iowrite8(0x1fU, p->mmio + R_FWHW_TXQ_CTRL + 1U);
 	iowrite8(ioread8(p->mmio + R_FWHW_TXQ_CTRL + 2U) | B_TXQ_REAL_BCN,
 		 p->mmio + R_FWHW_TXQ_CTRL + 2U);
+	iowrite32(0xb972a841U, p->mmio + R_AMPDU_MAX_LENGTH);
+	iowrite16(0x2020U, p->mmio + R_MAX_AGGR_NUM);
 	iowrite32(ioread32(p->mmio + R_CCK_CHECK) | B_EN_BCN_PKT_REL,
 		  p->mmio + R_CCK_CHECK);
 	iowrite32(0x00160000U, p->mmio + R_INT_MIG);
@@ -928,11 +952,18 @@ static void fill_tx_status_rate(const struct sk_buff *skb,
 	info->flags |= IEEE80211_TX_STAT_ACK;
 }
 
+static u16 txq_free_slots(const struct r8812f_tx_ring *ring)
+{
+	return (u16)((ring->hw_idx + R8812F_TX_RING_SZ - ring->host_idx - 1U) &
+		     (R8812F_TX_RING_SZ - 1U));
+}
+
 static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 {
 	struct r8812f_tx_ring *ring = &p->txq[qid];
 	unsigned long flags;
 	u16 hw_idx;
+	bool woke = false;
 
 	spin_lock_irqsave(&ring->lock, flags);
 	if (!READ_ONCE(p->started) ||
@@ -954,7 +985,11 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 			p->tx_ok_cnt++;
 		}
 		ring->hw_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
+		woke = true;
 	}
+	if (woke && qid >= Q_VO && qid <= Q_BK &&
+	    txq_free_slots(ring) >= R8812F_TX_WAKE_THRESH)
+		ieee80211_wake_queue(p->hw, qid - Q_VO);
 	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
@@ -1051,12 +1086,12 @@ static void deliver_rx_frame(struct r8812f_priv *p,
 	p->rx_ok_cnt++;
 }
 
-static void drain_rx_ring(struct r8812f_priv *p)
+static int drain_rx_ring(struct r8812f_priv *p, int budget)
 {
 	struct r8812f_rx_ring *rx = &p->rx;
-	u32 budget = RTL8812FE_RX_RING_SIZE;
+	int done = 0;
 
-	while (budget-- && READ_ONCE(p->started)) {
+	while (done < budget && READ_ONCE(p->started)) {
 		u16 idx = rx->host_idx;
 		u16 hw_idx;
 		struct rtl8812fe_rx_completion comp = { 0 };
@@ -1077,20 +1112,40 @@ static void drain_rx_ring(struct r8812f_priv *p)
 					   R8812F_RX_BUF_SZ, DMA_FROM_DEVICE);
 		rx->host_idx = (idx + 1U) & (RTL8812FE_RX_RING_SIZE - 1U);
 		iowrite16(rx->host_idx, p->mmio + R_RXQ_RXBD_IDX);
+		done++;
 	}
+	return done;
 }
 
-static void r8812f_rx_work_fn(struct work_struct *work)
+static int r8812f_napi_poll(struct napi_struct *napi, int budget)
 {
-	struct r8812f_priv *p = container_of(work, struct r8812f_priv, rx_work);
+	struct r8812f_priv *p = container_of(napi, struct r8812f_priv, napi);
 	u32 q;
+	int work_done;
 
-	if (!READ_ONCE(p->started))
-		return;
-	drain_rx_ring(p);
+	p->napi_polls_cnt++;
+	if (!READ_ONCE(p->started)) {
+		if (budget)
+			napi_complete_done(napi, 0);
+		return 0;
+	}
 	for (q = 0; q < R8812F_NUM_TXQ; q++)
 		reclaim_tx_ring(p, q);
-	refresh_himr0(p);
+	work_done = drain_rx_ring(p, budget);
+	if (work_done < budget && napi_complete_done(napi, work_done))
+		refresh_himr0(p);
+	return work_done;
+}
+
+static bool isr_account(struct r8812f_priv *p, u32 hisr0)
+{
+	if (hisr0 & B_RDU)
+		p->rx_rdu_cnt++;
+	if (hisr0 & B_TXBCN0OK)
+		p->bcn_ok_cnt++;
+	if (hisr0 & B_TXBCN0ERR)
+		p->bcn_err_cnt++;
+	return !!(hisr0 & B_BCNDMAINT0) && READ_ONCE(p->bcn_enabled);
 }
 
 static irqreturn_t r8812f_isr(int irq, void *dev_id)
@@ -1116,16 +1171,12 @@ static irqreturn_t r8812f_isr(int irq, void *dev_id)
 	hisr0 &= mask;
 	iowrite32(0U, p->mmio + R_HIMR0);
 	iowrite32(hisr0, p->mmio + R_HISR0);
-	if (hisr0 & B_TXBCN0OK)
-		p->bcn_ok_cnt++;
-	if (hisr0 & B_TXBCN0ERR)
-		p->bcn_err_cnt++;
-	sched_bcn = !!(hisr0 & B_BCNDMAINT0) && READ_ONCE(p->bcn_enabled);
+	sched_bcn = isr_account(p, hisr0);
 	spin_unlock_irqrestore(&p->himr_lock, flags);
 
 	if (sched_bcn)
 		schedule_work(&p->bcn_work);
-	schedule_work(&p->rx_work);
+	napi_schedule_irqoff(&p->napi);
 	return IRQ_HANDLED;
 }
 
@@ -1134,8 +1185,12 @@ static struct rtl8812fe_tx_rate_spec tx_rate_spec(const struct ieee80211_tx_rate
 	struct rtl8812fe_tx_rate_spec spec = { .idx = r->idx };
 
 	if (r->flags & IEEE80211_TX_RC_VHT_MCS) {
+		int cap = READ_ONCE(vht_max_mcs);
+
 		spec.flags |= RTL8812FE_TX_RC_VHT_MCS;
 		spec.vht_mcs = ieee80211_rate_get_vht_mcs(r);
+		if (cap >= 0 && cap <= 9 && spec.vht_mcs > cap)
+			spec.vht_mcs = (u8)cap;
 		spec.vht_nss = ieee80211_rate_get_vht_nss(r);
 	} else if (r->flags & IEEE80211_TX_RC_MCS) {
 		spec.flags |= RTL8812FE_TX_RC_MCS;
@@ -1207,14 +1262,17 @@ static u8 hw_bw_from_chan_width(enum nl80211_chan_width bw)
 
 static void tx_fill_desc(struct r8812f_priv *p,
 			 const struct ieee80211_hdr *hdr,
-			 const struct ieee80211_tx_rate *r,
+			 const struct ieee80211_tx_info *info,
+			 const struct ieee80211_sta *sta,
 			 u32 len, u8 qsel, struct rtl8812fe_txdesc *desc)
 {
+	const struct ieee80211_tx_rate *r = &info->control.rates[0];
 	bool is_mcast = is_multicast_ether_addr(hdr->addr1);
 	bool is_data = ieee80211_is_data(hdr->frame_control);
 	u8 ch_bw = hw_bw_from_chan_width(READ_ONCE(p->cur_bw));
 	u8 pri20 = READ_ONCE(p->cur_pri);
 	struct rtl8812fe_tx_dw345 dw;
+	u32 dw2 = 0;
 
 	memset(desc, 0, sizeof(*desc));
 	rtl8812fe_put32(desc->dw[0], len | (R8812F_TXDESC_SZ << 16) |
@@ -1229,9 +1287,27 @@ static void tx_fill_desc(struct r8812f_priv *p,
 
 		rtl8812fe_tx_data_dw345(ch_bw, pri20, READ_ONCE(p->cur_pri40),
 					&spec, &dw);
+		/* Use full HW rate fallback (0x1f/0x0f) instead of jumping to 6M. */
+		dw.dw4 = (dw.dw4 & ~(R8812F_DW4_DATA_FB_MASK | R8812F_DW4_RTS_FB_MASK)) |
+			 R8812F_DW4_DATA_FB_MAX | R8812F_DW4_RTS_FB_MAX;
+		if ((info->flags & IEEE80211_TX_CTL_AMPDU) && sta) {
+			const struct r8812f_sta *rsta = (const struct r8812f_sta *)sta->drv_priv;
+			u8 tid = qsel & 0x07U;
+
+			if (READ_ONCE(rsta->ampdu_tid_mask) & BIT(tid)) {
+				u8 density = sta->deflink.ht_cap.ampdu_density & 0x07U;
+				u8 max_agg = clamp_t(u8, rsta->ampdu_max_agg[tid], 1, 31);
+
+				dw2 |= R8812F_DW2_AGG_EN |
+				       ((u32)density << R8812F_DW2_AMPDU_DENSITY_SH);
+				dw.dw3 |= ((u32)max_agg << R8812F_DW3_MAX_AGG_SH);
+				p->ampdu_tx_ok_cnt++;
+			}
+		}
 		WRITE_ONCE(p->last_data_dw4, dw.dw4);
 		WRITE_ONCE(p->last_data_dw5, dw.dw5);
 	}
+	rtl8812fe_put32(desc->dw[2], dw2);
 	rtl8812fe_put32(desc->dw[3], dw.dw3);
 	rtl8812fe_put32(desc->dw[4], dw.dw4);
 	rtl8812fe_put32(desc->dw[5], dw.dw5);
@@ -1239,11 +1315,20 @@ static void tx_fill_desc(struct r8812f_priv *p,
 			(u32)((le16_to_cpu(hdr->seq_ctrl) >> 4) & 0xfffU) << 12);
 }
 
+static void tx_stop_ac_queue(struct r8812f_priv *p, u8 qid)
+{
+	if (qid >= Q_VO && qid <= Q_BK) {
+		ieee80211_stop_queue(p->hw, qid - Q_VO);
+		p->tx_q_stop_cnt++;
+	}
+}
+
 static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
 		      struct sk_buff *skb)
 {
 	struct r8812f_priv *p = hw->priv;
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
+	const struct ieee80211_sta *sta = ctrl ? ctrl->sta : NULL;
 	struct ieee80211_hdr *hdr;
 	struct r8812f_tx_ring *ring;
 	struct rtl8812fe_txbd bd = { 0 };
@@ -1253,7 +1338,6 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	u8 qid, qsel;
 	u16 idx, next_idx;
 
-	(void)ctrl;
 	if (!tx_frame_valid(p, skb))
 		goto drop;
 	hdr = (struct ieee80211_hdr *)skb->data;
@@ -1263,8 +1347,11 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	spin_lock_irqsave(&ring->lock, flags);
 	idx = ring->host_idx;
 	next_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
-	if (!READ_ONCE(p->started) || next_idx == ring->hw_idx || ring->skb[idx])
+	if (!READ_ONCE(p->started) || next_idx == ring->hw_idx || ring->skb[idx]) {
+		p->tx_drop_full_cnt++;
+		tx_stop_ac_queue(p, qid);
 		goto unlock_drop;
+	}
 	dma = dma_map_single(&p->pdev->dev, skb->data, skb->len, DMA_TO_DEVICE);
 	if (dma_mapping_error(&p->pdev->dev, dma))
 		goto unlock_drop;
@@ -1273,7 +1360,7 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 		goto unlock_drop;
 	}
 	desc = &ring->desc[idx];
-	tx_fill_desc(p, hdr, &info->control.rates[0], (u32)skb->len, qsel, desc);
+	tx_fill_desc(p, hdr, info, sta, (u32)skb->len, qsel, desc);
 	ring->bd[idx] = bd;
 	ring->skb[idx] = skb;
 	ring->skb_dma[idx] = dma;
@@ -1281,6 +1368,8 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	(void)READ_ONCE(desc->dw[0][0]);
 	(void)READ_ONCE(ring->bd[idx].slot[0].control[0]);
 	ring->host_idx = next_idx;
+	if (txq_free_slots(ring) < R8812F_TX_STOP_THRESH)
+		tx_stop_ac_queue(p, qid);
 	iowrite16(next_idx, p->mmio + ring->reg_idx);
 	spin_unlock_irqrestore(&ring->lock, flags);
 	return;
@@ -1555,10 +1644,13 @@ static int r8812f_start(struct ieee80211_hw *hw)
 
 	iowrite32(0U, p->mmio + R_HIMR0);
 	iowrite32(0U, p->mmio + R_HIMR1);
+	napi_enable(&p->napi);
 	if (!p->irq_registered) {
 		rc = request_irq(p->pdev->irq, r8812f_isr, IRQF_SHARED, DRV_NAME, p);
-		if (rc)
+		if (rc) {
+			napi_disable(&p->napi);
 			goto err_master;
+		}
 		p->irq_registered = true;
 	}
 	WRITE_ONCE(p->started, true);
@@ -1612,7 +1704,7 @@ static void r8812f_stop(struct ieee80211_hw *hw, bool suspend)
 	mutex_unlock(&p->conf_lock);
 
 	/* Cancel after free_irq() and outside conf_lock to avoid bcn_work deadlock. */
-	cancel_work_sync(&p->rx_work);
+	napi_disable(&p->napi);
 	cancel_work_sync(&p->bcn_work);
 
 	mutex_lock(&p->conf_lock);
@@ -1898,6 +1990,70 @@ static void r8812f_reset_tsf(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	iowrite8(0x01U, p->mmio + R_DUAL_TSF_RST);
 }
 
+static int ampdu_tx_op(struct r8812f_priv *p, const struct ieee80211_ampdu_params *params)
+{
+	struct r8812f_sta *rsta = params->sta ?
+		(struct r8812f_sta *)params->sta->drv_priv : NULL;
+	u16 tid = params->tid;
+	u8 factor, max_agg;
+
+	if (tid >= 8U || !rsta)
+		return -EINVAL;
+	factor = min_t(u8, params->sta->deflink.ht_cap.ampdu_factor, 3U);
+	max_agg = (u8)min_t(u32, (1U << (3U + factor)) - 1U, 31U);
+	if (params->buf_size)
+		max_agg = min_t(u8, max_agg, min_t(u16, params->buf_size, 31U));
+	rsta->ampdu_max_agg[tid] = max_t(u8, max_agg, 1U);
+	if (!(READ_ONCE(rsta->ampdu_tid_mask) & BIT(tid)))
+		p->ampdu_active_cnt++;
+	WRITE_ONCE(rsta->ampdu_tid_mask, rsta->ampdu_tid_mask | BIT(tid));
+	return 0;
+}
+
+static void ampdu_tx_stop(struct r8812f_priv *p, const struct ieee80211_ampdu_params *params)
+{
+	struct r8812f_sta *rsta = params->sta ?
+		(struct r8812f_sta *)params->sta->drv_priv : NULL;
+	u16 tid = params->tid;
+
+	if (tid >= 8U || !rsta)
+		return;
+	if (READ_ONCE(rsta->ampdu_tid_mask) & BIT(tid)) {
+		WRITE_ONCE(rsta->ampdu_tid_mask, rsta->ampdu_tid_mask & ~BIT(tid));
+		if (p->ampdu_active_cnt)
+			p->ampdu_active_cnt--;
+	}
+}
+
+static int r8812f_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			       struct ieee80211_ampdu_params *params)
+{
+	struct r8812f_priv *p = hw->priv;
+
+	switch (params->action) {
+	case IEEE80211_AMPDU_RX_START:
+	case IEEE80211_AMPDU_RX_STOP:
+		return 0;
+	case IEEE80211_AMPDU_TX_START:
+		if (params->tid >= 8U || !params->sta)
+			return -EINVAL;
+		return IEEE80211_AMPDU_TX_START_IMMEDIATE;
+	case IEEE80211_AMPDU_TX_OPERATIONAL:
+		return ampdu_tx_op(p, params);
+	case IEEE80211_AMPDU_TX_STOP_FLUSH:
+	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
+		ampdu_tx_stop(p, params);
+		return 0;
+	case IEEE80211_AMPDU_TX_STOP_CONT:
+		ampdu_tx_stop(p, params);
+		if (params->sta)
+			ieee80211_stop_tx_ba_cb_irqsafe(vif, params->sta->addr, params->tid);
+		return 0;
+	default:
+		return -EOPNOTSUPP;
+	}
+}
+
 static const struct ieee80211_ops r8812f_ops = {
 	.tx = r8812f_tx,
 	.wake_tx_queue = ieee80211_handle_wake_tx_queue,
@@ -1911,6 +2067,7 @@ static const struct ieee80211_ops r8812f_ops = {
 	.sta_add = r8812f_sta_add,
 	.sta_remove = r8812f_sta_remove,
 	.conf_tx = r8812f_conf_tx,
+	.ampdu_action = r8812f_ampdu_action,
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,
 	.change_chanctx = ieee80211_emulate_change_chanctx,
@@ -2084,6 +2241,7 @@ static void r8812f_setup_wiphy(struct pci_dev *pdev, struct ieee80211_hw *hw,
 	hw->wiphy->n_iface_combinations = ARRAY_SIZE(r8812f_combs);
 	hw->wiphy->max_scan_ssids = 4;
 	ieee80211_hw_set(hw, SIGNAL_DBM);
+	ieee80211_hw_set(hw, AMPDU_AGGREGATION);
 	ieee80211_hw_set(hw, SPECTRUM_MGMT);
 	ieee80211_hw_set(hw, MFP_CAPABLE);
 	hw->queues = 4;
@@ -2109,7 +2267,13 @@ static void r8812f_dbg_snapshot(void *ctx, struct rtl8812fe_dbg_snapshot *snap)
 	snap->cur_pri40 = READ_ONCE(p->cur_pri40);
 	snap->rx_ok = READ_ONCE(p->rx_ok_cnt);
 	snap->rx_err = READ_ONCE(p->rx_err_cnt);
+	snap->rx_rdu = READ_ONCE(p->rx_rdu_cnt);
 	snap->tx_ok = READ_ONCE(p->tx_ok_cnt);
+	snap->tx_drop_full = READ_ONCE(p->tx_drop_full_cnt);
+	snap->tx_q_stop = READ_ONCE(p->tx_q_stop_cnt);
+	snap->napi_polls = READ_ONCE(p->napi_polls_cnt);
+	snap->ampdu_tx_ok = READ_ONCE(p->ampdu_tx_ok_cnt);
+	snap->ampdu_active = READ_ONCE(p->ampdu_active_cnt);
 	snap->bcn_ok = READ_ONCE(p->bcn_ok_cnt);
 	snap->bcn_err = READ_ONCE(p->bcn_err_cnt);
 	snap->last_bcn_dw4 = READ_ONCE(p->last_bcn_dw4);
@@ -2127,6 +2291,8 @@ static void r8812f_dbg_snapshot(void *ctx, struct rtl8812fe_dbg_snapshot *snap)
 		snap->msr = ioread8(p->mmio + R_MSR);
 		snap->cr = ioread32(p->mmio + R_CR);
 		snap->hisr0 = ioread32(p->mmio + R_HISR0);
+		snap->int_mig = ioread32(p->mmio + R_INT_MIG);
+		snap->fwhw420 = ioread8(p->mmio + R_FWHW_TXQ_CTRL);
 		snap->data_sc = ioread8(p->mmio + R_DATA_SC);
 		snap->trxptcl_ctl = ioread32(p->mmio + R_WMAC_TRXPTCL_CTL);
 		snap->cck_check = ioread32(p->mmio + R_CCK_CHECK);
@@ -2151,6 +2317,25 @@ static inline void r8812f_register_debugfs(struct ieee80211_hw *hw,
 	(void)p;
 }
 #endif
+
+static int r8812f_napi_init(struct r8812f_priv *p)
+{
+	p->napi_dev = alloc_netdev_dummy(0);
+	if (!p->napi_dev)
+		return -ENOMEM;
+	netif_napi_add_weight(p->napi_dev, &p->napi, r8812f_napi_poll,
+			      R8812F_NAPI_BUDGET);
+	return 0;
+}
+
+static void r8812f_napi_fini(struct r8812f_priv *p)
+{
+	if (p->napi_dev) {
+		netif_napi_del(&p->napi);
+		free_netdev(p->napi_dev);
+		p->napi_dev = NULL;
+	}
+}
 
 static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -2194,7 +2379,9 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	spin_lock_init(&p->bcn_lock);
 	for (q = 0; q < R8812F_NUM_TXQ; q++)
 		spin_lock_init(&p->txq[q].lock);
-	INIT_WORK(&p->rx_work, r8812f_rx_work_fn);
+	rc = r8812f_napi_init(p);
+	if (rc)
+		goto err_free_hw;
 	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
 	pci_set_master(pdev);
 	p->master_set = true;
@@ -2224,6 +2411,8 @@ static int r8812f_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 err_dma:
 	(void)fence_dma_master(p);
 	free_dma_rings(p);
+	r8812f_napi_fini(p);
+err_free_hw:
 	pci_set_drvdata(pdev, NULL);
 	ieee80211_free_hw(hw);
 err_dis:
@@ -2255,7 +2444,11 @@ static void r8812f_remove(struct pci_dev *pdev)
 		free_irq(pdev->irq, p);
 		p->irq_registered = false;
 	}
-	cancel_work_sync(&p->rx_work);
+	if (p->napi_dev) {
+		netif_napi_del(&p->napi);
+		free_netdev(p->napi_dev);
+		p->napi_dev = NULL;
+	}
 	cancel_work_sync(&p->bcn_work);
 	if (fence_dma_master(p))
 		free_dma_rings(p);

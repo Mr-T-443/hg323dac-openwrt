@@ -26,7 +26,13 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "cal_loaded: %u\n", snap.cal_loaded ? 1U : 0U);
 	seq_printf(s, "rx_ok: %lu\n", snap.rx_ok);
 	seq_printf(s, "rx_err: %lu\n", snap.rx_err);
+	seq_printf(s, "rx_rdu: %lu\n", snap.rx_rdu);
 	seq_printf(s, "tx_ok: %lu\n", snap.tx_ok);
+	seq_printf(s, "tx_drop_full: %lu\n", snap.tx_drop_full);
+	seq_printf(s, "tx_q_stop: %lu\n", snap.tx_q_stop);
+	seq_printf(s, "napi_polls: %lu\n", snap.napi_polls);
+	seq_printf(s, "ampdu_tx_ok: %lu\n", snap.ampdu_tx_ok);
+	seq_printf(s, "ampdu_active: %lu\n", snap.ampdu_active);
 	seq_printf(s, "bcn_ok: %lu\n", snap.bcn_ok);
 	seq_printf(s, "bcn_err: %lu\n", snap.bcn_err);
 	seq_printf(s, "last_bcn_dw4: 0x%08x\n", snap.last_bcn_dw4);
@@ -43,6 +49,8 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 		seq_printf(s, "R_MSR: 0x%02x\n", snap.msr);
 		seq_printf(s, "R_CR: 0x%08x\n", snap.cr);
 		seq_printf(s, "R_HISR0: 0x%08x\n", snap.hisr0);
+		seq_printf(s, "int_mig: 0x%08x\n", snap.int_mig);
+		seq_printf(s, "fwhw420: 0x%02x\n", snap.fwhw420);
 		seq_printf(s, "R_DATA_SC: 0x%02x\n", snap.data_sc);
 		seq_printf(s, "R_WMAC_TRXPTCL_CTL: 0x%08x\n", snap.trxptcl_ctl);
 		seq_printf(s, "R_CCK_CHECK: 0x%08x\n", snap.cck_check);

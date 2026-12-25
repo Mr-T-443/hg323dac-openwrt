@@ -9,6 +9,7 @@ enum {
 	SYS_POWER = 0x0004,
 	POWER_REQUEST = 0x0005,
 	POWER_STATUS = 0x0006,
+	RSV_CTRL = 0x001c,
 	RSV_HI = 0x001d,
 	PCI_WAKE = 0x0075,
 	MCU_CTRL = 0x0080,
@@ -21,7 +22,9 @@ enum {
 	PCIE_HRPWM = 0x03d9,
 	TXQ_CTRL_2 = 0x0422,
 	BEACON_CTRL = 0x0550,
+	CPU_DMEM_CON = 0x1080,
 	CPU_DMEM_RESET = 0x1082,
+	CR_EXT_HI = 0x1103,
 	DDMA_SRC = 0x1200,
 	DDMA_DST = 0x1204,
 	DDMA_CTRL = 0x1208,
@@ -41,6 +44,8 @@ enum {
 #define DDMA_BAD_SUM	(1U << 27)
 #define DDMA_RESET	(1U << 25)
 #define DDMA_CONTINUE	(1U << 24)
+#define WL_PLATFORM_RST	(1U << 16)
+#define DDMA_EN		(1U << 8)
 #define TXBUF_BASE	0x18780000U
 #define DMEM_BASE	0x00200000U
 #define IMEM_BASE	0x00030000U
@@ -257,7 +262,14 @@ static void start_download(const struct rtl8812fe_hal *io, struct queue_backup *
 {
 	void *ctx = io->ctx;
 
+	/* Match HALMAC pre_init_system_cfg_8812f + init_system_cfg_8812f so
+	 * DDMA (0x1200..0x12ff) exits 0xeaeaeaea power-gated state on silicon.
+	 */
+	io->write8(ctx, RSV_CTRL, 0);
 	hold_cpu(io);
+	io->write32(ctx, CPU_DMEM_CON,
+		    io->read32(ctx, CPU_DMEM_CON) | WL_PLATFORM_RST | DDMA_EN);
+	update8(io, CR_EXT_HI, 0x0f, 0x0c);
 	q->map = io->read8(ctx, PQ_MAP_HI);
 	io->write8(ctx, PQ_MAP_HI, 0xc0);
 	q->cr = io->read8(ctx, CR);

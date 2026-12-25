@@ -78,8 +78,8 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Operator bench runbook `docs/PHASE6_RTL8812FR_TESTING.md` + `README.md` status sync (`318f5cf`)
 - [x] **M2b-fwcheck (real stock `v3.6`)** — Caught & fixed `IMEM_BASE` `0x00000000 -> 0x00030000` (confirmed against BOTH stock `v3.6` `138,976 B` and `GP3000 v4.3` `138,840 B` headers); `verify_rtl8812f_fw.py --cross-check-c` now reports **PASS** on all 3 segments (`DMEM=0x00200000`, `IMEM=0x00030000`, `EMEM=0x00100000`, all `xor16=OK`); private `798 B` `F12C` cal generated (`mode=0600`, `142/142` entries ready)
 - [x] **M2b-dts-hook** — Wired opt-in `&pcie0` DTS overlay in `scripts/apply-port.sh` ONLY for `hg323dac-wifi5-test.config` (base DTS renamed in build tree to avoid self-include; zero effect on default/release configs)
-- [ ] **M2b CI compile & live probe** — Wait for `51687616109` (first `wifi5-test` compile check), then run CI with `IMEM_BASE=0x00030000` + `&pcie0` enabled, flash, verify `probe_fw=0` -> `probe_fw=1` + thermal delta!
-- [ ] **M3 (live RX-only)** — Wire `rtl8812fe_rx` DMA ring + measure `&pcie0` thermal delta (`pcie0` on vs off)
+- [x] **M2b CI compile & live probe** — CI `51688520661` PASSED (`8.5 MiB`, `pcie0` `10ec:f812` & `pcie1` `10ec:818c` both UP at `2.5 GT/s`); fixed missing `CPU_DMEM_CON (0x1080) BIT(16)|BIT(8)` (`WL_PLATFORM_RST | DDMA_EN`, previously `ddma=0xeaeaeaea`); **LIVE `probe_fw=1` PASSED in `33 ms`**: `SYS_CFG1=0x0c492d38` (`chip_ver=2`, `cut_mask=0x08` `CUT_C`), **`mcufw=0xc078`**, `ddma=0x21000068`, stock `v3.6` `DMEM=11496 IMEM=28992 EMEM=98400`, `45.0 °C`, `62.3 MiB` `MemAvailable`
+- [ ] **M3 (live RX-only)** — Wire `rtl8812fe_rx` DMA ring + MAC/BB/RF init (5 GHz CH 36, TX off) + measure `&pcie0` thermal soak
 - [ ] **M4** — Non-DFS 20 MHz controlled TX/AP test with `RFE Type 0` verification
 - [ ] **M5** — `VHT40`/`VHT80` + regulatory/no-IR/DFS compliance
 - [ ] **M6** — Release packaging + flash/RAM budget verification (dual-radio sustained load)

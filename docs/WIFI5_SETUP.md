@@ -2,7 +2,9 @@
 
 Setup guide for staging and enabling the 5 GHz `RTL8812FR` (`10ec:f812`, `pcie0`, `HAL 8812FE`) radio alongside the built-in 2.4 GHz `RTL8192FR` (`10ec:818c`, `pcie1`) radio on **Netlink / V-SOL `HG323DAC` HW V4.1** using [`hg323dac-dualband-router.config`](../openwrt-port/config/hg323dac-dualband-router.config).
 
-> **Staging & safety status:** `hg323dac-dualband-router.config` is **opt-in / staging until M6 live `phy1` AP passes** (`b905f6c` registered `phy1`; `4674275` raised `iface_combinations` `max_interfaces=2`; live `phy1` scan, `hostapd` AP, `TXBCN0OK`, and dual-radio soak remain pending). Optical laser TX stays off by default (`laser=0`, `gpio0-2` and `gpio0-4` high). Never commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, `r15-8192fe-cal.bin`, stock HS XML exports, MAC addresses, IP addresses, LOIDs, credentials, or Wi-Fi passphrases. HW V4.1 has **no physical USB connector** populated (USB drivers are intentionally omitted).
+> **Live status** — A phone saw the channel 36 VHT80 AP on `phy1`. The `dualband-router` profile remains opt-in while 5 GHz association, throughput and coexistence with the 2.4 GHz AP on `phy0` await testing. The profile still needs the PCIe0 overlay in `apply-port.sh` and inclusion in `weekly-release.yml`.
+>
+> Optical laser TX stays off by default (`laser=0`, `gpio0-2` and `gpio0-4` high). Never commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, `r15-8192fe-cal.bin`, stock HS XML exports, MAC addresses, IP addresses, LOIDs, credentials, or Wi-Fi passphrases. HW V4.1 has **no physical USB connector** populated (USB drivers are intentionally omitted).
 
 **Related:** [2.4 GHz Wi-Fi Setup](WIFI24_SETUP.md) · [Installation & Recovery](INSTALLATION.md) · [Phase 6 RTL8812FR Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 RTL8812FR Bench Runbook](PHASE6_RTL8812FR_TESTING.md) · [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [`tools/gen_8812fe_cal.py`](../tools/gen_8812fe_cal.py) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts)
 
@@ -12,8 +14,8 @@ Setup guide for staging and enabling the 5 GHz `RTL8812FR` (`10ec:f812`, `pcie0`
 
 - **Base & hardened invariants:** Inherits [`hg323dac-wifi24-router.config`](../openwrt-port/config/hg323dac-wifi24-router.config) with zero `DEVMEM` (`CONFIG_DEVMEM`, `CONFIG_KERNEL_DEVMEM`, `CONFIG_BUSYBOX_CONFIG_DEVMEM` off), zero `CONFIG_KERNEL_DEBUG_INFO*`, zero OpenSSL, zero Python, zero legacy `fw3`, zero USB, zero VoIP/FXS, and zero `initramfs`.
 - **Retained router stack:** Lean LuCI + `luci-app-onu`, `firewall4` + `luci-app-firewall`, `sqm-scripts` + `kmod-sched-cake` + `luci-app-sqm`, dual-stack `https-dns-proxy` + `luci-app-https-dns-proxy`, non-NTS `chrony`, `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`), `ethtool`, `iperf3`, and C-only `i2c-tools`.
-- **Baked dual-band Wi-Fi:** Keeps `kmod-cfg80211=y`, `kmod-mac80211=y`, `kmod-rtl8192fe=y`, `wireless-regdb=y`, `rtl8192fu-firmware=y`, `wpad-basic-mbedtls=y`, and `iw=y`, adds `CONFIG_PACKAGE_kmod-rtl8812fe=y` (stages `rtl8812fe.ko` into squashfs with `AutoProbe`; `scripts/apply-port.sh` copies `package/kernel/rtl8812fe` automatically whenever `CONFIG_PACKAGE_kmod-rtl8812fe` is `y` or `m`), and adds `CONFIG_PACKAGE_kmod-mwifiex-pcie=m` so OpenWrt selects `CONFIG_DRIVER_11AC_SUPPORT=y` for `hostapd`/`wpad-basic-mbedtls` (see [Section 2.1](#21-enabling-ieee80211ac1--vht80-in-wpad-basic-mbedtls-mbedtls-only)).
-- **DTS gate (pre-M6):** `&pcie0` (`18b20000.pcie`, reset `gpio1 8` / GPIO `40` active-low, `GIC_SHARED 49`) stays **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`). `scripts/apply-port.sh` currently auto-overlays [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) only for `hg323dac-wifi5-test.config`. To compile a pre-M6 dual-band test image in a local OpenWrt tree, overlay `wifi5-test.dts` inside that scratch tree only (rename the base DTS to `rtl9607_netlink_hg323dac-v41-base.dts` and update the `#include` line in the copied overlay; never alter the default DTS in git).
+- **Dual-band packages** — The profile adds `CONFIG_PACKAGE_kmod-rtl8812fe=y` to the 2.4 GHz stack. This includes `rtl8812fe.ko` in SquashFS with `AutoProbe`. The [driver package](#21-vht80-support-in-wpad-basic-mbedtls) selects 802.11ac support for `wpad-basic-mbedtls`.
+- **DTS staging** — `scripts/apply-port.sh` copies the driver package for both `=y` and `=m`, but only `hg323dac-wifi5-test.config` automatically gets the [PCIe0 overlay](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts). For a local dual-band test build, apply that overlay in the scratch OpenWrt tree only. Rename the base DTS to `rtl9607_netlink_hg323dac-v41-base.dts` and update the copied overlay’s `#include` to match. Keep PCIe0 disabled in the repository’s default DTS.
 
 ---
 
@@ -34,30 +36,11 @@ The native `mac80211` driver ([`rtl8812fe_mac80211.c`](../openwrt-port/package/k
 - **Bring-up progression:** Validate `VHT20` on channel `36` first, then `VHT40` (`36`/`40`), then `VHT80` (center `42`, or `155` in `UNII-3` where permitted). Always set a matching `country` code (`IN` or `ETSI`); because the vendor `TXPWR_LMT` table lacks an `IN` column, runtime TX power limits depend on `wireless-regdb`.
 - **No `debugfs` entries yet:** Unlike `rtl8192fe`, `rtl8812fe_mac80211.c` does not currently export `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/*`; use `iw`, `hostapd`/`logread`, and `dmesg` counters (Section 6).
 
-### 2.1 Enabling `ieee80211ac=1` / `VHT80` in `wpad-basic-mbedtls` (mbedTLS-only)
+### 2.1 VHT80 support in wpad-basic-mbedtls
 
-- **Observed failure (`RTL8812FR` `phy1`, CI run `51735513063`):** `hostapd` built from `wpad-basic-mbedtls` accepted `ieee80211n=1` but rejected `ieee80211ac=1` with:
-  ```text
-  Line 7: unknown configuration item 'ieee80211ac'
-  ```
-- **Root cause in OpenWrt `b4e9ce138397` (`package/network/services/hostapd/`):**
-  - `files/hostapd-basic.config:165` and `files/hostapd-full.config:165` **both** already set `CONFIG_IEEE80211AC=y`.
-  - However, `Makefile:93-95` only sets `HOSTAPD_IEEE80211AC:=y` when `CONFIG_DRIVER_11AC_SUPPORT` is non-empty, and `Makefile:116` passes `CONFIG_IEEE80211AC=$(HOSTAPD_IEEE80211AC)` via `DRIVER_MAKEOPTS` on the `make` command line (overriding `hostapd/.config` to empty across **every** `hostapd`/`wpad` variant, including `wpad-basic-mbedtls` and `wpad-mbedtls`).
-  - `Config.in:34-36` defines `DRIVER_11AC_SUPPORT` as a **promptless** `bool` (`default n`). Writing `CONFIG_DRIVER_11AC_SUPPORT=y` directly into a config fragment is silently dropped by `make defconfig` unless a package selects it via `+@DRIVER_11AC_SUPPORT`.
-  - Because out-of-tree [`openwrt-port/package/kernel/rtl8812fe/Makefile`](../openwrt-port/package/kernel/rtl8812fe/Makefile) currently declares `DEPENDS:=@PCI_SUPPORT +kmod-mac80211` (missing `+@DRIVER_11AC_SUPPORT`), `CONFIG_DRIVER_11AC_SUPPORT` stayed unset.
-- **Why `wpad-basic-mbedtls` is kept (not replaced with `wpad-mbedtls`):**
-  - Switching to `wpad-mbedtls` alone does **not** fix the error because `CONFIG_DRIVER_11AC_SUPPORT` remains unset.
-  - With `CONFIG_DRIVER_11AC_SUPPORT=y`, `wpad-basic-mbedtls` retains `CONFIG_TLS=mbedtls`, `CONFIG_SAE=y`, `CONFIG_OWE=y`, `CONFIG_IEEE80211R=y`, `CONFIG_IEEE80211N=y`, `CONFIG_MBO=y`, `CONFIG_ACS=y`, and `CONFIG_UCODE=y` with **zero OpenSSL** (`libopenssl` stays unset), and passes `CONFIG_IEEE80211AC=y` to both `hostapd` and `wpa_supplicant` inside `wpad`.
-- **Minimal config fix (`hg323dac-wifi5-test.config` & `hg323dac-dualband-router.config`):**
-  - Both configs keep `CONFIG_PACKAGE_wpad-basic-mbedtls=y` and add `CONFIG_PACKAGE_kmod-mwifiex-pcie=m`.
-  - Verified with OpenWrt `b4e9ce138397`'s `scripts/config/conf --defconfig`, this produces a 3-line `.config` delta only: `CONFIG_DRIVER_11AC_SUPPORT=y`, `CONFIG_PACKAGE_kmod-mwifiex-pcie=m`, and `CONFIG_PACKAGE_mwifiex-pcie-firmware=m` (zero `KERNEL_PAGE_POOL`, `hwmon`, `thermal`, `mmc`, USB, `11ax`, `11be`, `DEBUGFS`, OpenSSL, Python, `fw3`, or VoIP changes).
-  - Both `kmod-mwifiex-pcie` (in `mac80211`) and `mwifiex-pcie-firmware` (in `linux-firmware-20261124`, shared with `rtl8192fu-firmware=y`) build as standalone `=m` packages only—neither is installed into SquashFS or initramfs, and no new source tarballs are required.
-  - `CONFIG_DRIVER_11AC_SUPPORT` is listed in `hostapd/Makefile`'s `PKG_CONFIG_DEPENDS`, so OpenWrt automatically rebuilds `wpad-basic-mbedtls` when this symbol flips to `y`.
-- **Permanent follow-up:** Add `+@DRIVER_11AC_SUPPORT` to `DEPENDS` in [`openwrt-port/package/kernel/rtl8812fe/Makefile`](../openwrt-port/package/kernel/rtl8812fe/Makefile) (line 16), then drop the temporary `CONFIG_PACKAGE_kmod-mwifiex-pcie=m` line from both configs.
-- **Estimated flash & RAM impact (vs. `wpad-basic-mbedtls` without `CONFIG_IEEE80211AC`):**
-  - *`wpad-basic-mbedtls` (`CONFIG_IEEE80211AC=y`, LTO + `gc-sections`):* ~`10–30 KiB` compressed SquashFS (~`20–60 KiB` uncompressed binary delta) for VHT config/IE/BSS handling; `< 0.1 MiB` static runtime RAM delta (active `VHT80` throughput increases transient kernel SKB/TX-RX buffer usage separately). Exact MIPS binary delta will be measured after the next CI build.
-  - *`kmod-mwifiex-pcie=m` + `mwifiex-pcie-firmware=m`:* **0 B** target flash and **0 B** target RAM (built as uninstalled `.apk` artifacts only; adds a few seconds to `mac80211` compile time in CI).
-  - *Avoided cost vs. `wpad-mbedtls` (full):* Avoids integrated EAP server, ERP, WPS, RADIUS server/accounting, IPv6 RADIUS, WNM (`802.11v`), Interworking (`802.11u`), Hotspot 2.0, DPP/DPP2, `802.11s` mesh, dynamic VLAN, Suite-B 192, internal LibTomMath, and `/etc/radius/*` (typically several hundred KiB more flash and extra RAM).
+On the image from CI `51735513063`, `hostapd` rejected `ieee80211ac=1` with `unknown configuration item 'ieee80211ac'`. OpenWrt gates `CONFIG_IEEE80211AC` on the hidden `DRIVER_11AC_SUPPORT` symbol. A package must select it for the setting to survive `make defconfig`.
+
+Commit `5716859` added `+@DRIVER_11AC_SUPPORT` to `DEPENDS` in the [rtl8812fe Makefile](../openwrt-port/package/kernel/rtl8812fe/Makefile). Both the test (`=m`) and dual-band (`=y`) profiles now select 802.11ac through `kmod-rtl8812fe`. CI `51741216956` verified `CONFIG_DRIVER_11AC_SUPPORT=y` and `CONFIG_PACKAGE_wpad-basic-mbedtls=y` with no `libopenssl`.
 
 ---
 
@@ -115,7 +98,9 @@ ls -la /lib/firmware/rtlwifi/rtl8192fufw.bin \
 
 ## 5. Sample Dual-Band `/etc/config/wireless`
 
-Confirm which `radio` index maps to `2.4 GHz` vs `5 GHz` on the live board (`iw phy` and `uci show wireless`) before committing, because PCIe probe order assigns `phy0`/`phy1` (`radio0`/`radio1`). Replace all `<...>` placeholders locally and keep the generated `option path` values produced by OpenWrt `wifi config` rather than hardcoding paths.
+Confirm which `radio` index maps to `2.4 GHz` vs `5 GHz` on the live board (`iw phy` and `uci show wireless`) before committing, because PCIe probe order assigns `phy0`/`phy1` (`radio0`/`radio1`). Keep the `option path` values generated by OpenWrt `wifi config`.
+
+**Both test SSIDs and passphrases below are placeholders.** Replace them locally and keep all keys, including temporary bench passphrases, out of git.
 
 ```text
 config wifi-device 'radio0'
@@ -174,6 +159,19 @@ uci commit wireless && wifi reload
 
 ## 6. Verification (`iw phy phy1 info`, `hostapd`, Temperature, `MemAvailable`)
 
+### Live VHT80 result
+
+On the test image from CI `51741216956` (`5716859`), `hostapd` started a 5 GHz AP on `phy1`. **The user confirmed that `HG323_5G_AC80` was visible on a phone.**
+
+```text
+channel 36 / 5180 MHz, width: 80 MHz, center1: 5210 MHz, 20.00 dBm
+bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95
+```
+
+The die temperature was `43.0 °C` with `63.1 MiB` of `MemAvailable`. This confirms beacon transmission and SSID visibility. Follow the [bench runbook](PHASE6_RTL8812FR_TESTING.md) to check association, measure throughput and test both APs under load.
+
+### Checks on your board
+
 ```sh
 # 1. Regulatory domain, 5 GHz PHY capabilities & active interfaces
 iw reg get
@@ -206,6 +204,7 @@ Expected checks:
 | 2.4 GHz AP only (`pcie0` off, `pcie1` on) | `46.0 °C` idle | `63.1 MiB` | [2.4 GHz Wi-Fi Setup](WIFI24_SETUP.md) |
 | Both `pcie0` + `pcie1` on (no wireless drivers) | `57.0 °C` idle (`+10.0 °C`) | — | [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) |
 | `RTL8812FR` M3 RX-only (`CH 36`, TX off) | `45.0 °C` | `64.2 MiB` | `d653cb1` live bench capture |
+| `RTL8812FR` VHT80 AP (channel 36) | `43.0 °C` | `63.1 MiB` | Live test on CI image `51741216956` |
 | Dual-radio active AP (`radio0` + `radio1`, closed enclosure) | *Pending M6 soak* (critical trip `105 °C`) | *Pending M6 soak* | Verify after 15–30 min load |
 
 ---

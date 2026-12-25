@@ -1,6 +1,7 @@
 # Phase 6 — `RTL8812FR` (`5 GHz`, `10ec:f812`, `pcie0`) Bring-Up Checklist (Option B: `M1 -> M6`)
 
-**Status (`main @ 4674275`):** **M1–M4a–z live-verified** (`mcufw=0xc078` in `33 ms`, CH 36 RX `166/166 ok`, normal-air `BEQ`/`MGQ`/`BCNQ` proven) · **M5 patched in `4674275`** (`b905f6c` CI `51698687333` PASS `15m42s`, `cfg80211` `max_interfaces=2` fix awaiting CI `51735513063`) · **M6 pending**.  
+**Status through `f11e0a2`** — The RTL8812FR registered as `phy1` on cold boot and transmitted VHT80 beacons on channel 36. A phone saw the SSID. Client association, throughput, simultaneous AP operation and release integration remain open.
+
 **Related:** [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 6 Live Testing Runbook](PHASE6_RTL8812FR_TESTING.md) · [Live FTTH Checklist](LIVE_FTTH_CHECKLIST.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 6 Wi-Fi Feasibility](PHASE6_WIFI_RESEARCH.md) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/test_gen_8812fe_cal_check.py`](../tools/test_gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [Default DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts) · [5 GHz Test DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) · [Experimental Wi-Fi DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi-test.dts)
 
 > **Safety & privacy baseline:** Keep `pcie0` **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`) and keep optical laser defaults unchanged (`TX_DISABLE` asserted HIGH, `epon_auto_init=0`, `laser=0`). `scripts/apply-port.sh` stages `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` **only** for `hg323dac-wifi5-test.config`. Never commit stock XML dumps, raw calibration values, MAC addresses, IP addresses, PSKs, or proprietary firmware binaries (`rtl8812Ffw.bin`).
@@ -15,7 +16,7 @@
 
 ---
 
-## Verified Progress Snapshot (`main @ 4674275`)
+## Verified Progress Snapshot
 
 | Milestone | Status | Key Commits / CI | Verified Evidence |
 |---|---|---|---|
@@ -23,8 +24,10 @@
 | **M2 / M2b** | **DONE (live)** | `ec525c9`, `45bc706`, `d0da8cf`, `d338aec`, `327c815`, `1fa9f30`, `e5e40d0`, `ed627e8` · CI `51688520661` | `IMEM_BASE=0x00030000`, `CPU_DMEM_CON` `0x1080` `BIT(16)\|BIT(8)`, stock v3.6 **`mcufw=0xc078` in `33 ms`**, `ddma=0x21000068`, `45.0 °C`, `62.3 MiB` `MemAvailable` |
 | **M3 (RX-only)** | **DONE (live)** | `f3d3d1c`, `d653cb1` | `RFE=0` BB/RF tables, `phydm_bb_reset_8812f` `0x0000 BIT(16)`, CH 36 (`5180 MHz`, `20 MHz`, TX off): **`166/166 ok, crc_bad=0, parse_err=0, 45.0 °C`**, `64.2 MiB` `MemAvailable` |
 | **M4a–z (cal + real-air TX)** | **DONE (live)** | `fda5cac`, `b905f6c` | `F12C` cal validated (`pwr_ok=1`, `xcap_ok=1`), `0x010c=0xc5a1`, `0x0456`, `ODM_POST_SETTING` (`0x1c3c\|=0x03`, `0x180c/410c`, `0x0820=0x33`, `0x1e2c=0x0404`), `halmac_init_8812f` clk/PTCL/EOF regs; normal air (`0x0103=0x00`): **`BEQ lq=0040/0040`, `MGQ exq=0010/0010`, `BCNQ emp=0fff`, `210=0`, `4e2=0`, `5f8=0`**, `45.0 °C` |
-| **M5 (`mac80211` `phy1`)** | **IN PROGRESS** | `fda5cac`, `b905f6c`, `4674275` · CI `51698687333` (PASS), `51735513063` (awaiting) | `b905f6c` CI `51698687333` PASS (`15m42s`), `kmod-rtl8812fe` `25K` probed `0000:00:01.0`, caught `cfg80211` `max_interfaces=1` `-22` (`WARN_ON`); fixed in `4674275` (`max_interfaces=2`), awaiting CI `51735513063` |
-| **M6 (AP + soak + release)** | **PENDING** | — | Live `phy1` scan, `hostapd` 5 GHz AP, `TXBCN0OK`, `VHT40`/`VHT80` non-DFS stability, DFS/`no-IR` refusal check, dual-radio thermal/RAM soak, release profile decision |
+| **M5 (registration)** | **DONE (live)** | `4674275` · CI `51735513063` | Cold boot registered `phy1` with `cal=1`, `irq=31`, `rx_ok=21 rx_err=0 tx_ok=2` at `45.0 °C` |
+| **M5 (module reload)** | **DONE (live)** | `19c0ca5` · CI `51739176508` | Clean `rmmod` / `modprobe` cycle with the W2 hardening from `73f3f40` |
+| **M6 (VHT80 AP)** | **DONE (live)** | `5716859` · CI `51741216956` | Channel 36, `bcn_ok=47 bcn_err=0`, SSID visible on a phone |
+| **Soft reboot** | **Rebuild pending** | `5962fdd`, `f11e0a2` | MAC power recovery and calibration refactor landed after the VHT80 test build |
 
 ---
 
@@ -88,24 +91,31 @@
 
 ---
 
-## M5 — Native `mac80211` `phy1` (`5 GHz` Non-DFS `20/40/80 MHz`) (IN PROGRESS)
-
-*(Milestone numbering note: `TASK.md` tracks the native `mac80211` `phy1` driver bring-up as **M5** and live AP/soak/release checks as **M6**.)*
+## M5 — Native `mac80211` `phy1` (`5 GHz` Non-DFS `20/40/80 MHz`) (DONE)
 
 - [x] Added native `rtl8812fe_mac80211.c` (`fda5cac`): non-DFS `CH 36–48` / `CH 149–165`, `HT20/40` + `VHT20/40/80` 2SS, `F12C` unit cal loader, `mac80211` software crypto (`SECCFG=BIT(5)`), masked-IRQ RX, 6 TX rings (`lizard -C 10` and `cppcheck` clean).
 - [x] Patched `rtl8812fe_mac80211.c` with all M4a–z fixes (`b905f6c`): `0x010c=0xc5a1`, `0x0456`, `ODM_POST_SETTING`, `init_mac_clk_and_ptcl()`, and `B_BCNDMAINT0` beacon reload.
 - [x] **CI `51698687333` (`b905f6c`) PASSED (`15m42s`):** `kmod-rtl8812fe` **`25K`** built cleanly; flashed & booted (`laser=0`, `68 MiB` `MemAvailable`, `45.0 °C`).
 - [x] **Live probe diagnostic:** Probed `0000:00:01.0` and created `ieee80211 phy1`, catching `cfg80211` `WARN_ON` **`-22` (`-EINVAL`)** at `net/wireless/core.c:733` because `r8812f_combs` declared `max_interfaces = 1 < 2`.
 - [x] **Fix committed (`4674275`):** Split `r8812f_limits` (`STATION max=1`, `AP max=1`) and updated `r8812f_combs` to `max_interfaces = 2`, `num_different_channels = 1`, `beacon_int_infra_match = true` (matching `rtl8192fe`).
-- [ ] **CI `51735513063` (`4674275`):** Awaiting CI completion, flash, and clean `phy1` registration (zero `cfg80211` `WARN_ON`).
+- [x] Verified cold-boot registration with the fixed interface limits on CI image `51735513063`.
+- [x] Unloaded and reloaded `rtl8812fe` cleanly on CI image `51739176508` after the W2 changes to TX, IRQ, interface and beacon handling.
 
 ---
 
-## M6 — Live `phy1` AP, `VHT40`/`VHT80`, Regulatory/DFS & Release Packaging (PENDING)
+## M6 — Live VHT80 AP
 
-- [ ] Confirm clean `phy1` boot with zero `-EINVAL` warnings, passive scan on non-DFS `CH 36–48` / `CH 149–165`, and `hostapd` WPA2-CCMP `20 MHz` AP + `TXBCN0OK` + client association / `iperf3`.
-- [ ] Test `VHT40` (`HT40+`/`HT40-`) then `VHT80` (center `CH 42` / `CH 155` where allowed by `wireless-regdb`); confirm `0x9b0`, `0x9b4`, `0x810`, `RF 0x18`, `0x88c`, and `0x1a00[4]` channel/BW transitions and `NBI` spur behavior (`CH 151/153/155`).
-- [ ] Confirm **DFS bands** (`UNII-2A` `CH 52..64`, `UNII-2C` `CH 100..144`) stay flagged `no-IR` / `radar detection` and refuse AP beaconing (vendor `TXPWR_LMT_8812Fmp_Type0.txt` lacks an `IN` column — clamp via OpenWrt `wireless-regdb`).
-- [ ] Run a 15–30 min sustained dual-radio (`pcie0` + `pcie1`) traffic thermal and RAM soak in the closed fanless enclosure, logging `thermal_zone0`, RF thermal delta, and `MemAvailable` against the Phase 5 baseline (`~68.8–70.3 MiB`, `83.9 MiB` free UBI).
-- [ ] Finalize release packaging (`=m` opt-in vs dedicated Wi-Fi profile, keeping `pcie0` disabled in wired-only default DTS) and verify zero firmware/cal/secret leakage in git or release artifacts.
-- [ ] Rollback check: `wifi down`, `ip link set <ifname> down`, `rmmod rtl8812fe`, or flash verified wired-only `sysupgrade` image (`pcie0` disabled).
+- [x] Enabled `ieee80211ac=1` through the permanent `+@DRIVER_11AC_SUPPORT` dependency in `5716859`. CI `51741216956` verified `CONFIG_DRIVER_11AC_SUPPORT=y` and `wpad-basic-mbedtls=y` without `libopenssl`.
+- [x] Started `hostapd` on `phy1` at `channel 36 / 5180 MHz, width: 80 MHz, center1: 5210 MHz, 20.00 dBm`. The live counters read `bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95` at `43.0 °C` with `63.1 MiB` of `MemAvailable`.
+- [x] The user confirmed that **`HG323_5G_AC80` was visible on a phone**.
+
+### Soft reboot after the AP test
+
+After a soft reboot, `R_MCUFW_CTRL` can retain a stale `0xc078` while the MAC is power-gated (`R_CR=0xeaeaeaea`). Commit `5962fdd` calls `ensure_mac_powered_on()` in that case before marking the firmware ready. Commit `f11e0a2` extracted `load_cal_once()` to keep the cyclomatic complexity of `load_fw_and_cal()` at `CC <= 10`. Verification on a rebuilt image is pending.
+
+### Next steps
+
+- [ ] Verify 5 GHz client association and bidirectional `iperf3` throughput after cold boot and soft reboot. Follow the [bench runbook](PHASE6_RTL8812FR_TESTING.md) and [setup guide](WIFI5_SETUP.md) for non-DFS VHT20/40/80 checks. Confirm DFS channels remain unavailable for AP use. Check [rollback](WIFI5_SETUP.md#7-rollback) after testing.
+  - During channel width changes, check `0x9b0`, `0x9b4`, `0x810`, `RF 0x18`, `0x88c` and `0x1a00[4]`. Check NBI spur behavior on channels 151/153/155 where permitted.
+- [ ] Run the 2.4 GHz `phy0` and 5 GHz `phy1` APs together for 15–30 minutes under load in the closed enclosure. Track beacon errors, `thermal_zone0` and `MemAvailable` against the single-radio baselines.
+- [ ] Wire `dualband-router` into [`apply-port.sh`](../scripts/apply-port.sh) for the PCIe0 overlay and [`weekly-release.yml`](../.github/workflows/weekly-release.yml) for release builds. Keep PCIe0 disabled in the default DTS and private firmware, calibration and keys out of artifacts.

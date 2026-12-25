@@ -111,6 +111,7 @@
 
 /* MAC protocol / EDCA / Beacon */
 #define REG_FWHW_TXQ_CTRL		0x0420
+#define  FWHW_TXQ_CTRL_AMPDU_RETRY	BIT(7)
 #define REG_BCNQ_BDNY			0x0424
 #define REG_MGQ_BDNY			0x0425
 #define REG_SPEC_SIFS			0x0428
@@ -244,6 +245,21 @@ struct rtl92fe_tx_desc {
 #define TXDESC_QSEL_BCN			16
 #define TXDESC_QSEL_HIGH		17
 #define TXDESC_QSEL_MGT			18
+
+/* TX Descriptor dword 3/4 rate and fallback fields (88XX / 8192F 40-byte). */
+#define TX_DW3_USERATE			BIT(8)
+#define TX_DW3_DISRTSFB			BIT(9)
+#define TX_DW3_DISDATAFB		BIT(10)
+#define TX_DW3_RTSEN			BIT(12)
+#define TX_DW3_MAX_AGG_SHIFT		17
+#define TX_DW4_RATE_MASK		0x7fu
+#define TX_DW4_DATA_RATE_FB_SHIFT	8
+#define TX_DW4_DATA_RATE_FB_MAX		0x1fu
+#define TX_DW4_RTS_RATE_FB_SHIFT	13
+#define TX_DW4_RTS_RATE_FB_MAX		0x0fu
+#define TX_DW4_RETRY_LIMIT_EN		BIT(17)
+#define TX_DW4_RETRY_LIMIT_SHIFT	18
+#define TX_DW4_RTS_RATE_SHIFT		24
 
 enum rtl92fe_hw_rate {
 	HW_RATE_1M = 0x00,

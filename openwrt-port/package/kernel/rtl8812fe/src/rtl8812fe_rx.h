@@ -4,7 +4,27 @@
 
 #include "rtl8812fe_proto.h"
 
-#define RTL8812FE_RX_RING_SIZE 128U
+#define RTL8812FE_RX_RING_SIZE		128U
+
+#define RTL8812FE_RX_RATE_MASK		0x7fU
+#define RTL8812FE_RATE_1M		0x00U
+#define RTL8812FE_RATE_11M		0x03U
+#define RTL8812FE_RATE_6M		0x04U
+#define RTL8812FE_RATE_54M		0x0bU
+#define RTL8812FE_RATE_MCS0		0x0cU
+#define RTL8812FE_RATE_MCS15		0x1bU
+#define RTL8812FE_RATE_VHT1SS_MCS0	0x2cU
+#define RTL8812FE_RATE_VHT1SS_MCS9	0x35U
+#define RTL8812FE_RATE_VHT2SS_MCS0	0x36U
+#define RTL8812FE_RATE_VHT2SS_MCS9	0x3fU
+
+#define RTL8812FE_RX_BW_20MHZ		20U
+#define RTL8812FE_RX_BW_40MHZ		40U
+#define RTL8812FE_RX_BW_80MHZ		80U
+
+#define RTL8812FE_RX_PHYSTS_MIN_LEN	8U
+#define RTL8812FE_RX_RSSI_MIN_DBM	(-100)
+#define RTL8812FE_RX_RSSI_MAX_DBM	(-10)
 
 struct rtl8812fe_rx_completion {
 	u16 tag;
@@ -14,11 +34,28 @@ struct rtl8812fe_rx_completion {
 	bool icv_error;
 };
 
+struct rtl8812fe_rx_metadata {
+	u8 rx_rate;
+	u8 bw_mhz;
+	int8_t rssi_dbm;
+	bool physt;
+	bool has_rssi;
+};
+
 /* The RXBD byte count includes RXDESC, driver info and alignment padding.
  * Success means a complete frame. Check both error flags before delivery.
  */
 bool rtl8812fe_rx_parse(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_len,
 			struct rtl8812fe_rx_completion *out);
+
+/* Extract RXDESC rate/BW and optional Jaguar3 PHYSTS RSSI metadata from a
+ * complete RX buffer without altering rtl8812fe_rx_parse(). Never reads past
+ * the validated RXBD byte count or buf_len. Sets has_rssi=false and rssi_dbm=0
+ * when PHYST=0, drv_info < 8, or PHYSTS page/PWDB bytes are unsupported or
+ * invalid.
+ */
+bool rtl8812fe_rx_meta(const u8 *bd, size_t bd_len, const u8 *buf, size_t buf_len,
+		       struct rtl8812fe_rx_metadata *out);
 
 static inline u16 rtl8812fe_rx_next_tag(u16 tag)
 {

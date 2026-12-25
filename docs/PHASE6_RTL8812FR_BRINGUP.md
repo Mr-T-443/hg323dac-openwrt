@@ -1,10 +1,10 @@
 # Phase 6 — `RTL8812FR` (`5 GHz`, `10ec:f812`, `pcie0`) Bring-Up Checklist (Option B: `M1 -> M6`)
 
-**Status through `f11e0a2`** — The RTL8812FR registered as `phy1` on cold boot and transmitted VHT80 beacons on channel 36. A phone saw the SSID. Client association, throughput, simultaneous AP operation and release integration remain open.
+**Status at `1c1ad13`** — Both APs started automatically in about 30 seconds on `hg323dac-dualband-router.config`. A phone joined each band using HT20, completed WPA2 and DHCP, and exchanged traffic. See the [live results](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof) and [5 GHz width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison).
 
 **Related:** [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 6 Live Testing Runbook](PHASE6_RTL8812FR_TESTING.md) · [Live FTTH Checklist](LIVE_FTTH_CHECKLIST.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 6 Wi-Fi Feasibility](PHASE6_WIFI_RESEARCH.md) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/test_gen_8812fe_cal_check.py`](../tools/test_gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [Default DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41.dts) · [5 GHz Test DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) · [Experimental Wi-Fi DTS](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi-test.dts)
 
-> **Safety & privacy baseline:** Keep `pcie0` **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`) and keep optical laser defaults unchanged (`TX_DISABLE` asserted HIGH, `epon_auto_init=0`, `laser=0`). `scripts/apply-port.sh` stages `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` **only** for `hg323dac-wifi5-test.config`. Never commit stock XML dumps, raw calibration values, MAC addresses, IP addresses, PSKs, or proprietary firmware binaries (`rtl8812Ffw.bin`).
+> **Safety & privacy baseline:** Keep `pcie0` **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`) and keep optical laser defaults unchanged (`TX_DISABLE` asserted HIGH, `epon_auto_init=0`, `laser=0`). `scripts/apply-port.sh` stages `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` for `hg323dac-wifi5-test.config` and `hg323dac-dualband-router.config`. Never commit stock XML dumps, raw calibration values, MAC addresses, IP addresses other than the documented bench addresses, PSKs, or proprietary firmware binaries (`rtl8812Ffw.bin`).
 
 ## Hardware Target Summary
 
@@ -27,7 +27,8 @@
 | **M5 (registration)** | **DONE (live)** | `4674275` · CI `51735513063` | Cold boot registered `phy1` with `cal=1`, `irq=31`, `rx_ok=21 rx_err=0 tx_ok=2` at `45.0 °C` |
 | **M5 (module reload)** | **DONE (live)** | `19c0ca5` · CI `51739176508` | Clean `rmmod` / `modprobe` cycle with the W2 hardening from `73f3f40` |
 | **M6 (VHT80 AP)** | **DONE (live)** | `5716859` · CI `51741216956` | Channel 36, `bcn_ok=47 bcn_err=0`, SSID visible on a phone |
-| **Soft reboot** | **Rebuild pending** | `5962fdd`, `f11e0a2` | MAC power recovery and calibration refactor landed after the VHT80 test build |
+| **Dual-band integration** | **DONE** | `f9a4bcd` | PCIe0 overlay in [apply-port.sh](../scripts/apply-port.sh) and dual-band builds in [weekly-release.yml](../.github/workflows/weekly-release.yml) |
+| **Dual-band HT20** | **DONE (live)** | `1c1ad13` · CI `51748868730` | Both APs started automatically. Channel 36 carried 319 RX / 47 TX packets and the phone answered 4/4 pings. |
 
 ---
 
@@ -46,7 +47,7 @@
 - [x] Pure `48 B` V1 TXDESC + TXBD reserved-page DMA framing helper (`rtl8812fe_txpage.h/.c`, 50k ASan/UBSan fuzz tests, `d0da8cf`) wired into `rtl8812fe_main.c` behind default `probe_fw=0` (`327c815`).
 - [x] Local firmware validator `tools/verify_rtl8812f_fw.py` + 9/9 unit tests (`d338aec`).
 - [x] **Fix 1 — `IMEM_BASE` (`1fa9f30`):** Changed `0x00000000 -> 0x00030000`, confirmed against both stock `v3.6` (`138,976 B`) and `GP3000 v4.3` (`138,840 B`) headers. `verify_rtl8812f_fw.py --cross-check-c` passes all 3 segments (`DMEM=0x00200000`, `IMEM=0x00030000`, `EMEM=0x00100000`, all `xor16=OK`).
-- [x] **Fix 2 — Opt-in `&pcie0` DTS hook (`45bc706`, `1fa9f30`):** `scripts/apply-port.sh` overlays `rtl9607_netlink_hg323dac-v41-wifi5-test.dts` exclusively for `hg323dac-wifi5-test.config` (zero effect on default or release profiles).
+- [x] **Fix 2 — Opt-in `&pcie0` DTS hook (`45bc706`, `1fa9f30`):** `scripts/apply-port.sh` first staged the overlay for `hg323dac-wifi5-test.config`. Commit `f9a4bcd` extended staging to `hg323dac-dualband-router.config`.
 - [x] **Fix 3 — BCNQ doorbell & `cut_mask` (`e5e40d0`):** Configured 4-seg/32-bit `0x0382`, rang `BCNQ` doorbell `0x0383 BIT(4)`, and auto-detected `cut_mask` from `REG_SYS_CFG1` (`0x00f0`).
 - [x] **Fix 4 — `CPU_DMEM_CON` power-gate exit (`ed627e8`):** Added `RSV_CTRL` (`0x001c = 0`), `CPU_DMEM_CON` (`0x1080 |= BIT(16)|BIT(8)`, `WL_PLATFORM_RST | DDMA_EN`), and `CR_EXT_HI` (`0x1103` low nibble `0x0c`) matching HALMAC `pre_init_system_cfg_8812f` + `init_system_cfg_8812f` (previously `ddma=0xeaeaeaea`).
 - [x] **Live verification (CI `51688520661`, `8.5 MiB`):**
@@ -111,11 +112,23 @@
 
 ### Soft reboot after the AP test
 
-After a soft reboot, `R_MCUFW_CTRL` can retain a stale `0xc078` while the MAC is power-gated (`R_CR=0xeaeaeaea`). Commit `5962fdd` calls `ensure_mac_powered_on()` in that case before marking the firmware ready. Commit `f11e0a2` extracted `load_cal_once()` to keep the cyclomatic complexity of `load_fw_and_cal()` at `CC <= 10`. Verification on a rebuilt image is pending.
+After a soft reboot, `R_MCUFW_CTRL` can retain a stale `0xc078` while the MAC is power-gated (`R_CR=0xeaeaeaea`). Commit `5962fdd` calls `ensure_mac_powered_on()` in that case before marking the firmware ready. Commit `f11e0a2` extracted `load_cal_once()` to keep the cyclomatic complexity of `load_fw_and_cal()` at `CC <= 10`. The dual-band startup result does not establish whether this specific soft-reboot condition recurred.
+
+### Dual-band client fixes
+
+Commit `1c1ad13` addressed three problems that beacon counters alone could miss.
+
+1. **5 GHz management TX stalled after slot 0.** Writing `64` to `txq_num` selected two segments and a 16 B stride. Each `struct rtl8812fe_txbd` occupies 32 B, so the hardware stepped into the middle of a descriptor. Writing `64 | BIT(12)` selects four segments and the correct 32 B stride. MGQ advanced beyond slot 0 and `tx_ok` rose from `2` to `9` to `19`. The TX path also writes the sequence number in `dw[9]` and issues `wmb()` followed by an uncached readback before ringing the TX doorbell.
+2. **5 GHz RX frames carried the wrong channel at VHT80.** `r8812f_config()` stored `center_freq1` (5210 MHz, channel 42) as `p->cur_ch`. RX used that center channel to label frames. The driver now tracks the primary channel separately in `cur_pri_ch` and reports channel 36 (5180 MHz) for RX.
+3. **2.4 GHz Open System authentication failed.** With `bench_mgmt_ack_on_reclaim=true` now the default, `rtl8192fe` treats management descriptor reclaim as an ACK. This avoids the `did not acknowledge authentication response` failure during joins. Reclaim is a temporary proxy for hardware ACK feedback.
+
+The earlier `rtl8192fe` cold-start guard (`890c38a`) also handles power-gated reads of `0xeaea` and `0xeaeaeaea`.
 
 ### Next steps
 
-- [ ] Verify 5 GHz client association and bidirectional `iperf3` throughput after cold boot and soft reboot. Follow the [bench runbook](PHASE6_RTL8812FR_TESTING.md) and [setup guide](WIFI5_SETUP.md) for non-DFS VHT20/40/80 checks. Confirm DFS channels remain unavailable for AP use. Check [rollback](WIFI5_SETUP.md#7-rollback) after testing.
-  - During channel width changes, check `0x9b0`, `0x9b4`, `0x810`, `RF 0x18`, `0x88c` and `0x1a00[4]`. Check NBI spur behavior on channels 151/153/155 where permitted.
-- [ ] Run the 2.4 GHz `phy0` and 5 GHz `phy1` APs together for 15–30 minutes under load in the closed enclosure. Track beacon errors, `thermal_zone0` and `MemAvailable` against the single-radio baselines.
-- [ ] Wire `dualband-router` into [`apply-port.sh`](../scripts/apply-port.sh) for the PCIe0 overlay and [`weekly-release.yml`](../.github/workflows/weekly-release.yml) for release builds. Keep PCIe0 disabled in the default DTS and private firmware, calibration and keys out of artifacts.
+- [ ] Tune `rtl8812fe` BB/RF `set_ch_bw()` and RX/TX `DATA_BW`/`DATA_SC` handling at 40/80 MHz. Compare HT40+ and VHT80 against HT20 for reliable joins and sustained traffic, then measure AC80 throughput.
+  - During channel width changes, check `0x9b0`, `0x9b4`, `0x810`, `RF 0x18`, `0x88c` and `0x1a00[4]`. Check NBI spur behavior on channels 151/153/155 where permitted. Confirm DFS channels remain unavailable for AP use.
+- [ ] Add `rtl8812fe` `debugfs` statistics and parse `PHYSTS` for RSSI and RX rate. Current values are fixed at `-60 dBm` and `6 Mbit/s`.
+- [ ] Implement hardware TX-report ACK feedback and rate control on both drivers. Reported TX rates stay at MCS 0 (2.4 GHz) and MCS 8 (5 GHz).
+- [ ] Repeat joins after soft reboot and run [bidirectional iperf3 tests](PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) on both bands.
+- [ ] Run both APs under load for 15–30 minutes in the closed enclosure. Track beacon errors, `thermal_zone0` and `MemAvailable` against the [single-radio baselines](WIFI5_SETUP.md#thermal--ram-reference-baselines). Check [rollback](WIFI5_SETUP.md#7-rollback) after testing.

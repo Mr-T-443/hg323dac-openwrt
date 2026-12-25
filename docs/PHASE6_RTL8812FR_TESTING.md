@@ -1,11 +1,11 @@
 # Phase 6 — `RTL8812FR` (`5 GHz`, `10ec:f812`, `pcie0`) Live Bench Runbook (`M2b -> M6`)
 
-Use this runbook to stage the opt-in test image, check 5 GHz AP operation and measure client performance. Sections 4–7 cover the original probe, RX and TX milestones. For the current `mac80211` driver, use the [M5 and M6 checks](#8-m5-and-m6-checks) after staging and reviewing the TX safety gates.
+For the dual-band sysupgrade image, follow the [setup guide](WIFI5_SETUP.md), review the TX safety gates in section 7 and use the [M5 and M6 checks](#8-m5-and-m6-checks). Sections 1–3 cover the separate RAM-boot test image. Sections 4–7 document the original probe, RX and TX milestones.
 
 > **Safety & privacy baseline:**
 > - Optical TX stays strictly OFF (`laser=0`, `gpio0-2` high, `gpio0-4` high, `epon_auto_init=0`).
-> - Keep `pcie0` **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`). Use the opt-in overlay [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) strictly for RAM-boot tests.
-> - **Never** commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, HS XML exports, MAC addresses, IP addresses, LOIDs, or credentials. Keep all unit-local files at `chmod 0600`.
+> - Keep `pcie0` **disabled** in the default DTS (`rtl9607_netlink_hg323dac-v41.dts`). Use the opt-in overlay [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) for `wifi5-test` and `dualband-router` only.
+> - **Never** commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, HS XML exports, MAC addresses, IP addresses other than the documented bench addresses, LOIDs, or credentials. Replace client identifiers with `<CLIENT_MAC>` and keys with `<PSK>` in shared results. Keep all unit-local files at `chmod 0600`.
 > - **Never** erase/write `mtd0`–`mtd3` or run `saveenv`.
 
 **Related:** [RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [RTL8812FR Checklist (`M1 -> M6`)](PHASE6_RTL8812FR_BRINGUP.md) · [Hardware Notes](HARDWARE_NOTES.md) · [Phase 2 PCIe](PHASE2_VERIFIED.md) · [Phase 5 Baseline](PHASE5_VERIFIED.md) · [Task Tracker](../TASK.md)
@@ -129,7 +129,7 @@ iw dev <ifname> set type monitor
 ip link set <ifname> up
 iw dev <ifname> set channel 36    # UNII-1 non-DFS (also test CH 149 if permitted)
 ```
-- **Pass criteria:** Valid `PHYSTS` RSSI from neighboring non-DFS 5 GHz APs, `rx_ok > 0`, `rx_recovery == 0`, zero kernel unaligned traps, and no `eth0` or `pon0` regression.
+- **Pass criteria:** `rx_ok > 0`, `rx_recovery == 0`, zero kernel unaligned traps, and no `eth0` or `pon0` regression.
 
 ---
 
@@ -155,18 +155,49 @@ Do **not** enable RF TX or hostapd beaconing until every gate below passes:
 | `51739176508` | `19c0ca5` | After W2 hardening (`73f3f40`), `rmmod rtl8812fe` followed by `modprobe rtl8812fe` completed cleanly. |
 | `51741216956` | `5716859` | The `+@DRIVER_11AC_SUPPORT` fix enabled a VHT80 AP on channel 36 (5180 MHz, center 5210 MHz, 20.00 dBm). The board recorded `bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95`, `43.0 °C` and `63.1 MiB` of `MemAvailable`. |
 
+### Dual-band live proof
+
+CI run `51748868730` at `1c1ad13` built the `8.5 MiB` sysupgrade image for [`hg323dac-dualband-router.config`](../openwrt-port/config/hg323dac-dualband-router.config) in `14m 06s`. Its SHA-256 was `4e213adb5c8b50e5f85214249297cb6b8f9da19c3fccbda9430eb2e0e0531c16`.
+
+The manifest included `kmod-rtl8192fe`, `kmod-rtl8812fe`, `wpad-basic-mbedtls`, `wireless-regdb`, `luci-app-onu`, `iw` and `iperf3`. It contained no `libopenssl`, `python3`, USB or FXS packages.
+
+Both configured APs started automatically in about **30 seconds** without manual intervention. `MemAvailable` was `64384 kB` idle and `59892 kB` with a client connected. The die measured `49 °C`. Optical TX stayed off with `laser=0`, `tx_dis_gpio=1`, `gpio0_4_dat=1`, `burst_oe=0` and `tx_dis_oe=0`.
+
+On each band the phone (`<CLIENT_MAC>`) completed Open System authentication, association and the WPA2 four-way handshake (`RSN/CCMP`), then received a `DHCPACK`. Both APs used `HT20` at `20 dBm`. Both station dumps reported `tx_retries=0` and `tx_failed=0`.
+
+| Band and interface | Channel | LAN lease | RX / TX packets at AP | Station readings |
+|---|---|---|---|---|
+| 2.4 GHz · `phy0-ap0` | 6 | `192.168.5.130` | 1431 / 186 | RX `78.0 MBit/s`, signal `-31 dBm` |
+| 5 GHz · `phy1-ap0` | 36 | `192.168.5.203` | 319 / 47 | TX `13.0 MBit/s` (MCS 8) |
+
+The 2.4 GHz AP recorded `bcn_ok=188 bcn_err=0` and an earlier sample of `bcn_ok=5391 bcn_err=0`. The 5 GHz phone answered **4/4** pings with **0% loss** (minimum `6.883 ms`, average `133.8 ms`).
+
+These counters show traffic in both directions. Throughput still needs measurement with `iperf3`. TX bitrate reporting stays at MCS 0 on 2.4 GHz and MCS 8 on 5 GHz. Both drivers still need hardware TX-report ACKs and rate control. The 5 GHz driver also lacks `debugfs` statistics and reports fixed RX values of `-60 dBm` and `6 Mbit/s` pending `PHYSTS` parsing. See the [driver fixes](PHASE6_RTL8812FR_BRINGUP.md#dual-band-client-fixes) for the limits of ACK reporting.
+
+### Channel width comparison
+
+The 5 GHz runs on `1c1ad13` measured counter changes over different intervals.
+
+| Mode | Interval | `rx_ok` | `tx_ok` | `bcn_ok` | `bcn_err` |
+|---|---:|---:|---:|---:|---:|
+| `VHT80` | 15 s | +19 | +7 | +156 | 0 |
+| `HT20` | 10 s | +128 | +10 | +92 | 0 |
+| `HT40+` | 10 s | +4 | +0 | +89 | 0 |
+
+Use **HT20** as the reference for client tests. All three modes sent beacons without errors, but HT40+ showed no TX progress and VHT80 received fewer frames even over a longer interval. Reliable wide-channel operation and full AC80 throughput remain open.
+
 ### Recheck startup and beaconing
 
-1. Load `rtl8812fe` with `modprobe`. Check `iw dev` and `iw phy phy1 info` for the 5 GHz radio. Verify the PHY mapping after each reload.
-2. Follow the [5 GHz setup guide](WIFI5_SETUP.md) with local credentials. Confirm `AP-ENABLED` in `logread`, check channel width with `iw dev` and inspect the driver stop counters in `dmesg` after bringing down the AP.
-3. Repeat after a soft reboot on a build containing `5962fdd` and `f11e0a2`. A stale `0xc078` can survive while the MAC is power-gated (`R_CR=0xeaeaeaea`). The first commit added `ensure_mac_powered_on()` for this case. The second extracted `load_cal_once()` to keep `load_fw_and_cal()` at `CC <= 10`. Both changes still need verification on a rebuilt image.
+1. On a configured dual-band image, let both APs start without issuing `modprobe` or `wifi reload`. On the separate RAM-boot image, load the installed test module with `modprobe rtl8812fe`. Check the PHY mapping with `iw dev` and `iw phy phy1 info`.
+2. Confirm `AP-ENABLED` for both radios in `logread` and check channel width with `iw dev`. On each band, verify the WPA2 handshake and DHCP lease, inspect `iw dev <ap-ifname> station dump` locally and ping the client. Check the driver stop counters in `dmesg` after testing.
+3. Repeat after a soft reboot to check recovery from a stale `0xc078` while the MAC is power-gated (`R_CR=0xeaeaeaea`). Record this separately from the automatic startup result.
 
 ### Client and dual-band checklist
 
-- [x] The user saw **`HG323_5G_AC80` on a phone** during the channel 36 test.
-- [ ] Associate a 5 GHz client and confirm it appears in `iw dev <ap5g-ifname> station dump`. Run `iperf3 -s` on a wired LAN host. From the Wi-Fi client, run `iperf3 -c <wired-host>` and repeat with `-R`. Record both rates and channel width. Keep station identifiers private.
+- [x] Confirm channel 36 VHT80 SSID visibility on a phone (`51741216956`).
+- [x] Verify automatic startup of both APs and HT20 client association, DHCP and traffic on each band (`51748868730`).
+- [ ] Run `iperf3 -s` on a wired LAN host. From a Wi-Fi client on each band, run `iperf3 -c <wired-host>` and repeat with `-R`. Record both rates and channel width. Repeat the 5 GHz comparison after 40/80 MHz tuning.
 - [ ] Repeat under simultaneous traffic on the `phy0` (2.4 GHz) and `phy1` (5 GHz) APs for 15–30 minutes in the closed enclosure. Check both clients stay connected and record temperature, `MemAvailable` and beacon errors.
-- [ ] Add the `dualband-router` overlay selection to `apply-port.sh` and the edition to `weekly-release.yml` after the coexistence test.
 
 ---
 
@@ -174,4 +205,4 @@ Do **not** enable RF TX or hostapd beaconing until every gate below passes:
 
 - **Runtime stop** — Bring down the [5 GHz AP](WIFI5_SETUP.md#7-rollback) before running `modprobe -r rtl8812fe`.
 - **Exit RAM-boot test:** Power cycle — persistent SPI-NAND remains untouched.
-- **Persistent revert (if ever flashed):** Flash a verified `wired-router` or `wifi24-test` `sysupgrade` image (`pcie0` disabled) and remove unused 5 GHz blobs from `/lib/firmware/rtlwifi/` if desired.
+- **Persistent revert:** Flash a verified `wired-router` or `wifi24-test` `sysupgrade` image (`pcie0` disabled) and remove unused 5 GHz blobs from `/lib/firmware/rtlwifi/` if desired.

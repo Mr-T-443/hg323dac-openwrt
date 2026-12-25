@@ -2,9 +2,9 @@
 
 Setup guide for staging and enabling the 5 GHz `RTL8812FR` (`10ec:f812`, `pcie0`, `HAL 8812FE`) radio alongside the built-in 2.4 GHz `RTL8192FR` (`10ec:818c`, `pcie1`) radio on **Netlink / V-SOL `HG323DAC` HW V4.1** using [`hg323dac-dualband-router.config`](../openwrt-port/config/hg323dac-dualband-router.config).
 
-> **Live status** — A phone saw the channel 36 VHT80 AP on `phy1`. The `dualband-router` profile remains opt-in while 5 GHz association, throughput and coexistence with the 2.4 GHz AP on `phy0` await testing. The profile still needs the PCIe0 overlay in `apply-port.sh` and inclusion in `weekly-release.yml`.
+> **Live status** — Both configured APs started automatically in about 30 seconds on CI image `51748868730` (`1c1ad13`). A phone completed WPA2, received a DHCP lease and exchanged traffic on each band. **Start with HT20** on channels 6 and 36 to reproduce the [live test](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof). Wide-channel reliability and throughput remain under test.
 >
-> Optical laser TX stays off by default (`laser=0`, `gpio0-2` and `gpio0-4` high). Never commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, `r15-8192fe-cal.bin`, stock HS XML exports, MAC addresses, IP addresses, LOIDs, credentials, or Wi-Fi passphrases. HW V4.1 has **no physical USB connector** populated (USB drivers are intentionally omitted).
+> Optical laser TX stays off by default (`laser=0`, `gpio0-2` and `gpio0-4` high). Never commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, `r15-8192fe-cal.bin`, stock HS XML exports, MAC addresses, IP addresses other than the documented bench addresses, LOIDs, credentials, or Wi-Fi passphrases. HW V4.1 has **no physical USB connector** populated (USB drivers are intentionally omitted).
 
 **Related:** [2.4 GHz Wi-Fi Setup](WIFI24_SETUP.md) · [Installation & Recovery](INSTALLATION.md) · [Phase 6 RTL8812FR Bring-Up](PHASE6_RTL8812FR_BRINGUP.md) · [Phase 6 RTL8812FR Bench Runbook](PHASE6_RTL8812FR_TESTING.md) · [Phase 6 RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [Phase 5 Verification](PHASE5_VERIFIED.md) · [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) · [Hardware Notes](HARDWARE_NOTES.md) · [`tools/gen_8812fe_cal.py`](../tools/gen_8812fe_cal.py) · [`tools/gen_8812fe_cal_check.py`](../tools/gen_8812fe_cal_check.py) · [`tools/verify_rtl8812f_fw.py`](../tools/verify_rtl8812f_fw.py) · [`rtl9607_netlink_hg323dac-v41-wifi5-test.dts`](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts)
 
@@ -15,7 +15,8 @@ Setup guide for staging and enabling the 5 GHz `RTL8812FR` (`10ec:f812`, `pcie0`
 - **Base & hardened invariants:** Inherits [`hg323dac-wifi24-router.config`](../openwrt-port/config/hg323dac-wifi24-router.config) with zero `DEVMEM` (`CONFIG_DEVMEM`, `CONFIG_KERNEL_DEVMEM`, `CONFIG_BUSYBOX_CONFIG_DEVMEM` off), zero `CONFIG_KERNEL_DEBUG_INFO*`, zero OpenSSL, zero Python, zero legacy `fw3`, zero USB, zero VoIP/FXS, and zero `initramfs`.
 - **Retained router stack:** Lean LuCI + `luci-app-onu`, `firewall4` + `luci-app-firewall`, `sqm-scripts` + `kmod-sched-cake` + `luci-app-sqm`, dual-stack `https-dns-proxy` + `luci-app-https-dns-proxy`, non-NTS `chrony`, `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`), `ethtool`, `iperf3`, and C-only `i2c-tools`.
 - **Dual-band packages** — The profile adds `CONFIG_PACKAGE_kmod-rtl8812fe=y` to the 2.4 GHz stack. This includes `rtl8812fe.ko` in SquashFS with `AutoProbe`. The [driver package](#21-vht80-support-in-wpad-basic-mbedtls) selects 802.11ac support for `wpad-basic-mbedtls`.
-- **DTS staging** — `scripts/apply-port.sh` copies the driver package for both `=y` and `=m`, but only `hg323dac-wifi5-test.config` automatically gets the [PCIe0 overlay](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts). For a local dual-band test build, apply that overlay in the scratch OpenWrt tree only. Rename the base DTS to `rtl9607_netlink_hg323dac-v41-base.dts` and update the copied overlay’s `#include` to match. Keep PCIe0 disabled in the repository’s default DTS.
+- **DTS and CI** — Since `f9a4bcd`, `scripts/apply-port.sh` automatically stages the [PCIe0 overlay](../openwrt-port/target/linux/realtek/dts/rtl9607_netlink_hg323dac-v41-wifi5-test.dts) for both `hg323dac-wifi5-test.config` and `hg323dac-dualband-router.config`. Leave the default DTS unchanged and skip manual overlay copies. The [weekly release workflow](../.github/workflows/weekly-release.yml) includes `dualband-router`.
+- **Verified image** — CI `51748868730` built the `8.5 MiB` dual-band sysupgrade with `kmod-rtl8192fe`, `kmod-rtl8812fe`, `wpad-basic-mbedtls`, `wireless-regdb`, `luci-app-onu`, `iw` and `iperf3`. See the [manifest and SHA-256](PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof). Stage private firmware and unit calibration separately as described in sections 3–4.
 
 ---
 
@@ -33,7 +34,7 @@ The native `mac80211` driver ([`rtl8812fe_mac80211.c`](../openwrt-port/package/k
   - `HT`: `SUP_WIDTH_20_40`, `SGI_20`, `SGI_40`, 2SS MCS `0–15` (`rx_mask[0..1]=0xff`), A-MPDU `64K`, density `8`.
   - `VHT`: `MAX_MPDU_LENGTH_11454`, `SHORT_GI_80`, `RXLDPC`, **2SS MCS `0–9`** (`rx_mcs_map=tx_mcs_map=0xfffa`).
   - Interface limits: `max_interfaces=2` (`1` AP + `1` STA), `num_different_channels=1`.
-- **Bring-up progression:** Validate `VHT20` on channel `36` first, then `VHT40` (`36`/`40`), then `VHT80` (center `42`, or `155` in `UNII-3` where permitted). Always set a matching `country` code (`IN` or `ETSI`); because the vendor `TXPWR_LMT` table lacks an `IN` column, runtime TX power limits depend on `wireless-regdb`.
+- **Bring-up progression** — Verify `HT20` on channel 36 first. Treat `HT40+` (36/40) and `VHT80` (center 42) as experiments. Set the actual two-letter country code for your location. The vendor `TXPWR_LMT` table lacks an `IN` column, so runtime TX power limits depend on `wireless-regdb`.
 - **No `debugfs` entries yet:** Unlike `rtl8192fe`, `rtl8812fe_mac80211.c` does not currently export `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/*`; use `iw`, `hostapd`/`logread`, and `dmesg` counters (Section 6).
 
 ### 2.1 VHT80 support in wpad-basic-mbedtls
@@ -100,7 +101,7 @@ ls -la /lib/firmware/rtlwifi/rtl8192fufw.bin \
 
 Confirm which `radio` index maps to `2.4 GHz` vs `5 GHz` on the live board (`iw phy` and `uci show wireless`) before committing, because PCIe probe order assigns `phy0`/`phy1` (`radio0`/`radio1`). Keep the `option path` values generated by OpenWrt `wifi config`.
 
-**Both test SSIDs and passphrases below are placeholders.** Replace them locally and keep all keys, including temporary bench passphrases, out of git.
+**Replace each SSID and `<PSK>` locally.** Keep all keys, including temporary bench passphrases, out of git. Redact station addresses as `<CLIENT_MAC>` before sharing logs.
 
 ```text
 config wifi-device 'radio0'
@@ -118,15 +119,13 @@ config wifi-iface 'default_radio0'
 	option mode 'ap'
 	option ssid '<SSID-2G>'
 	option encryption 'psk2+ccmp'
-	option key '<strong-passphrase-2g>'
-	# Optional locally administered unicast MAC:
-	# option macaddr '<local-mac-2g>'
+	option key '<PSK>'
 
 config wifi-device 'radio1'
 	option type 'mac80211'
 	option band '5g'
 	option channel '36'
-	option htmode 'VHT20'
+	option htmode 'HT20'
 	option country 'IN'
 	option disabled '0'
 	# Keep the board-generated 'option path' or 'option phy' from 'uci show wireless'
@@ -137,38 +136,31 @@ config wifi-iface 'default_radio1'
 	option mode 'ap'
 	option ssid '<SSID-5G>'
 	option encryption 'psk2+ccmp'
-	option key '<strong-passphrase-5g>'
-	# Optional locally administered unicast MAC:
-	# option macaddr '<local-mac-5g>'
+	option key '<PSK>'
 ```
 
-Apply and verify `VHT20` first before stepping up channel width:
-
-```sh
-wifi reload
-
-# After VHT20 client association & throughput pass, step up to VHT40 then VHT80:
-uci set wireless.radio1.htmode='VHT40'
-uci commit wireless && wifi reload
-
-uci set wireless.radio1.htmode='VHT80'
-uci commit wireless && wifi reload
-```
+Apply the configuration once with `wifi reload`. For the automatic startup check, reboot with the settings saved and wait for both APs without reloading them manually. Leave both on `HT20` for the client checks below.
 
 ---
 
 ## 6. Verification (`iw phy phy1 info`, `hostapd`, Temperature, `MemAvailable`)
 
+### Dual-band HT20 result
+
+On `1c1ad13`, both APs ran at `20 dBm`. The phone completed authentication, association, the WPA2 four-way handshake (`RSN/CCMP`) and DHCP on each band. The APs counted 1431 RX / 186 TX packets on `phy0-ap0` (channel 6) and 319 RX / 47 TX on `phy1-ap0` (channel 36). The 5 GHz phone answered 4/4 pings with 0% loss.
+
+For a [width comparison](PHASE6_RTL8812FR_TESTING.md#channel-width-comparison), change only the 5 GHz `htmode` to `HT40+` or `VHT80` in separate trials. Verify the actual width with `iw dev`, repeat the join and traffic checks, then restore `HT20`. All three widths recorded zero beacon errors, but the wider modes showed less traffic.
+
 ### Live VHT80 result
 
-On the test image from CI `51741216956` (`5716859`), `hostapd` started a 5 GHz AP on `phy1`. **The user confirmed that `HG323_5G_AC80` was visible on a phone.**
+On the earlier test image from CI `51741216956` (`5716859`), `hostapd` started a 5 GHz AP on `phy1`. **The user confirmed that `HG323_5G_AC80` was visible on a phone.**
 
 ```text
 channel 36 / 5180 MHz, width: 80 MHz, center1: 5210 MHz, 20.00 dBm
 bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95
 ```
 
-The die temperature was `43.0 °C` with `63.1 MiB` of `MemAvailable`. This confirms beacon transmission and SSID visibility. Follow the [bench runbook](PHASE6_RTL8812FR_TESTING.md) to check association, measure throughput and test both APs under load.
+The die temperature was `43.0 °C` with `63.1 MiB` of `MemAvailable`. This confirms beacon transmission and SSID visibility. Use the [bench checklist](PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) for bidirectional throughput and simultaneous load tests.
 
 ### Checks on your board
 
@@ -177,11 +169,12 @@ The die temperature was `43.0 °C` with `63.1 MiB` of `MemAvailable`. This confi
 iw reg get
 iw phy phy1 info
 iw dev
+iw dev <ap2g-ifname> station dump
 iw dev <ap5g-ifname> station dump
 
 # 2. Driver probe, firmware/cal status & hostapd AP startup
 dmesg | grep -iE 'rtl8812|f812|rtl8192|818c|pcie' | tail -n 40
-logread | grep -iE 'hostapd|wpad|rtl8812fe' | tail -n 40
+logread | grep -iE 'hostapd|wpad|rtl8812fe|DHCPACK' | tail -n 40
 cat /proc/interrupts | grep -iE 'rtl8812|rtl8192|pcie|eth0'
 
 # 3. Die temperature (millidegrees C) & memory headroom
@@ -195,6 +188,7 @@ Expected checks:
 - `iw phy phy1 info` lists Band 2 (`5 GHz`) non-DFS channels (`36–48`, `149–165`), `HT20/HT40`, `VHT` (`short GI (80 MHz)`, `RX LDPC`, 2SS MCS `0–9`), `AP` and `managed` modes, and `max <= 2`.
 - `dmesg` shows `registered rtl8812fe 5GHz mac80211 radio` and `started 5GHz CH36 (cal=1 irq=<n>)` (no `fw bringup failed:` errors). When stopping the interface, `dmesg` prints `stopped (rx_ok=... rx_err=... tx_ok=... bcn_ok=... bcn_err=...)`.
 - `logread` confirms `hostapd` reaches `AP-ENABLED` on both radios with zero `unknown configuration item 'ieee80211ac'`, DFS/`no-IR`, or `cfg80211 -EINVAL` warnings.
+- Confirm the handshake, `DHCPACK` and increasing RX/TX counts on each band. The 5 GHz RSSI and RX rate are fixed at `-60 dBm` and `6 Mbit/s` until the driver parses `PHYSTS`. Use `iperf3` for throughput because TX rate control and hardware ACK reporting are still pending on both bands.
 
 ### Thermal & RAM Reference Baselines
 
@@ -205,7 +199,8 @@ Expected checks:
 | Both `pcie0` + `pcie1` on (no wireless drivers) | `57.0 °C` idle (`+10.0 °C`) | — | [Phase 2 PCIe Verification](PHASE2_VERIFIED.md) |
 | `RTL8812FR` M3 RX-only (`CH 36`, TX off) | `45.0 °C` | `64.2 MiB` | `d653cb1` live bench capture |
 | `RTL8812FR` VHT80 AP (channel 36) | `43.0 °C` | `63.1 MiB` | Live test on CI image `51741216956` |
-| Dual-radio active AP (`radio0` + `radio1`, closed enclosure) | *Pending M6 soak* (critical trip `105 °C`) | *Pending M6 soak* | Verify after 15–30 min load |
+| Both APs active (HT20) | `49 °C` | `64384 kB` idle, `59892 kB` connected | CI image `51748868730` |
+| Both APs under load, closed enclosure | Pending (critical trip `105 °C`) | Pending | Verify after 15–30 min load |
 
 ---
 

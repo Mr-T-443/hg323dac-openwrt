@@ -56,9 +56,9 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Run CI rebuild of baked `=y` `hg323dac-wifi24-test.config` & flash to `192.168.5.1`
   - CI run `51683298213` PASSED (`25m54s` total, `23m13s` compile, `8.5 MiB`, 7/7 SHA-256 OK, `dl` 4s / `feeds` 1s / `ccache` 3s restores)
   - Flashed via `sysupgrade -v` (`r15-8192fe-cal.bin` & `rtkbosa_k.bin` preserved); cold boot auto-loaded `rtl8192fe`/`phy0` at `13.93 s`, `gpio-2`/`gpio-4` hi, `gn25l95` `T2` OK, `45.0 °C`, `64.9 MiB` `MemAvailable`, `83.3 MiB` `/overlay` free
-- [x] Live phone/client connect test (`CH 6 HT20`, `HT40+` AP width verified; client throughput still optional)
+- [x] Live phone/client connect test (`CH 6 HT20`, `HT40+` AP width verified; throughput pending)
   - Baked `=y` `HT40+` (`noscan=1`): `channel 6 (2437 MHz), width: 40 MHz, center1: 2447 MHz, 20.00 dBm`, `45.0 °C`, `63.7 MiB` `MemAvailable`
-  - Minor cold-start note: first `up` right after boot logged `power_off TX drain timeout (0x05f8=0xeaeaeaea)` once, then second `up` initialized cleanly in `<1 s`
+  - Before the cold-start guard in `890c38a`, the first `up` after boot logged `power_off TX drain timeout (0x05f8=0xeaeaeaea)` once. The second `up` initialized cleanly in `<1 s`.
 - [x] Optional: promote baked 2.4 GHz Wi-Fi into a dedicated release profile (`hg323dac-wifi24-router.config` + `docs/WIFI24_SETUP.md`, zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`58eadbb`)
 
 ## Phase 6b — 5 GHz Wi-Fi (`RTL8812FR`, `10ec:f812`, `pcie0`, Option B)
@@ -77,12 +77,29 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] **M3 (offline RX parser)** — Pure V1 RXBD (`8 B`, `0x1fff` tag) + `24 B` RXDESC completion parser (`rtl8812fe_rx.h/.c`) + 50k ASan/UBSan fuzz tests (`f3d3d1c`)
 - [x] Operator bench runbook `docs/PHASE6_RTL8812FR_TESTING.md` + `README.md` status sync (`318f5cf`)
 - [x] **M2b-fwcheck (real stock `v3.6`)** — Caught & fixed `IMEM_BASE` `0x00000000 -> 0x00030000` (confirmed against BOTH stock `v3.6` `138,976 B` and `GP3000 v4.3` `138,840 B` headers); `verify_rtl8812f_fw.py --cross-check-c` now reports **PASS** on all 3 segments (`DMEM=0x00200000`, `IMEM=0x00030000`, `EMEM=0x00100000`, all `xor16=OK`); private `798 B` `F12C` cal generated (`mode=0600`, `142/142` entries ready)
-- [x] **M2b-dts-hook** — Wired opt-in `&pcie0` DTS overlay in `scripts/apply-port.sh` ONLY for `hg323dac-wifi5-test.config` (base DTS renamed in build tree to avoid self-include; zero effect on default/release configs)
+- [x] **M2b-dts-hook** — Wired opt-in `&pcie0` DTS overlay in `scripts/apply-port.sh` initially for `hg323dac-wifi5-test.config` (base DTS renamed in build tree to avoid self-include)
 - [x] **M2b CI compile & live probe** — CI `51688520661` PASSED (`8.5 MiB`, `pcie0` `10ec:f812` & `pcie1` `10ec:818c` both UP at `2.5 GT/s`); fixed missing `CPU_DMEM_CON (0x1080) BIT(16)|BIT(8)` (`WL_PLATFORM_RST | DDMA_EN`, previously `ddma=0xeaeaeaea`); **LIVE `probe_fw=1` PASSED in `33 ms`**: `SYS_CFG1=0x0c492d38` (`chip_ver=2`, `cut_mask=0x08` `CUT_C`), **`mcufw=0xc078`**, `ddma=0x21000068`, stock `v3.6` `DMEM=11496 IMEM=28992 EMEM=98400`, `45.0 °C`, `62.3 MiB` `MemAvailable`
 - [x] **M3 (live RX-only)** — **PROVEN ON LIVE `10ec:f812` (`IRQ 31`, TX off)**: promoted GPLv2 `RFE=0` `rtl8812fe_tables.h`; fixed `phydm_bb_reset_8812f()` (`0x0000 BIT(16)` when `0x1d08 BIT(0)==0`); clean masked-IRQ 5 s capture on **CH 36 (`5180 MHz`, `20 MHz`, non-DFS)**: **`irq=166 ok=166 bcn=49 ctrl=103 data=14 crc_bad=0 parse_err=0`** (exact 1:1 IRQ/packet, zero storm!), **`45.0 °C`** flat (`T0..T15`), **`64.2 MiB` `MemAvailable`**
 - [x] **M4a–z (live `F12C` cal + REAL AIR `BEQ`/`MGQ`/`BCNQ` TXDMA+PTCL+SCH proven)** — `798 B` `F12C` cal validated (`pwr_ok=1`, `xcap_ok=1`), `halmac_init_8812f` `AUTO_LLT` (`0x0230/34/38/3c/40`, `0x07b0`, `BCN_VALID` `0x0204: 0x07b0->0x87b0`); **found & fixed all 3 root causes of `TXBCN0ERR` / `0x04e2=0x0020` / `0x05f8=0x0100`:** (1) `R_TXDMA_PQ_MAP (0x010c)` = `0x0000c5a1` (8812F 2-bit shifts, was 8192F 3-bit shifts), (2) `R_BCNQ1_BDNY_V1` = `0x0456` (was `0x0457`), (3) **`ODM_POST_SETTING` (`0x1c3c |= 0x03` enabling OFDM+CCK BB blocks, 3-wire `0x180c/410c`, 2T2R `0x0820=0x33`, `0x1e2c=0x0404`, `0x1002 |= 0x03`)**; live proof with `0x0103=0x00` (normal air mode): `M4W_BEQ_1c3c: idx=00010001 h0=00000010 210=0 4e2=0 5f8=0 lq=0040/0040`, `M4Z_MGQ: idx=00010001 h0=00000040 210=0 4e2=0 5f8=0 exq=0010/0010`, `M4W_BCN_1c3c: 210=0 4e2=0 5f8=0 emp=0fff` (`45.0 °C` flat)
 - [x] **M5 (`mac80211` `phy1` 5 GHz 20/40/80 MHz)** — `4674275` (`51735513063`) registered `phy1` on cold boot (`cal=1`, `irq=31`, `rx_ok=21 rx_err=0 tx_ok=2`, `45.0 °C`); W2-hardened `73f3f40` (`51739176508`) + permanent `+@DRIVER_11AC_SUPPORT` (`5716859`, `51741216956`) enabled `CONFIG_DRIVER_11AC_SUPPORT=y` with `wpad-basic-mbedtls=y` (zero `libopenssl`)
-- [x] **M6 (`VHT80` CH 36 AP + `bcn_ok=47 bcn_err=0`)** — Live `hostapd` **`HG323_5G_AC80`** (`channel 36 / 5180 MHz, width: 80 MHz, center1: 5210 MHz, 20.00 dBm`): **`bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95`**, **`43.0 °C`**, **`63.1 MiB` `MemAvailable`**; fixed stale-`0xc078`/power-gated `R_CR=0xeaeaeaea` cold-start via `ensure_mac_powered_on()` (awaiting final phone connect/throughput check & CI rebuild)
+- [x] **M6 (`VHT80` CH 36 AP + `bcn_ok=47 bcn_err=0`)** — Live `hostapd` **`HG323_5G_AC80`** (`channel 36 / 5180 MHz, width: 80 MHz, center1: 5210 MHz, 20.00 dBm`): **`bcn_ok=47 bcn_err=0 tx_ok=1 rx_err=0 irq=95`**, **`43.0 °C`**, **`63.1 MiB` `MemAvailable`**; fixed stale-`0xc078`/power-gated `R_CR=0xeaeaeaea` cold-start via `ensure_mac_powered_on()`
+
+### Round W1–W4 and dual-band verification
+
+- [x] Stage the PCIe0 DTS overlay for `hg323dac-dualband-router.config` and include `dualband-router` in weekly release CI (`f9a4bcd`).
+- [x] Guard `rtl8192fe` cold starts against power-gated `0xeaea`/`0xeaeaeaea` reads (`890c38a`).
+- [x] Add the offline DXS TLV validator and SPI bus-wedge guard in `tools/dxs_tlv_check.{h,c}` (`d888526`). Live FXS work remains in Phase 8.
+- [x] Verify [dual-band automatic startup and client traffic](docs/PHASE6_RTL8812FR_TESTING.md#dual-band-live-proof) on `1c1ad13` (CI `51748868730`, `14m 06s`, `8.5 MiB` sysupgrade).
+  - [Driver fixes](docs/PHASE6_RTL8812FR_BRINGUP.md#dual-band-client-fixes) corrected the 5 GHz TXBD stride and primary RX channel and enabled the 2.4 GHz management ACK workaround.
+  - Both APs started without intervention in about 30 s at `49 °C` with `laser=0`. `MemAvailable` was `64384 kB` idle and `59892 kB` connected.
+  - A phone completed WPA2 and DHCP on both HT20 APs. Channel 6 recorded 1431 RX / 186 TX packets and channel 36 recorded 319 RX / 47 TX with 4/4 ping replies.
+
+### Remaining Wi-Fi work
+
+- [ ] Tune `rtl8812fe` BB/RF `set_ch_bw()` and RX/TX `DATA_BW`/`DATA_SC` at 40/80 MHz (`HT40+` / `VHT80`) until VHT80 matches [HT20 reliability](docs/PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) and reaches full AC80 speed.
+- [ ] Add `rtl8812fe` `debugfs` stats and parse `PHYSTS` for RSSI and RX rate (currently fixed at `-60 dBm` / `6 Mbit/s`).
+- [ ] Implement hardware TX-report ACKs and rate control on `rtl8192fe` and `rtl8812fe`. Reported `tx_bitrate` stays at MCS 0 / MCS 8 respectively. The 2.4 GHz driver defaults to `bench_mgmt_ack_on_reclaim=true`.
+- [ ] Measure bidirectional `iperf3` throughput on both bands and [test both APs under simultaneous load](docs/PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) for 15–30 minutes.
 
 ## Phase 7 — Release Editions & CI Build Speed
 - [x] `hg323dac-wired-router.config` + `hg323dac-minimal-onu.config` (zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`a1de69e`)

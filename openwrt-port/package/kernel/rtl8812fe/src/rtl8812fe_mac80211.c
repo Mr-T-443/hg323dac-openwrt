@@ -243,6 +243,7 @@ struct r8812f_priv {
 	bool master_set;
 	u8 mac_addr[ETH_ALEN];
 	u8 cur_ch;
+	u8 cur_pri_ch;
 	enum nl80211_chan_width cur_bw;
 	u8 cur_pri;
 	u32 himr0;
@@ -748,7 +749,7 @@ static void program_rings_hw(struct r8812f_priv *p)
 		p->txq[q].hw_idx = 0;
 		iowrite32((u32)p->txq[q].bd_dma, p->mmio + txq_desa[q]);
 		iowrite32(0U, p->mmio + txq_desa[q] + 4U);
-		iowrite16(R8812F_TX_RING_SZ, p->mmio + txq_num[q]);
+		iowrite16((u16)(R8812F_TX_RING_SZ | BIT(12)), p->mmio + txq_num[q]);
 		iowrite16(0U, p->mmio + txq_idx[q]);
 	}
 	p->rx.host_idx = 0;
@@ -882,7 +883,9 @@ static void deliver_rx_frame(struct r8812f_priv *p, const struct sk_buff *skb,
 	if (!nskb)
 		return;
 	rxs = IEEE80211_SKB_RXCB(nskb);
-	ch = READ_ONCE(p->cur_ch);
+	ch = READ_ONCE(p->cur_pri_ch);
+	if (!ch)
+		ch = READ_ONCE(p->cur_ch);
 	skb_put_data(nskb, skb->data + comp->offset, comp->length);
 	rxs->band = NL80211_BAND_5GHZ;
 	rxs->freq = ieee80211_channel_to_frequency(ch ? ch : 36U, NL80211_BAND_5GHZ);
@@ -1072,10 +1075,14 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	rtl8812fe_put32(desc->dw[1], (u32)qsel << 8);
 	rtl8812fe_put32(desc->dw[3], BIT(8) | BIT(10));
 	rtl8812fe_put32(desc->dw[4], hw_rate);
+	rtl8812fe_put32(desc->dw[9],
+			(u32)((le16_to_cpu(hdr->seq_ctrl) >> 4) & 0xfffU) << 12);
 	ring->bd[idx] = bd;
 	ring->skb[idx] = skb;
 	ring->skb_dma[idx] = dma;
-	dma_wmb();
+	wmb();
+	(void)READ_ONCE(desc->dw[0][0]);
+	(void)READ_ONCE(ring->bd[idx].slot[0].control[0]);
 	ring->host_idx = next_idx;
 	iowrite16(next_idx, p->mmio + ring->reg_idx);
 	spin_unlock_irqrestore(&ring->lock, flags);
@@ -1325,6 +1332,8 @@ static int r8812f_start(struct ieee80211_hw *hw)
 	program_rings_hw(p);
 	write_mac_addr(p, R_MACID, p->mac_addr);
 	ch = p->cur_ch ? p->cur_ch : 36U;
+	if (!p->cur_pri_ch)
+		p->cur_pri_ch = ch;
 	set_ch_bw(p, ch, p->cur_ch ? p->cur_pri : 0U,
 		  p->cur_ch ? p->cur_bw : NL80211_CHAN_WIDTH_20);
 
@@ -1511,8 +1520,10 @@ static int r8812f_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 	(void)radio_idx;
 	mutex_lock(&p->conf_lock);
 	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) && READ_ONCE(p->started) && cd->chan) {
+		u8 pch = (u8)ieee80211_frequency_to_channel(cd->chan->center_freq);
 		u8 cch = (u8)ieee80211_frequency_to_channel(cd->center_freq1);
 
+		WRITE_ONCE(p->cur_pri_ch, pch);
 		set_ch_bw(p, cch, pri_idx_from_chandef(cd), cd->width);
 	}
 	mutex_unlock(&p->conf_lock);

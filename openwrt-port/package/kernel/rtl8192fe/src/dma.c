@@ -14,11 +14,12 @@ module_param(dis_data_fb, bool, 0644);
 MODULE_PARM_DESC(dis_data_fb, "Disable HW TX data-rate fallback (force exact rate)");
 
 /*
- * Bench A/B only: DMA completion does not prove an air ACK. Limit this
- * workaround to successful Open System auth and association responses;
- * never claim success on data, control-port, action, or rejected frames.
+ * TODO(WIFI): DMA completion does not prove an air ACK; keep this enabled for
+ * successful Open System auth and association responses until hardware TX
+ * report ACK feedback is wired. Never claim success on data, control-port,
+ * action, or rejected frames.
  */
-static bool bench_mgmt_ack_on_reclaim;
+static bool bench_mgmt_ack_on_reclaim = true;
 module_param(bench_mgmt_ack_on_reclaim, bool, 0644);
 MODULE_PARM_DESC(bench_mgmt_ack_on_reclaim,
 		 "Bench only: assume ACK for successful AP join responses on DMA reclaim");

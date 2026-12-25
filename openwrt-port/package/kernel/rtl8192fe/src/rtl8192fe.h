@@ -229,9 +229,13 @@ struct rtl92fe_priv {
 	u64 cam_err_cnt;
 	struct delayed_work therm_work;
 	bool ther_triggered;
+	bool ther_valid;
 	u8 ther_avg[4];
 	u8 ther_avg_idx;
+	u8 ther_last_raw;
 	u8 ther_cur;
+	s16 ther_delta;
+	unsigned long ther_last_jiffies;
 	s8 ther_ofs_cck[2];
 	s8 ther_ofs_ofdm[2];
 	struct dentry *dbgfs_dir;

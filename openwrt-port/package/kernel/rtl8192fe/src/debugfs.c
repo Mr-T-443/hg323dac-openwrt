@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Debugfs telemetry for RTL8192FE runtime counters, DMA state, IQK, and TXAGC. */
 #include <linux/debugfs.h>
+#include <linux/jiffies.h>
 #include <linux/seq_file.h>
 
 #include "rtl8192fe.h"
@@ -171,6 +172,22 @@ static void rtl92fe_dbg_stats_live(struct seq_file *s, struct rtl92fe_priv *priv
 		   rtl_r32(priv, 0x0424));
 }
 
+static void rtl92fe_dbg_print_therm(struct seq_file *s,
+				    const struct rtl92fe_priv *priv)
+{
+	unsigned int age_ms = priv->ther_valid ?
+		jiffies_to_msecs(jiffies - priv->ther_last_jiffies) : 0U;
+
+	seq_printf(s,
+		   "therm: units=raw_meter valid=%u raw=%u avg=%u base=%u delta=%d age_ms=%u cck_ofs=%d,%d ofdm_ofs=%d,%d\n",
+		   priv->ther_valid ? 1U : 0U,
+		   priv->ther_last_raw, priv->ther_cur,
+		   priv->cal_loaded ? priv->cal.ther : 0U,
+		   (int)priv->ther_delta, age_ms,
+		   (int)priv->ther_ofs_cck[0], (int)priv->ther_ofs_cck[1],
+		   (int)priv->ther_ofs_ofdm[0], (int)priv->ther_ofs_ofdm[1]);
+}
+
 static int rtl92fe_dbg_stats_show(struct seq_file *s, void *unused)
 {
 	struct rtl92fe_priv *priv = s->private;
@@ -179,6 +196,7 @@ static int rtl92fe_dbg_stats_show(struct seq_file *s, void *unused)
 	mutex_lock(&priv->conf_mutex);
 	rtl92fe_dbg_stats_state(s, priv);
 	rtl92fe_dbg_stats_counters(s, priv);
+	rtl92fe_dbg_print_therm(s, priv);
 
 	live = priv->hw_started && rtl92fe_io_active(priv) &&
 	       rtl_r16(priv, REG_SYS_FUNC_EN) != 0xffffu;
@@ -188,6 +206,19 @@ static int rtl92fe_dbg_stats_show(struct seq_file *s, void *unused)
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(rtl92fe_dbg_stats);
+
+static int rtl92fe_dbg_thermal_show(struct seq_file *s, void *unused)
+{
+	struct rtl92fe_priv *priv = s->private;
+
+	(void)unused;
+	mutex_lock(&priv->conf_mutex);
+	seq_puts(s, "# RF 0x42 thermal meter: raw uncalibrated meter units (not degC)\n");
+	rtl92fe_dbg_print_therm(s, priv);
+	mutex_unlock(&priv->conf_mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(rtl92fe_dbg_thermal);
 
 static int rtl92fe_dbg_cal_show(struct seq_file *s, void *unused)
 {
@@ -294,6 +325,8 @@ void rtl92fe_debugfs_init(struct rtl92fe_priv *priv)
 			    &rtl92fe_dbg_cal_fops);
 	debugfs_create_file("sta_info", 0444, priv->dbgfs_dir, priv,
 			    &rtl92fe_dbg_sta_info_fops);
+	debugfs_create_file("thermal", 0444, priv->dbgfs_dir, priv,
+			    &rtl92fe_dbg_thermal_fops);
 }
 
 void rtl92fe_debugfs_exit(struct rtl92fe_priv *priv)

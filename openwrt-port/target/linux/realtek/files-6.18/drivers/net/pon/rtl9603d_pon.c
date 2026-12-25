@@ -2683,11 +2683,15 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 		return err_us ?: err_ds;
 	}
 
-	/* Track OAM (flow 8), data (0..7), and data0 (0) in counter groups 0..2. */
+	/* Track OAM (flow 8), data (0..7), data0 (0), and SIDs 9..127 in groups 0..3. */
 	writel(BIT(rtl9603d_epon_oam_flow(0)),
 	       p->pbo + RTL9603D_PBO_US_CNT_MASK(0));
 	writel(0xffU, p->pbo + RTL9603D_PBO_US_CNT_MASK(1));
 	writel(BIT(0), p->pbo + RTL9603D_PBO_US_CNT_MASK(2));
+	writel(0xfffffe00U, p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 0);
+	writel(0xffffffffU, p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 4);
+	writel(0xffffffffU, p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 8);
+	writel(0xffffffffU, p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 12);
 
 	p->pbo_ready = true;
 	rtl9603d_pbo_us_sched_reset(p);
@@ -2846,6 +2850,20 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 4),
 			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 8),
 			   readl(p->pbo + RTL9603D_PBO_US_TX_EMPTY_EOB));
+		seq_printf(s, "pbo_g3: good=%u bad=%u tx=%u rx=%u mask=0x%08x 0x%08x 0x%08x 0x%08x\n",
+			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT + 12),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_BAD_CNT + 12),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT + 12),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 12),
+			   readl(p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 12));
+		seq_printf(s, "pbo_sv: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+			   readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_SIDVALID + 12));
 		seq_printf(s, "pbo_nic: ok=0x%08x err=0x%08x miss=0x%08x dsc=0x%08x runout=0x%08x io0=0x%08x io1=0x%08x\n",
 			   readl(p->pbo + RTL9603D_PBO_US_PKT_OK_CNT),
 			   readl(p->pbo + RTL9603D_PBO_US_PKT_ERR_CNT),
@@ -2946,6 +2964,202 @@ static const struct file_operations rtl9603d_oam_tx_cfg_fops = {
 	.open = simple_open,
 	.read = rtl9603d_oam_tx_cfg_read,
 	.write = rtl9603d_oam_tx_cfg_write,
+	.llseek = default_llseek,
+};
+
+static void rtl9603d_pbo_rmw(struct rtl9603d_pon *p, u32 off, u32 mask, u32 val)
+{
+	u32 v = readl(p->pbo + off);
+
+	writel((v & ~mask) | (val & mask), p->pbo + off);
+}
+
+static int rtl9603d_parse_u32_hex4(char *s, u32 out[4])
+{
+	char *tok;
+	int i = 0;
+
+	while ((tok = strsep(&s, " \t")) != NULL) {
+		if (!*tok)
+			continue;
+		if (i >= 4 || kstrtou32(tok, 16, &out[i]))
+			return -EINVAL;
+		i++;
+	}
+	return i == 4 ? 0 : -EINVAL;
+}
+
+static ssize_t rtl9603d_cnt_mask3_write(struct file *file,
+					const char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	struct rtl9603d_pon *p = file->private_data;
+	char buf[64];
+	u32 m[4];
+	int err;
+
+	(void)ppos;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+
+	err = rtl9603d_parse_u32_hex4(strim(buf), m);
+	if (err)
+		return err;
+
+	mutex_lock(&p->lock);
+	if (!p->pbo_ready || !p->pbo) {
+		mutex_unlock(&p->lock);
+		return -ENODEV;
+	}
+	writel(m[0], p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 0);
+	writel(m[1], p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 4);
+	writel(m[2], p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 8);
+	writel(m[3], p->pbo + RTL9603D_PBO_US_CNT_MASK(3) + 12);
+	mutex_unlock(&p->lock);
+	dev_info(p->dev, "cnt_mask3 updated: 0x%08x 0x%08x 0x%08x 0x%08x\n",
+		 m[0], m[1], m[2], m[3]);
+	return (ssize_t)count;
+}
+
+static const struct file_operations rtl9603d_cnt_mask3_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = rtl9603d_cnt_mask3_write,
+	.llseek = default_llseek,
+};
+
+static int rtl9603d_pbo_diag_aer(struct rtl9603d_pon *p, bool enable)
+{
+	if (!p->pbo_ready || !p->pbo)
+		return -ENODEV;
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_RX_CFG, RTL9603D_PBO_RX_AER,
+			 enable ? RTL9603D_PBO_RX_AER : 0);
+	dev_info(p->dev, "pbo_diag aer=%u rx_cfg_us=0x%08x\n",
+		 enable, readl(p->pbo + RTL9603D_PBO_US_RX_CFG));
+	return 0;
+}
+
+static int rtl9603d_pbo_diag_sdk(struct rtl9603d_pon *p)
+{
+	u32 us_stat, ds_stat;
+	int err_us, err_ds;
+
+	if (!p->pbo_ready || !p->pbo)
+		return -ENODEV;
+
+	/* Mirror dal_rtl9607c_pbo_init ordering while preserving DRAM/mode bits. */
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
+
+	writel(RTL9603D_PBO_USFIFO_SDK_VAL, p->pbo + RTL9603D_PBO_US_FIFO_CFG);
+
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
+			 RTL9603D_PBO_CTL_PBUF_EN);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
+			 RTL9603D_PBO_CTL_PBUF_EN);
+
+	err_us = readl_poll_timeout(p->pbo + RTL9603D_PBO_US_STAT, us_stat,
+				    us_stat & RTL9603D_PBO_STAT_INIT_DONE,
+				    50, 50000);
+	err_ds = readl_poll_timeout(p->pbo + RTL9603D_PBO_DS_STAT, ds_stat,
+				    ds_stat & RTL9603D_PBO_STAT_INIT_DONE,
+				    50, 50000);
+	if (err_us || err_ds) {
+		dev_warn(p->dev, "pbo_diag sdk timeout: us=0x%08x ds=0x%08x\n",
+			 us_stat, ds_stat);
+		rtl9603d_tx_safety_cutoff(p, "pbo_init_timeout");
+		return err_us ?: err_ds;
+	}
+
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_MAC_CFG,
+			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_MAC_CFG,
+			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
+	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_US_TX_CFG);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_RX_CFG,
+			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
+	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_DS_TX_CFG);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_RX_CFG,
+			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
+
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK,
+			 RTL9603D_PBO_IO_GMII_EN_MASK);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK,
+			 RTL9603D_PBO_IO_GMII_EN_MASK);
+	dev_info(p->dev, "pbo_diag sdk applied (laser stays %u)\n", p->laser_on);
+	return 0;
+}
+
+static int rtl9603d_pbo_diag_vlan(struct rtl9603d_pon *p, char *args)
+{
+	char *tok;
+	unsigned int v[2];
+	int i = 0;
+
+	while ((tok = strsep(&args, " \t")) != NULL) {
+		if (!*tok)
+			continue;
+		if (i >= 2 || kstrtouint(tok, 10, &v[i]))
+			return -EINVAL;
+		i++;
+	}
+	if (i != 2 || v[0] > 3U || v[1] > 1U)
+		return -EINVAL;
+
+	regmap_update_bits(p->switch_regmap,
+			   RTL9603D_SW_VLAN_EGR_TAG(RTL9603D_PORT_PON),
+			   RTL9603D_SW_VLAN_EGR_TAG_MASK, v[0]);
+	regmap_update_bits(p->switch_regmap, RTL9603D_SW_VLAN_CTRL,
+			   RTL9603D_SW_VLAN_CTRL_FILTER,
+			   v[1] ? RTL9603D_SW_VLAN_CTRL_FILTER : 0);
+	dev_info(p->dev, "pbo_diag vlan egr5=%u vfilt=%u\n", v[0], v[1]);
+	return 0;
+}
+
+static ssize_t rtl9603d_pbo_diag_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct rtl9603d_pon *p = file->private_data;
+	char buf[32], *s;
+	int err;
+
+	(void)ppos;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	s = strim(buf);
+
+	mutex_lock(&p->lock);
+	if (!strcmp(s, "aer1"))
+		err = rtl9603d_pbo_diag_aer(p, true);
+	else if (!strcmp(s, "aer0"))
+		err = rtl9603d_pbo_diag_aer(p, false);
+	else if (!strcmp(s, "sdk"))
+		err = rtl9603d_pbo_diag_sdk(p);
+	else if (!strncmp(s, "vlan ", 5))
+		err = rtl9603d_pbo_diag_vlan(p, s + 5);
+	else
+		err = -EINVAL;
+	mutex_unlock(&p->lock);
+	return err ? err : (ssize_t)count;
+}
+
+static const struct file_operations rtl9603d_pbo_diag_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = rtl9603d_pbo_diag_write,
 	.llseek = default_llseek,
 };
 
@@ -3205,6 +3419,10 @@ static int rtl9603d_pon_probe(struct platform_device *pdev)
 					    &rtl9603d_oam_dump_fops);
 			debugfs_create_file("oam_tx_cfg", 0600, p->dbg_dir, p,
 					    &rtl9603d_oam_tx_cfg_fops);
+			debugfs_create_file("cnt_mask3", 0200, p->dbg_dir, p,
+					    &rtl9603d_cnt_mask3_fops);
+			debugfs_create_file("pbo_diag", 0200, p->dbg_dir, p,
+					    &rtl9603d_pbo_diag_fops);
 		}
 	}
 

@@ -25,6 +25,22 @@ struct rtl8812fe_dbg_snapshot {
 	u8 msr;
 	u32 cr;
 	u32 hisr0;
+	u8 data_sc;
+	u32 trxptcl_ctl;
+	u32 cck_check;
+	u32 reg_09b0;
+	u32 reg_1a00;
+	u32 rf18_a;
+	u32 rf18_b;
+	u32 last_bcn_dw4;
+	u32 last_bcn_dw5;
+	u32 last_mgmt_dw4;
+	u32 last_mgmt_dw5;
+	u32 last_data_dw4;
+	u32 last_data_dw5;
+	s8 last_rx_rssi;
+	u8 last_rx_rate;
+	u8 last_rx_bw;
 };
 
 struct rtl8812fe_debugfs {

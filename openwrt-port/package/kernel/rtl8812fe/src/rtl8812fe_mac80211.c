@@ -1040,7 +1040,7 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 					       skb->len, DMA_TO_DEVICE,
 					       DMA_ATTR_SKIP_CPU_SYNC);
 			fill_tx_status_rate(skb, IEEE80211_SKB_CB(skb));
-			ieee80211_tx_status(p->hw, skb);
+			ieee80211_tx_status_ni(p->hw, skb);
 			p->tx_ok_cnt++;
 		}
 		if (count < R8812F_TX_RECLAIM_BATCH)

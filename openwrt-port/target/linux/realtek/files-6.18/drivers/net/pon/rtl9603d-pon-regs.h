@@ -112,11 +112,21 @@
 #define RTL9603D_SW_VLAN_AFT			0x013000
 #define RTL9603D_SW_VLAN_ING			0x013004
 #define RTL9603D_SW_VLAN_CTRL			0x013008
+#define RTL9603D_SW_VLAN_CTRL_FILTER		BIT(0)
 #define RTL9603D_SW_VLAN_PB_VID(p)		(0x01300cU + 4U * ((p) / 2U))
 #define RTL9603D_SW_SVLAN_CTRL			0x01403c
-#define RTL9603D_SW_P_TX_ERR_CNT(p)		(0x020000U + 4U * (p))
+#define RTL9603D_SW_CF_CFG			0x016004	/* CF_TRAP_PRI[3:1], CF_US_PERMIT[0] */
+#define RTL9603D_SW_CF_EN			0x016048	/* 1b/port, ports 0..10 */
+/*
+ * RTL9607C PER_PORT_MAC bank (0x20000..0x203ff): packed per-port register
+ * block with 0x100 inter-port stride (verified from stock chip 0x96070001
+ * pChip_driver->pMac_info at 0x81b6c620: start=0x20000 end=0x203ff stride=0x100;
+ * reglist-rtl9607c.csv:276-278,956,1555). Port 5 is 0x020500, not 0x020014.
+ */
+#define RTL9603D_SW_P_TX_ERR_CNT(p)		(0x020000U + 0x100U * (p))
 #define RTL9603D_SW_CFG_MAC_MISC		0x0230fc
 #define RTL9603D_SW_VLAN_EGR_TAG(p)		(0x02a000U + 4U * (p))
+#define RTL9603D_SW_VLAN_EGR_TAG_MASK		GENMASK(1, 0)
 
 /* STAT_PORT_OAM_MIB (verified stock rtk_reg_t 0x032c00, 64b, ports 0..6) */
 #define RTL9603D_STAT_PORT_OAM_MIB(p)		(0x032c00U + 8U * (p))
@@ -365,6 +375,9 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_TX_PREAMBLE_MASK		GENMASK(2, 1)
 #define RTL9603D_PBO_TX_PREAMBLE_VAL		(1U << 1)
 #define RTL9603D_PBO_TX_PADDING			BIT(0)
+#define RTL9603D_PBO_TX_CFG_SDK_VAL		(RTL9603D_PBO_TX_IFG_VAL | \
+						 RTL9603D_PBO_TX_PREAMBLE_VAL | \
+						 RTL9603D_PBO_TX_PADDING)
 #define RTL9603D_PBO_RX_AER			BIT(5)
 #define RTL9603D_PBO_CFG_E_EN_RFF_AFULL		BIT(26)
 #define RTL9603D_PBO_CFG_EN_TX_STOP		BIT(17)
@@ -372,7 +385,14 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_CFG_SDK_BITS		(RTL9603D_PBO_CFG_E_EN_RFF_AFULL | \
 						 RTL9603D_PBO_CFG_EN_TX_STOP | \
 						 RTL9603D_PBO_CFG_EN_TXE_EXTRA)
-#define RTL9603D_PBO_US_DMA_CTRL		0x3434
+#define RTL9603D_PBO_IO_GMII_RX_EN		BIT(5)
+#define RTL9603D_PBO_IO_GMII_TX_EN		BIT(4)
+#define RTL9603D_PBO_IO_GMII_EN_MASK		(RTL9603D_PBO_IO_GMII_RX_EN | \
+						 RTL9603D_PBO_IO_GMII_TX_EN)
+#define RTL9603D_PBO_US_PROBE_SEL		0x3400	/* PROBE_SELECT_US (0xF05400) */
+#define RTL9603D_PBO_PROBE_DBG_FUNC_B6		BIT(6)	/* R_DBG_FUNC_SEL[7:5] |= (1 << 1) */
+#define RTL9603D_PBO_US_DMA_CTRL		0x3434	/* IO_CMD_0_US (0xF05434) */
+#define RTL9603D_PBO_IO_CMD_0_US_SDK_VAL	0x90081070U	/* TX_FIFO_THR=1 (dal_rtl9607c_pbo.c) */
 #define RTL9603D_PBO_US_DMA_PAGE_CFG		0x3438
 
 #define RTL9603D_PBO_DS_RX_DROP_CNT		0x805c	/* RX_DROP_CNT_DS */
@@ -387,6 +407,7 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_DS_TX_CFG			0xa040	/* TX_CFG_DS */
 #define RTL9603D_PBO_DS_RX_CFG			0xa044	/* RX_CFG_DS */
 #define RTL9603D_PBO_DS_MAC_CFG			0xa04c	/* CFG_DS */
+#define RTL9603D_PBO_DS_PROBE_SEL		0xb400	/* PROBE_SELECT_DS (0xF0D400) */
 #define RTL9603D_PBO_DS_DMA_CTRL		0xb434
 #define RTL9603D_PBO_DS_DMA_PAGE_CFG		0xb438
 

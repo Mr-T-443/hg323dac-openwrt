@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Host-side validator test & static-analysis gates for tools/dxs_tlv_check.{h,c}.
+
+CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Wformat=2 \
+	  -Wframe-larger-than=256 -fsanitize=address,undefined
+FFLAGS := -std=c11 -ffreestanding -fno-builtin -O2 -Wall -Wextra -Werror \
+	  -Wformat=2 -Wframe-larger-than=256
+SRCS   := dxs_tlv_check.c test_dxs_tlv_check.c
+HDR    := dxs_tlv_check.h
+
+.PHONY: all test gates freestanding clean
+
+all: test
+
+test: $(SRCS) $(HDR)
+	gcc $(CFLAGS) $(SRCS) -o /tmp/test_dxs_tlv_gcc
+	clang $(CFLAGS) $(SRCS) -o /tmp/test_dxs_tlv_clang
+	/tmp/test_dxs_tlv_gcc
+	/tmp/test_dxs_tlv_clang
+
+freestanding: dxs_tlv_check.c $(HDR)
+	gcc $(FFLAGS) -c dxs_tlv_check.c -o /tmp/dxs_tlv_check_gcc.o
+	clang $(FFLAGS) -c dxs_tlv_check.c -o /tmp/dxs_tlv_check_clang.o
+
+gates: test freestanding
+	lizard -C 10 -w $(HDR) $(SRCS)
+	cppcheck --std=c11 --enable=warning,style,performance,portability \
+		--error-exitcode=1 $(SRCS)
+
+clean:
+	rm -f /tmp/test_dxs_tlv_gcc /tmp/test_dxs_tlv_clang \
+		/tmp/dxs_tlv_check_gcc.o /tmp/dxs_tlv_check_clang.o

@@ -77,6 +77,14 @@ Settings: `CCACHE_MAXSIZE=5G`, `CCACHE_COMPRESS=1`, `CCACHE_COMPRESSLEVEL=1`, `C
 | Uncacheable calls | `25,599 / 142,261` (`17.99%`) |
 | Storage used | `0.5 / 5.0 GB` (`9.24%`, `446M` on disk) |
 
+### Recent CI run durations (`Build OpenWrt (HG323DAC v4.1)`)
+
+| Run | Commit | Wall-clock (UTC) | Duration | Status | Notes |
+|---|---|---|---|---|---|
+| [`51744510973`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51744510973) | `f11e0a2` | 2026-12-25 07:05:30–07:23:04 | `17m34s` | `success` | `rtl8812fe` `load_cal_once()` refactor |
+| [`51748868730`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51748868730) | `1c1ad13` | 2026-12-25 07:38:38–07:52:44 | `14m06s` | `success` | `8812fe` 4-seg TXBD + primary RX ch; `8192fe` default join ACK |
+| [`51759454801`](https://github.com/Mr-T-443/hg323dac-openwrt/actions/runs/51759454801) | `7508a3b` | 2026-12-25 09:00:46–in progress | _pending_ | `in_progress` | Round P6 merge (`VHT80` validation build) |
+
 ## 2. Shared Download Cache Key (`hg323-dl-v3-<commit>`)
 
 Previously, `build-initramfs.yml` keyed `openwrt/dl` on `hg323-dl-v2-${OPENWRT_COMMIT}-${hashFiles('openwrt-port/config/hg323dac-gui-router.config')}`, and `weekly-release.yml` hashed `matrix.config_file`. That caused two problems:
@@ -99,6 +107,40 @@ Both workflows now key `openwrt/dl` on **`hg323-dl-v3-${{ env.OPENWRT_COMMIT }}`
 The host build trees occupied 3.8G and 698M on disk, compared with 1.2G and 83M for the staged host trees. The log gives only a combined compressed size. Even eliminating the entire restore would save at most 36s on this run. Dropping the build trees would also discard per-package stamps such as `.prepared*`, `.configured*` and `.built`, risking host rebuilds that could erase the savings.
 
 Before changing either workflow, compare warm runs with and without the build trees using an isolated cache key, the same commit and the same configs. Check for repeated host builds and compare total restore plus build time across editions.
+
+### `CI-01` `build_dir/host*` Sizing Experiment Plan
+
+Do not alter the production `hg323-tc-v1-${{ env.OPENWRT_COMMIT }}` cache key or drop `build_dir/host*` until a controlled A/B run measures both restore savings and host rebuild cost.
+
+1. **Exact sizing step (already in `build-initramfs.yml` and added to `weekly-release.yml`):**
+   ```bash
+   du -sh openwrt/dl openwrt/feeds/packages openwrt/.ccache      openwrt/staging_dir/host openwrt/staging_dir/hostpkg      openwrt/staging_dir/toolchain-*      openwrt/build_dir/host openwrt/build_dir/hostpkg 2>/dev/null || true
+   ```
+   Optional deeper breakdown on an experiment branch (read-only):
+   ```bash
+   du -sh openwrt/build_dir/host openwrt/build_dir/hostpkg      openwrt/staging_dir/host openwrt/staging_dir/hostpkg      openwrt/staging_dir/toolchain-* 2>/dev/null | sort -h
+   ```
+
+2. **Expected archive savings (from run `51698687333`):**
+   - Uncompressed `build_dir/` trees measured on disk: `build_dir/host` **`3.8G`**, `build_dir/hostpkg` **`698M`** (`~4.5G` combined).
+   - Remaining `hg323-tc-v1` trees: `staging_dir/host` `1.2G`, `staging_dir/hostpkg` `83M`, `staging_dir/toolchain-*` `312M` (`~1.6G` combined).
+   - The combined compressed `hg323-tc-v1` archive was `1,388,960,608` bytes (`36s` restore). GitHub logs do not report per-directory compressed sizes, so even a hypothetical zero-byte restore saves at most **`36s`**, and dropping `build_dir/host*` would discard `.prepared*`, `.configured*`, and `.built` stamps—potentially triggering host rebuilds that exceed the restore savings.
+   - Expected benefit of omitting `build_dir/host*` is primarily **repository cache quota headroom** (roughly ~`0.9–1.0 GiB` compressed estimated from the `4.5G / 6.1G` uncompressed share, to be confirmed by the A/B archive size) rather than major wall-clock speedup.
+
+3. **Isolated A/B test protocol (no production impact):**
+   - On a temporary branch, switch only the experiment job to an isolated key `hg323-tc-exp-v1-${{ env.OPENWRT_COMMIT }}` containing only `openwrt/staging_dir/host`, `openwrt/staging_dir/hostpkg`, and `openwrt/staging_dir/toolchain-*`.
+   - Build the exact same commit and config twice (cold save + warm restore) and compare against a warm `hg323-tc-v1` baseline:
+     - compressed archive bytes saved/restored,
+     - `Restore host tools & cross-toolchain cache` duration,
+     - total `make -j4` time and any `tools/*/compile` or `hostpkg` rebuild markers in the build log.
+   - Promote only if `restore_saved_secs > host_rebuild_secs` across configs or if the 10 GB repo cache quota requires the headroom.
+
+4. **Safe rollback:**
+   - Restore the production path list (`staging_dir/host`, `staging_dir/hostpkg`, `staging_dir/toolchain-*`, `build_dir/host`, `build_dir/hostpkg`) and key `hg323-tc-v1-${{ env.OPENWRT_COMMIT }}`.
+   - Delete only the temporary experiment cache so production caches remain intact:
+     ```bash
+     gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key        --jq '.[] | select(.key | startswith("hg323-tc-exp-v1-")) | .id'        | xargs -r -n1 gh cache delete --repo "${GITHUB_REPOSITORY}"
+     ```
 
 ## 4. Why `build_dir/target-*` Stays Uncached
 

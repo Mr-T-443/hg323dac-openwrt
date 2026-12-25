@@ -8,7 +8,7 @@ For the dual-band sysupgrade image, follow the [setup guide](WIFI5_SETUP.md), re
 > - **Never** commit `rtl8812Ffw.bin`, `hg323-8812fe-cal.bin`, HS XML exports, MAC addresses, IP addresses other than the documented bench addresses, LOIDs, or credentials. Replace client identifiers with `<CLIENT_MAC>` and keys with `<PSK>` in shared results. Keep all unit-local files at `chmod 0600`.
 > - **Never** erase/write `mtd0`–`mtd3` or run `saveenv`.
 
-**Related:** [RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [RTL8812FR Checklist (`M1 -> M6`)](PHASE6_RTL8812FR_BRINGUP.md) · [Hardware Notes](HARDWARE_NOTES.md) · [Phase 2 PCIe](PHASE2_VERIFIED.md) · [Phase 5 Baseline](PHASE5_VERIFIED.md) · [Task Tracker](../TASK.md)
+**Related:** [RTL8812FR Plan](PHASE6_RTL8812FR_PLAN.md) · [RTL8812FR Checklist (`M1 -> M6`)](PHASE6_RTL8812FR_BRINGUP.md) · [Hardware Notes](HARDWARE_NOTES.md) · [Phase 2 PCIe](PHASE2_VERIFIED.md) · [Phase 5 Baseline](PHASE5_VERIFIED.md) · [Task Tracker](../TASK.md) · [`tools/bench_wifi.sh`](../tools/bench_wifi.sh)
 
 ---
 
@@ -172,7 +172,12 @@ On each band the phone (`<CLIENT_MAC>`) completed Open System authentication, as
 
 The 2.4 GHz AP recorded `bcn_ok=188 bcn_err=0` and an earlier sample of `bcn_ok=5391 bcn_err=0`. The 5 GHz phone answered **4/4** pings with **0% loss** (minimum `6.883 ms`, average `133.8 ms`).
 
-These counters show traffic in both directions. Throughput still needs measurement with `iperf3`. TX bitrate reporting stays at MCS 0 on 2.4 GHz and MCS 8 on 5 GHz. Both drivers still need hardware TX-report ACKs and rate control. The 5 GHz driver also lacks `debugfs` statistics and reports fixed RX values of `-60 dBm` and `6 Mbit/s` pending `PHYSTS` parsing. See the [driver fixes](PHASE6_RTL8812FR_BRINGUP.md#dual-band-client-fixes) for the limits of ACK reporting.
+On CI image `51759454801` (`7508a3b`), live testing improved both bands on `HT20`:
+- **5 GHz `HT20`:** **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8).
+- **2.4 GHz `HT20`:** **`3.5 ms`** ping, **`-30 dBm`** signal, **`0`** drops.
+- **`HT40+`/`VHT80`:** RX **`+50`** OK, but TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+
+Use [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) for repeatable SSH bench runs (`status`, `pon-safety`, `ab-widths`, `iperf-seq`, `iperf-simul`, `soak`; add `--dry-run` to preview commands). On `60fe22f` (`cc55343`), `rtl8812fe` also exports read-only `/sys/kernel/debug/ieee80211/phy1/rtl8812fe/stats` and wires `PHYSTS` RX metadata (pending live check on the next CI image).
 
 ### Channel width comparison
 
@@ -196,8 +201,9 @@ Use **HT20** as the reference for client tests. All three modes sent beacons wit
 
 - [x] Confirm channel 36 VHT80 SSID visibility on a phone (`51741216956`).
 - [x] Verify automatic startup of both APs and HT20 client association, DHCP and traffic on each band (`51748868730`).
-- [ ] Run `iperf3 -s` on a wired LAN host. From a Wi-Fi client on each band, run `iperf3 -c <wired-host>` and repeat with `-R`. Record both rates and channel width. Repeat the 5 GHz comparison after 40/80 MHz tuning.
-- [ ] Repeat under simultaneous traffic on the `phy0` (2.4 GHz) and `phy1` (5 GHz) APs for 15–30 minutes in the closed enclosure. Check both clients stay connected and record temperature, `MemAvailable` and beacon errors.
+- [x] Verify CI `51759454801` (`7508a3b`) `HT20` TX bitrate jump (`144.4 MBit/s MCS 15 short GI` on 5 GHz; `3.5 ms` ping / `-30 dBm` / `0` drops on 2.4 GHz).
+- [ ] Run `iperf3 -s` on a wired LAN host or use [`tools/bench_wifi.sh`](../tools/bench_wifi.sh) (`iperf-seq` / `iperf-simul`). From a Wi-Fi client on each band, run `iperf3 -c <wired-host>` and repeat with `-R`. Record both rates and channel width. Repeat the 5 GHz comparison (`bench_wifi.sh ab-widths 10`) after fixing `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+- [ ] Repeat under simultaneous traffic on the `phy0` (2.4 GHz) and `phy1` (5 GHz) APs for 15–30 minutes in the closed enclosure (`bench_wifi.sh soak 900`). Check both clients stay connected and record temperature, `MemAvailable` and beacon errors.
 
 ---
 

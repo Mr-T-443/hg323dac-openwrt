@@ -93,13 +93,26 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
   - [Driver fixes](docs/PHASE6_RTL8812FR_BRINGUP.md#dual-band-client-fixes) corrected the 5 GHz TXBD stride and primary RX channel and enabled the 2.4 GHz management ACK workaround.
   - Both APs started without intervention in about 30 s at `49 °C` with `laser=0`. `MemAvailable` was `64384 kB` idle and `59892 kB` connected.
   - A phone completed WPA2 and DHCP on both HT20 APs. Channel 6 recorded 1431 RX / 186 TX packets and channel 36 recorded 319 RX / 47 TX with 4/4 ping replies.
+- [x] Verify CI `51759454801` (`7508a3b`) live on `192.168.5.1`:
+  - 5 GHz `HT20` reached **`144.4 MBit/s MCS 15 short GI`** (+11× TX bitrate jump vs `13.0 MBit/s` MCS 8).
+  - 2.4 GHz achieved **`3.5 ms`** ping, **`-30 dBm`** signal, and **`0`** drops.
+  - `HT40+`/`VHT80` logged RX **`+50`** OK, but TX remained invisible — root cause traced to `DW5` in `bcn_download_pkt` and management `tx_fill_desc`.
+
+### Round P6–P8 merged (`60fe22f`)
+
+- [x] Wire `rtl8812fe` `debugfs` (`stats`) + `PHYSTS` RX metadata (`cc55343`).
+- [x] Add `rtl8192fe` `retry_limit` / `ampdu_retry` `debugfs` and TX rate test [`tools/test_rtl8192fe_rates.c`](tools/test_rtl8192fe_rates.c) (`8699aee`).
+- [x] Add [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md) (`6526a38`).
+- [x] Tighten `.github/workflows/weekly-release.yml` dual-band invariants & CI-01 audit (`9d3bfc3`).
+- [x] Sync [`docs/LIVE_FTTH_CHECKLIST.md`](docs/LIVE_FTTH_CHECKLIST.md), `docs/OPTIMIZATION_BACKLOG.md`, and `docs/INSTALLATION.md` (`e3551cc`).
+- [x] Add offline-tested dual-band bench automation [`tools/bench_wifi.sh`](tools/bench_wifi.sh) + [`tools/test_bench_wifi.sh`](tools/test_bench_wifi.sh).
 
 ### Remaining Wi-Fi work
 
-- [ ] Tune `rtl8812fe` BB/RF `set_ch_bw()` and RX/TX `DATA_BW`/`DATA_SC` at 40/80 MHz (`HT40+` / `VHT80`) until VHT80 matches [HT20 reliability](docs/PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) and reaches full AC80 speed.
-- [ ] Add `rtl8812fe` `debugfs` stats and parse `PHYSTS` for RSSI and RX rate (currently fixed at `-60 dBm` / `6 Mbit/s`).
-- [ ] Implement hardware TX-report ACKs and rate control on `rtl8192fe` and `rtl8812fe`. Reported `tx_bitrate` stays at MCS 0 / MCS 8 respectively. The 2.4 GHz driver defaults to `bench_mgmt_ack_on_reclaim=true`.
-- [ ] Measure bidirectional `iperf3` throughput on both bands and [test both APs under simultaneous load](docs/PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) for 15–30 minutes.
+- [ ] Fix `rtl8812fe` `DW5` in `bcn_download_pkt` and management `tx_fill_desc`, then re-verify `HT40+` / `VHT80` TX visibility and throughput against [HT20 reliability](docs/PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) using [`tools/bench_wifi.sh`](tools/bench_wifi.sh) `ab-widths`.
+- [ ] Verify merged `rtl8812fe` `debugfs` (`stats`) and `PHYSTS` RSSI/RX rate live on the next CI image.
+- [ ] Implement hardware TX-report ACKs and rate control on `rtl8192fe` and `rtl8812fe`. The 2.4 GHz driver defaults to `bench_mgmt_ack_on_reclaim=true`.
+- [ ] Measure bidirectional `iperf3` throughput on both bands and [test both APs under simultaneous load](docs/PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) for 15–30 minutes (`bench_wifi.sh iperf-seq`, `iperf-simul`, `soak`).
 
 ## Phase 7 — Release Editions & CI Build Speed
 - [x] `hg323dac-wired-router.config` + `hg323dac-minimal-onu.config` (zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`a1de69e`)
@@ -116,4 +129,4 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 ## Deferred — Last Priority
 - [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)
 - [ ] **Live 2nd-floor BSNL FTTH test:** reconnect fiber, verify `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack IPv4/IPv6 PPPoE + raw vs SQM/CAKE throughput + daily/weekly NTP/reconnect checks
-- [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** SLIC bring-up + `rtkfxs` + `baresip` (only after Phases 6–7 & live PPPoE are finalized)
+- [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** **Deferred — Last of Last Priority.** SLIC bring-up + `rtkfxs` + `baresip` (plan in [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md); only after Phases 6–7 & live PPPoE are finalized).

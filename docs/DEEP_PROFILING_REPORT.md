@@ -240,17 +240,20 @@ Measured on `HG323DAC` HW V4.1 (`RTL9607C`, `HZ=100`) with live dual-stack FTTH 
 | `d` (`CPU0+2+3`) | Mixed Core 0 + 1 | `575 / 298 Mbps` | `562 / 412 Mbps` | Strong multi-stream |
 | **`c` (`CPU2+CPU3`)** | **Core 1 only** | **`718 / 301 Mbps`** | **`679 / 394 Mbps`** | **Baked in `hg323dac-tune` (`8ad09d2`, +106% 4-s fwd!)** |
 
-### 6.3 Wi-Fi Driver Findings (`8ee0571` & `56fe4ef` → `7f16afe`)
+### 6.3 Wi-Fi Driver Findings (`8ee0571` & `56fe4ef` → `7f16afe` → `3a54424`)
 
 - **`rtl8812fe` (5 GHz):**
   - `8ee0571` lifted `mr90x` `rx bitrate` **`13.0 → 195.0 MBit/s VHT-MCS 4 80MHz short GI`** (`last_data_dw4=0x0401ff30`) and `ONT → sta5` (`-R`) **`10.7 → 41.9 Mbps`** (~4×).
   - Raising `IGI` (`0x1d70`) from `0x20` to `0x46`/`0x54` deafened RX (`50%`/`100%` loss), confirming `0x20` is correct and pointing to real RX path attenuation (`-84 dBm` vs `mr90x` `-19 dBm`).
-  - `tools/profile_ont.sh` during active `5 GHz` load pinned `CPU3` at **`90.6%` softirq** (`31.7` `time_squeeze/s`) at only `3,552 pkt/s` (`35.9 Mbps`), `rx_rdu=47` on 128-slot ring (`RX_RING` doubled to `256` in `56fe4ef`/`7f16afe`).
+  - `tools/profile_ont.sh` during active `5 GHz` load pinned `CPU3` at **`90.6%` softirq** (`31.7` `time_squeeze/s`) at only `3,552 pkt/s` (`35.9 Mbps`), `rx_rdu=47` on 128-slot ring. Doubling `RTL8812FE_RX_RING_SIZE` to `256` cut **`rx_rdu` from `47 → 7`** across `35,148` RX frames (`rx_err=0`, `ampdu_tx_ok=10,607`).
 - **`rtl8192fe` (2.4 GHz):**
   - `data_ht_seed_mcs=15` doubled PHY rate live (`65 → 130 MBit/s MCS 15`, `0x1b`) while TCP stayed `40.5 / 38.8 Mbps` vs `40.8 / 39.1 Mbps`, confirming CPU/TX-overhead ceiling rather than PHY rate.
   - `enable_c2h_txrpt=Y` (`0x0421`) delivered **`c2h_rx_cnt=6232`** (`c2h_malformed_cnt=0`, `c2h_last_cmd=0x03`, `C2H_88XX_TX_REPORT`, `txrpt47c=0x070a0002`). Adding a dedicated `0x03` parser is the next follow-up.
   - `tools/profile_ont.sh` pinned `CPU2` at **`100.0%` softirq** (`34.6` `time_squeeze/s`, `irq30=0/s`) under single-radio load.
-- **Rejected optimization (`56fe4ef`, reverted in `7f16afe`):** Truncating `dma_sync_single_for_cpu()` / `for_device()` to RX descriptor byte count + `256 B` copybreak passed `AUTH` (`~30 B`) but dropped `ASSOC REQ` on non-coherent MIPS32 (stale D-cache beyond `sync_len`). Reverted while keeping `RTL8812FE_RX_RING_SIZE=256`, `napi_alloc_skb()`, and `eth0 RPS=c`.
+- **Rejected optimizations (`56fe4ef` → `7f16afe` → `3a54424`):**
+  1. Truncating `dma_sync_single_for_cpu()` / `for_device()` to RX descriptor byte count + `256 B` copybreak (`56fe4ef`, reverted in `7f16afe`) passed `AUTH` but dropped `ASSOC REQ` on non-coherent MIPS32 (stale D-cache beyond `sync_len`).
+  2. `napi_alloc_skb()` (`56fe4ef`/`7f16afe`, reverted to `dev_alloc_skb()` in `3a54424`, CI `51848437884`) still broke both `rtl8192fe` (`sta2`: `authenticated → associate timed out`) and `rtl8812fe` (`sta5`: `rx_ok=4`, `authenticated → auth timed out`) after initial `dev_alloc_skb()` ring slots were replenished.
+  - **Final verified `3a54424` (`dev_alloc_skb()` + `RX_RING=256` + `eth0 RPS=c`):** `sta2` joined in **3 s** (`33.5/31.6 Mbps` FWD, `36.2/36.0 Mbps` REV, `0` retr, `0%` loss, `MCS 7/15`); `sta5` joined in **5 s** (`43.4/40.2 Mbps` FWD, `11.6/10.7 Mbps` REV at 10/10 dBm, `0` retr, `1.46/1.70/2.29 ms`, `0%` loss, `rx_rdu=7` over `35,148` frames); `bpir3` LAN (`eth0 RPS=c`, concurrent FTTH/VoIP/CAKE/dual-band) **`596/301 Mbps` 1-s, `563/423 Mbps` 4-s**; `wan` + `voip` UP (`1.1.1.1` `6.0 ms`, `0%` loss).
 
 ### 6.4 `perf_ab.sh` Live A/B (`baseline` vs `maxtput`, RAM only)
 

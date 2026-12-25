@@ -136,7 +136,11 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Rebuilt `hg323dac-dualband-router.config` (`8ee0571`, CI `51838761043`), confirmed both `luci-app-onu`/`onud` and `luci-app-temp`/`tempd` in manifest, flashed & live-verified all 7 sensors + RAM ring + `wan`/`wan6`/`voip` + split-DNS on `192.168.5.1`.
 - [x] Live-swept `rtl8812fe` (`IGI 0x20` vs `0x46/0x54`, `data_vht_seed_mcs`, `h2c_ra_enable`) — **`13 → 195 Mbps` PHY, `10.7 → 41.9 Mbps` `-R`** — and `rtl8192fe` (`data_ht_seed_mcs=15` **`65 → 130 Mbps`**, `enable_c2h_txrpt=Y` **`c2h_rx_cnt=6232`**).
 - [x] Run `tools/perf_ab.sh` live A/B (`baseline` vs `lowlat` vs `maxtput`, `HZ=100` skip verified) and `eth0` `RPS` sweep (`rps=c` **+106% 4-s**, baked in `8ad09d2`).
-- [ ] Flash & verify final `7f16afe` CI build (`51845825529`: `eth0 RPS=c` + `RTL8812FE_RX_RING_SIZE=256` + `napi_alloc_skb()`, reverted truncated DMA sync/copybreak regression from `56fe4ef`).
+- [x] Flash & verify final **`3a54424`** CI build (`51848437884`, `8.7 MiB`, 9/9 critical pkgs, 0 banned): reverted `napi_alloc_skb()` → `dev_alloc_skb()` (both radios broke association after initial slots replenished under `napi_alloc_skb()`), kept `eth0 RPS=c` + `RTL8812FE_RX_RING_SIZE=256`. Live-verified:
+  - Cold boot: `rps_cpus=c`, `rx_ring_sz=256`, `58.7 MiB` `MemAvailable`, all **7 `tempd` sensors** + 5 s RAM ring (`26 KB`), `onud` online, `wan` + `voip` UP (`1.1.1.1` `6.0 ms`, `0%` loss), DNS OK, `CAKE` active.
+  - `bpir3` LAN (`eth0 RPS=c`, concurrent FTTH/VoIP/CAKE/dual-band): TCP 1-s **`596 / 301 Mbps`**, 4-s **`563 / 423 Mbps`**.
+  - `mr90x` `sta2` (`2.4 GHz`): joined in **3 s**, **`33.5/31.6 Mbps`** FWD / **`36.2/36.0 Mbps`** REV (`0` retr, `0%` ping loss, `MCS 7/15`, `rx_rdu=1`).
+  - `mr90x` `sta5` (`5 GHz`, 10/10 dBm): joined in **5 s**, **`43.4/40.2 Mbps`** FWD / **`11.6/10.7 Mbps`** REV (`0` retr, `1.46/1.70/2.29 ms`, `0%` loss, **`rx_rdu=7`** over `35,148` frames vs `47` on 128-slot ring).
 - [ ] Future driver follow-ups: `rtl8192fe` `C2H_88XX_TX_REPORT (0x03)` parser + `data_use_hw_ra` H2C RA; `rtl8812fe` RX path attenuation (`-84` vs `-19 dBm`) & reducing `CPU2`/`CPU3` `90-100%` softirq ceiling.
 - [ ] Optional: add `siproxd` package (non-FXS, OpenSSL-free) from `telephony` feed for LAN/Wi-Fi softphone proxying (VoIP VLAN + split-DNS + `diffserv4` + `hg323dac_voip_qos` already verified live).
 

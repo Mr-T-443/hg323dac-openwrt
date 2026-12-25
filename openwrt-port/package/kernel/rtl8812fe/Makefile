@@ -13,7 +13,7 @@ include $(INCLUDE_DIR)/package.mk
 define KernelPackage/rtl8812fe
   SUBMENU:=Wireless Drivers
   TITLE:=Realtek RTL8812FR (5 GHz 2T2R PCIe) mac80211 driver
-  DEPENDS:=@PCI_SUPPORT +kmod-mac80211
+  DEPENDS:=@PCI_SUPPORT +kmod-mac80211 +@DRIVER_11AC_SUPPORT
   FILES:=$(PKG_BUILD_DIR)/rtl8812fe.ko
   AUTOLOAD:=$(call AutoProbe,rtl8812fe)
 endef

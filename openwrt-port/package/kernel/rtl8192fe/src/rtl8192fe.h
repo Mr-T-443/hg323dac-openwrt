@@ -177,6 +177,7 @@ struct rtl92fe_priv {
 	spinlock_t bcn_lock;
 	spinlock_t himr_lock;
 	bool irq_masked;
+	bool c2h_txrpt_active;
 	u32 irq_epoch;
 	struct work_struct bcn_work;
 	struct ieee80211_vif *bcn_vif;
@@ -313,6 +314,8 @@ void rtl92fe_dma_free(struct rtl92fe_priv *priv);
 int rtl92fe_mac_dma_init(struct rtl92fe_priv *priv);
 void rtl92fe_dma_quiesce(struct rtl92fe_priv *priv);
 void rtl92fe_dma_stop(struct rtl92fe_priv *priv);
+void rtl92fe_c2h_txrpt_sync(struct rtl92fe_priv *priv);
+void rtl92fe_c2h_txrpt_stop(struct rtl92fe_priv *priv);
 void rtl92fe_dma_free_tx_skbs(struct rtl92fe_priv *priv);
 int rtl92fe_tx_flush_rings(struct rtl92fe_priv *priv);
 void rtl92fe_rx_drain_pre_retune(struct rtl92fe_priv *priv);

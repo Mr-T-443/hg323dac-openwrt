@@ -74,6 +74,7 @@
 #define  BIT_MAC_SEC_EN			BIT(9)
 #define REG_TXDMA_PQ_MAP		0x010c
 #define REG_TRXFF_BNDY			0x0114
+#define REG_C2HEVT			0x01a0
 #define REG_RQPN_CTRL_HLPQ		0x0200
 #define REG_DWBCN0_CTRL			0x0208
 #define REG_RQPN_NPQ			0x0214
@@ -119,6 +120,8 @@
 /* MAC protocol / EDCA / Beacon */
 #define REG_FWHW_TXQ_CTRL		0x0420
 #define  FWHW_TXQ_CTRL_AMPDU_RETRY	BIT(7)
+#define  FWHW_TXQ_CTRL_TXQ_RPT_EN	0x1fu /* byte 0x0421 [4:0]: EN_QUEUE_RPT for VO/VI/BE/BK/MGQ */
+#define  FWHW_TXQ_CTRL_BCN_RPT_BIT	BIT(15)
 #define REG_BCNQ_BDNY			0x0424
 #define REG_MGQ_BDNY			0x0425
 #define REG_SPEC_SIFS			0x0428
@@ -127,6 +130,7 @@
 #define REG_AMPDU_MAX_TIME		0x0456
 #define REG_BCNQ1_BDNY			0x0457
 #define REG_AMPDU_MAX_LENGTH		0x0458
+/* 88XX/8192F TX-report FIFO pointers/thresholds (not legacy 8723B enable at 0x04ec). */
 #define REG_TXRPT_CTRL			0x047c
 #define REG_DATA_SC			0x0483
 #define  DATA_SC_TXSC_20M_MASK		0x0fu

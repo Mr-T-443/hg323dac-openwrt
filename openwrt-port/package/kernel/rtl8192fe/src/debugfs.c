@@ -170,6 +170,10 @@ static void rtl92fe_dbg_stats_live(struct seq_file *s, struct rtl92fe_priv *priv
 		   rtl_r32(priv, 0x0268),
 		   rtl_r32(priv, 0x039c),
 		   rtl_r32(priv, 0x0424));
+	seq_printf(s, "txrpt47c: 0x%08x c2h1a0: 0x%08x c2h_txrpt_active: %u\n",
+		   rtl_r32(priv, REG_TXRPT_CTRL),
+		   rtl_r32(priv, REG_C2HEVT),
+		   READ_ONCE(priv->c2h_txrpt_active) ? 1u : 0u);
 }
 
 static void rtl92fe_dbg_print_therm(struct seq_file *s,

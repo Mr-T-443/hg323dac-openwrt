@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Read-only debugfs telemetry for RTL8812FR runtime state and MAC registers. */
+/* Debugfs telemetry and clamped IGI tuning for RTL8812FR. */
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <net/mac80211.h>
@@ -27,6 +27,7 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "rx_ok: %lu\n", snap.rx_ok);
 	seq_printf(s, "rx_err: %lu\n", snap.rx_err);
 	seq_printf(s, "rx_rdu: %lu\n", snap.rx_rdu);
+	seq_printf(s, "rx_ring_sz: %u\n", snap.rx_ring_sz);
 	seq_printf(s, "tx_ok: %lu\n", snap.tx_ok);
 	seq_printf(s, "tx_drop_full: %lu\n", snap.tx_drop_full);
 	seq_printf(s, "tx_q_stop: %lu\n", snap.tx_q_stop);
@@ -38,6 +39,9 @@ static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 	seq_printf(s, "h2c_ra_enable: %u\n", (unsigned int)snap.h2c_ra_enable);
 	seq_printf(s, "h2c_tx_ok: %lu\n", snap.h2c_tx_ok);
 	seq_printf(s, "h2c_tx_err: %lu\n", snap.h2c_tx_err);
+	seq_printf(s, "h2c_rssi_ok: %lu\n", snap.h2c_rssi_ok);
+	seq_printf(s, "data_hw_ra_cnt: %lu\n", snap.data_hw_ra_cnt);
+	seq_printf(s, "data_seeded_cnt: %lu\n", snap.data_seeded_cnt);
 	seq_printf(s, "last_bcn_dw4: 0x%08x\n", snap.last_bcn_dw4);
 	seq_printf(s, "last_bcn_dw5: 0x%08x\n", snap.last_bcn_dw5);
 	seq_printf(s, "last_mgmt_dw4: 0x%08x\n", snap.last_mgmt_dw4);
@@ -85,6 +89,38 @@ void rtl8812fe_debugfs_init(struct ieee80211_hw *hw,
 	debugfs_create_file("stats", 0444, dir, dbg, &rtl8812fe_stats_fops);
 }
 
+static int rtl8812fe_igi_get(void *data, u64 *val)
+{
+	const struct rtl8812fe_debugfs *dbg = data;
+
+	if (!dbg || !dbg->igi_get)
+		return -ENODEV;
+	return dbg->igi_get(dbg->ctx, val);
+}
+
+static int rtl8812fe_igi_set(void *data, u64 val)
+{
+	const struct rtl8812fe_debugfs *dbg = data;
+
+	if (!dbg || !dbg->igi_set)
+		return -ENODEV;
+	return dbg->igi_set(dbg->ctx, val);
+}
+DEFINE_DEBUGFS_ATTRIBUTE(rtl8812fe_igi_fops, rtl8812fe_igi_get,
+			 rtl8812fe_igi_set, "0x%02llx\n");
+
+void rtl8812fe_debugfs_add_igi(struct rtl8812fe_debugfs *dbg,
+			       int (*get)(void *ctx, u64 *val),
+			       int (*set)(void *ctx, u64 val))
+{
+	if (!dbg || !dbg->dir || !get || !set)
+		return;
+	dbg->igi_get = get;
+	dbg->igi_set = set;
+	debugfs_create_file_unsafe("igi", 0644, dbg->dir, dbg,
+				   &rtl8812fe_igi_fops);
+}
+
 void rtl8812fe_debugfs_remove(struct rtl8812fe_debugfs *dbg)
 {
 	if (!dbg)
@@ -93,6 +129,8 @@ void rtl8812fe_debugfs_remove(struct rtl8812fe_debugfs *dbg)
 	dbg->dir = NULL;
 	dbg->ctx = NULL;
 	dbg->snapshot = NULL;
+	dbg->igi_get = NULL;
+	dbg->igi_set = NULL;
 }
 
 #endif

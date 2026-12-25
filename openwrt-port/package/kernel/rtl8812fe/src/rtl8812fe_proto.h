@@ -272,6 +272,33 @@ static inline bool rtl8812fe_cal_power(const struct rtl8812fe_cal *cal, size_t p
 #define RTL8812FE_TX_RC_BW_40		(1U << 3)
 #define RTL8812FE_TX_RC_BW_80		(1U << 4)
 #define RTL8812FE_TX_RC_USE_RTS		(1U << 5)
+#define RTL8812FE_TX_RC_HW_RA		(1U << 6)
+
+#define RTL8812FE_TX_CTX_DATA		(1U << 0)
+#define RTL8812FE_TX_CTX_MCAST		(1U << 1)
+#define RTL8812FE_TX_CTX_HAS_STA	(1U << 2)
+#define RTL8812FE_TX_CTX_CTRL_PORT	(1U << 3)
+#define RTL8812FE_TX_CTX_REQ_STATUS	(1U << 4)
+#define RTL8812FE_TX_CTX_PROBE		(1U << 5)
+#define RTL8812FE_TX_CTX_MINRATE	(1U << 6)
+#define RTL8812FE_TX_CTX_NO_ACK		(1U << 7)
+#define RTL8812FE_TX_CTX_NO_CCK		(1U << 8)
+#define RTL8812FE_TX_CTX_RA_READY	(1U << 9)
+
+#define RTL8812FE_TX_CTX_SPECIAL	(RTL8812FE_TX_CTX_MCAST | \
+					 RTL8812FE_TX_CTX_CTRL_PORT | \
+					 RTL8812FE_TX_CTX_REQ_STATUS | \
+					 RTL8812FE_TX_CTX_PROBE | \
+					 RTL8812FE_TX_CTX_MINRATE | \
+					 RTL8812FE_TX_CTX_NO_ACK | \
+					 RTL8812FE_TX_CTX_NO_CCK)
+
+struct rtl8812fe_vht_peer_cap {
+	u8 max_nss;		/* 1..2 */
+	u8 max_mcs_1ss;		/* 0..9, or 0xff if unsupported */
+	u8 max_mcs_2ss;		/* 0..9, or 0xff if unsupported */
+	bool allow_2ss;		/* calibrated 2-path TX ready */
+};
 
 struct rtl8812fe_tx_rate_spec {
 	int idx;
@@ -413,6 +440,79 @@ static inline void rtl8812fe_tx_mgmt_dw345(u8 ch_bw, u8 pri20, bool is_bmc_data,
 		out->dw4 |= RTL8812FE_TX_DW4_RTY_LMT_EN;
 }
 
+static inline bool rtl8812fe_tx_can_hw_ra(bool enable_hw_ra, u8 macid, u32 ctx_flags)
+{
+	const u32 req = RTL8812FE_TX_CTX_DATA | RTL8812FE_TX_CTX_HAS_STA |
+			RTL8812FE_TX_CTX_RA_READY;
+
+	if (!enable_hw_ra || !macid || macid > 127U)
+		return false;
+	if ((ctx_flags & req) != req)
+		return false;
+	return !(ctx_flags & RTL8812FE_TX_CTX_SPECIAL);
+}
+
+static inline bool rtl8812fe_tx_can_seed_vht(bool use_hw_ra, int seed_mcs,
+					     u32 ctx_flags,
+					     const struct rtl8812fe_tx_rate_spec *r)
+{
+	const u32 req = RTL8812FE_TX_CTX_DATA | RTL8812FE_TX_CTX_HAS_STA;
+
+	if (use_hw_ra || seed_mcs <= 0 || !r || r->idx < 0)
+		return false;
+	if ((ctx_flags & req) != req || (ctx_flags & RTL8812FE_TX_CTX_SPECIAL))
+		return false;
+	return (r->flags & RTL8812FE_TX_RC_VHT_MCS) && r->vht_mcs == 0U;
+}
+
+static inline bool rtl8812fe_vht_pick_nss(const struct rtl8812fe_vht_peer_cap *cap,
+					  u8 req_nss, u8 *nss_out, u8 *mcs_cap_out)
+{
+	u8 nss = req_nss >= 2U ? 2U : 1U;
+
+	if (nss == 2U && (cap->max_nss < 2U || !cap->allow_2ss || cap->max_mcs_2ss > 9U))
+		nss = 1U;
+	if (nss == 2U) {
+		*nss_out = 2U;
+		*mcs_cap_out = cap->max_mcs_2ss;
+		return true;
+	}
+	if (cap->max_mcs_1ss > 9U)
+		return false;
+	*nss_out = 1U;
+	*mcs_cap_out = cap->max_mcs_1ss;
+	return true;
+}
+
+static inline bool rtl8812fe_tx_apply_vht_seed(u8 ch_bw, int seed_mcs, int vht_cap_mcs,
+					       const struct rtl8812fe_vht_peer_cap *cap,
+					       struct rtl8812fe_tx_rate_spec *r)
+{
+	u8 max_bw = ch_bw > RTL8812FE_BW_80MHZ ? RTL8812FE_BW_20MHZ : ch_bw;
+	u8 nss, peer_mcs, target, req_bw, eff_bw;
+
+	if (!cap || !r || seed_mcs <= 0 || r->idx < 0 ||
+	    !(r->flags & RTL8812FE_TX_RC_VHT_MCS) || r->vht_mcs != 0U)
+		return false;
+	if (!rtl8812fe_vht_pick_nss(cap, r->vht_nss, &nss, &peer_mcs))
+		return false;
+	target = seed_mcs > 9 ? 9U : (u8)seed_mcs;
+	if (target > peer_mcs)
+		target = peer_mcs;
+	if (vht_cap_mcs >= 0 && vht_cap_mcs <= 9 && target > (u8)vht_cap_mcs)
+		target = (u8)vht_cap_mcs;
+	req_bw = rtl8812fe_tx_req_bw(r);
+	eff_bw = req_bw > max_bw ? max_bw : req_bw;
+	if (eff_bw == RTL8812FE_BW_20MHZ && target > 8U)
+		target = 8U;
+	if (target == 0U && nss == (r->vht_nss >= 2U ? 2U : 1U))
+		return false;
+	r->vht_mcs = target;
+	r->vht_nss = nss;
+	r->flags &= ~RTL8812FE_TX_RC_SHORT_GI;
+	return true;
+}
+
 static inline void rtl8812fe_tx_data_dw345(u8 ch_bw, u8 pri20, u8 pri40,
 					   const struct rtl8812fe_tx_rate_spec *r,
 					   struct rtl8812fe_tx_dw345 *out)
@@ -420,11 +520,12 @@ static inline void rtl8812fe_tx_data_dw345(u8 ch_bw, u8 pri20, u8 pri40,
 	u8 data_bw = RTL8812FE_BW_20MHZ;
 	u8 data_sc = RTL8812FE_TXSC_DONT_CARE;
 	u32 flags = r ? r->flags : 0U;
+	bool use_hw_ra = r && r->idx >= 0 && (flags & RTL8812FE_TX_RC_HW_RA);
 
 	if (!out)
 		return;
 	rtl8812fe_tx_data_bw_sc(ch_bw, pri20, pri40, r, &data_bw, &data_sc);
-	out->dw3 = RTL8812FE_TX_DW3_USERATE;
+	out->dw3 = use_hw_ra ? 0U : RTL8812FE_TX_DW3_USERATE;
 	if (flags & RTL8812FE_TX_RC_USE_RTS)
 		out->dw3 |= RTL8812FE_TX_DW3_RTSEN;
 	out->dw4 = (u32)rtl8812fe_tx_hw_rate(r) |

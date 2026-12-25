@@ -200,6 +200,17 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_box_regs(
 	return RTL8812FE_H2C_OK;
 }
 
+u8 rtl8812fe_h2c_rssi_from_dbm(int rssi_dbm)
+{
+	long pwdb = (long)rssi_dbm + RTL8812FE_H2C_RSSI_OFFSET_DBM;
+
+	if (pwdb <= 0L)
+		return 0U;
+	if (pwdb >= (long)RTL8812FE_H2C_MAX_RSSI)
+		return (u8)RTL8812FE_H2C_MAX_RSSI;
+	return (u8)pwdb;
+}
+
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	const struct rtl8812fe_rssi_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN])
 {
@@ -215,6 +226,19 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	out[3] = (u8)(cfg->rssi & 0x7fU);
 	out[4] = cfg->is_ra_reset ? H2C_RSSI_RESET_BIT : 0U;
 	return RTL8812FE_H2C_OK;
+}
+
+enum rtl8812fe_h2c_status rtl8812fe_h2c_build_rssi_pkt(
+	u8 macid, int rssi_dbm, bool is_ra_reset,
+	u8 out[RTL8812FE_H2C_PKT_LEN])
+{
+	struct rtl8812fe_rssi_cfg cfg = {
+		.macid = macid,
+		.rssi = rtl8812fe_h2c_rssi_from_dbm(rssi_dbm),
+		.is_ra_reset = is_ra_reset,
+	};
+
+	return rtl8812fe_h2c_encode_rssi(&cfg, out);
 }
 
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_txrpt_req(

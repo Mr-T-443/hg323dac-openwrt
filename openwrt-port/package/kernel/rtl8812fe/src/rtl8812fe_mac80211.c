@@ -1209,6 +1209,28 @@ out_unlock:
 	mutex_unlock(&p->conf_lock);
 }
 
+static void ensure_mac_powered_on(struct r8812f_priv *p)
+{
+	/* Match Hal8812F activate() + SYS_FUNC_EN when R_CR is power-gated. */
+	iowrite32(ioread32(p->mmio + 0x1080U) | BIT(16) | BIT(8),
+		  p->mmio + 0x1080U);
+	iowrite8(ioread8(p->mmio + 0x002eU) & ~BIT(3), p->mmio + 0x002eU);
+	iowrite8(ioread8(p->mmio + 0x0006U) | BIT(0), p->mmio + 0x0006U);
+	iowrite8(ioread8(p->mmio + 0x0005U) & ~0x98U, p->mmio + 0x0005U);
+	iowrite8(ioread8(p->mmio + 0x1018U) | BIT(2), p->mmio + 0x1018U);
+	iowrite8(ioread8(p->mmio + 0x0005U) | BIT(0), p->mmio + 0x0005U);
+	mdelay(2);
+	iowrite8(ioread8(p->mmio + 0x0074U) | 0x20U, p->mmio + 0x0074U);
+	iowrite8(ioread8(p->mmio + 0x0071U) & ~0x10U, p->mmio + 0x0071U);
+	iowrite8(ioread8(p->mmio + 0x0062U) | 0xe0U, p->mmio + 0x0062U);
+	iowrite8(ioread8(p->mmio + 0x0061U) & ~0xe0U, p->mmio + 0x0061U);
+	iowrite8(ioread8(p->mmio + R_SYS_FUNC_EN) | 0x03U, p->mmio + R_SYS_FUNC_EN);
+	iowrite8(ioread8(p->mmio + 0x0003U) | 0xd8U, p->mmio + 0x0003U);
+	iowrite8(ioread8(p->mmio + 0x0008U) & ~BIT(4), p->mmio + 0x0008U);
+	iowrite8(0xffU, p->mmio + R_CR);
+	mdelay(1);
+}
+
 static int load_fw_and_cal(struct r8812f_priv *p)
 {
 	const struct firmware *fw = NULL, *cal_fw = NULL;
@@ -1227,6 +1249,8 @@ static int load_fw_and_cal(struct r8812f_priv *p)
 		release_firmware(cal_fw);
 	}
 	if (ioread16(p->mmio + R_MCUFW_CTRL) == 0xc078U) {
+		if (ioread32(p->mmio + R_CR) == 0xeaeaeaeaU)
+			ensure_mac_powered_on(p);
 		p->fw_ready = true;
 		return 0;
 	}

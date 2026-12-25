@@ -109,6 +109,23 @@ if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
   grep -q '^CONFIG_PACKAGE_luci-app-https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-https-dns-proxy) || true
 fi
 
+if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
+  rm -rf "${OW_DIR}/luci-app-temp-src" "${OW_DIR}/package/luci-app-temp"
+  gh repo clone Mr-T-443/luci-app-temp "${OW_DIR}/luci-app-temp-src" -- --depth 1
+  mkdir -p "${OW_DIR}/package/luci-app-temp"
+  cp -a "${OW_DIR}/luci-app-temp-src/openwrt" "${OW_DIR}/luci-app-temp-src/src" \
+        "${OW_DIR}/luci-app-temp-src/root" "${OW_DIR}/luci-app-temp-src/htdocs" \
+        "${OW_DIR}/package/luci-app-temp/"
+  if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
+    (cd "${OW_DIR}" && ./scripts/feeds update luci)
+  fi
+  (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-base)
+  if [ ! -f "${OW_DIR}/feeds/packages/utils/ucode-mod-socket/Makefile" ] && \
+     [ ! -f "${OW_DIR}/package/utils/ucode/Makefile" ]; then
+    (cd "${OW_DIR}" && ./scripts/feeds update -i)
+  fi
+fi
+
 # Keep cached host tools/toolchain stamps valid across fresh git checkouts.
 if [ -d "${OW_DIR}/staging_dir/host/stamp" ] && [ -x "${OW_DIR}/staging_dir/host/bin/ccache" ] \
    && ls "${OW_DIR}"/staging_dir/toolchain-*/stamp/.* 1>/dev/null 2>&1; then
@@ -137,4 +154,4 @@ if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' "${OW_DIR}/.config"; then
     exit 1
   }
 fi
-grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_PON|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|oamd|pon-track|hg323dac-tidy|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|luci-app-onu|luci-app-firewall|sqm-scripts|kmod-sched-cake|luci-app-sqm|https-dns-proxy|luci-app-https-dns-proxy|chrony|chrony-nts|mosquitto-nossl|libwebsockets-mbedtls|libopenssl|siproxd|baresip)=)' "${OW_DIR}/.config" || true
+grep -E '^(CONFIG_TARGET_realtek|CONFIG_TARGET_ROOTFS_|CONFIG_TARGET_INITRAMFS_|CONFIG_PON|CONFIG_PACKAGE_(ethtool|uboot-envtools|kmod-gpio-button-hotplug|mtd|ubi-utils|iperf3|i2c-tools|oamd|pon-track|hg323dac-tidy|firewall4|firewall|dnsmasq|odhcp6c|odhcpd-ipv6only|ppp|luci-app-onu|luci-app-temp|tempd|luci-app-firewall|sqm-scripts|kmod-sched-cake|luci-app-sqm|https-dns-proxy|luci-app-https-dns-proxy|chrony|chrony-nts|mosquitto-nossl|libwebsockets-mbedtls|libopenssl|siproxd|baresip)=)' "${OW_DIR}/.config" || true

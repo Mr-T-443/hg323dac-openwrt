@@ -163,7 +163,7 @@
 #define B_DIS_TSF_UDT			BIT(4)
 #define B_DIS_RX_BSSID_FIT		BIT(6)
 #define B_EN_BCN_PKT_REL		BIT(6) /* R_CCK_CHECK (0x0454) */
-#define B_RCR_ACCEPT_BASE		(BIT(14) | BIT(13) | BIT(11) | BIT(3) | BIT(2) | BIT(1))
+#define B_RCR_ACCEPT_BASE		(BIT(28) | BIT(14) | BIT(13) | BIT(11) | BIT(3) | BIT(2) | BIT(1))
 
 /* HALMAC 8812F FIFO layout (256 KiB TX / 24 KiB RX) */
 #define R8812F_RSVD_BNDY		0x07b0U

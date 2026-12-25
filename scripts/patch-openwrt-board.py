@@ -76,10 +76,17 @@ if dsa_f.is_file():
     else:
         print(f"Already patched {dsa_f}")
 
-# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX + RX dispatch to rtl960x_pon_rx_dispatch.
+# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX (omit LEARN_DIS/DIRTX like stock) + RX dispatch to rtl960x_pon_rx_dispatch.
 tag_f = ow / "target/linux/realtek/files-6.18/net/dsa/tag_rtl8_4ap.c"
 if tag_f.is_file():
     ts = tag_f.read_text()
+    tx_old_psel = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
+    tx_new = """\tif (IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT))
+\t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
+\t\t\t\t RTL8_4_KEEP | RTL8_4AP_PSEL);
+\telse
+\t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
+\t\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"""
     if "rtl960x_pon_rx_dispatch" not in ts:
         inc_anchor = "#include <linux/etherdevice.h>"
         inc_add = inc_anchor + "\n#if IS_ENABLED(CONFIG_PON_RTL9603D)\n#include <linux/rtl960x_pon_rx.h>\n#endif"
@@ -97,7 +104,6 @@ if tag_f.is_file():
         ts = ts.replace(rx_def_anchor, rx_def_add, 1)
 
         tx_anchor = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"
-        tx_new = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
         assert tx_anchor in ts, f"tx anchor not found in {tag_f}"
         ts = ts.replace(tx_anchor, tx_new, 1)
 
@@ -160,6 +166,10 @@ if tag_f.is_file():
         ts = ts.replace(rcv_old, rcv_new, 1)
         tag_f.write_text(ts)
         print(f"Patched {tag_f}")
+    elif tx_old_psel in ts:
+        ts = ts.replace(tx_old_psel, tx_new, 1)
+        tag_f.write_text(ts)
+        print(f"Updated PON TX tag in {tag_f}")
     else:
         print(f"Already patched {tag_f}")
 

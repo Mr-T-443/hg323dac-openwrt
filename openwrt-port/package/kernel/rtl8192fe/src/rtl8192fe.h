@@ -110,8 +110,15 @@ struct rtl92fe_vif {
 struct rtl92fe_sta {
 	u8 macid;
 	bool valid;
+	u8 addr[ETH_ALEN];
+	bool ht_supported;
+	bool bw40;
+	u8 mcs_mask[2];
 	u16 ampdu_tid_mask;
 	u8 ampdu_max_agg[8];
+	u8 last_tx_rate;
+	u8 last_tx_bw;
+	s8 last_tx_mcs;
 };
 
 struct rtl92fe_priv {
@@ -126,6 +133,7 @@ struct rtl92fe_priv {
 
 	u8 mac_addrs[RTL92FE_MAX_VIFS][ETH_ALEN] __aligned(2);
 	struct rtl92fe_vif *vifs[RTL92FE_MAX_VIFS];
+	struct rtl92fe_sta *stas[RTL92FE_MAX_MACIDS];
 	unsigned long macid_map;
 
 	bool cal_loaded;
@@ -190,6 +198,31 @@ struct rtl92fe_priv {
 	u64 rx_tag_mismatch;
 	u64 rx_err_cnt;
 	u64 rx_c2h_cnt;
+	u64 c2h_irq_cnt;
+	u64 c2h_malformed_cnt;
+	u64 c2h_ccx_ok_cnt;
+	u64 c2h_ccx_fail_cnt;
+	u64 c2h_txrpt_cnt;
+	u64 c2h_txrpt_ok_cnt;
+	u64 c2h_txrpt_fail_cnt;
+	u64 c2h_txretry_cnt;
+	u8 c2h_last_cmd;
+	u8 c2h_last_seq;
+	u8 c2h_ccx_last_macid;
+	u8 c2h_ccx_last_swdef;
+	u8 c2h_ccx_last_state;
+	u8 c2h_txrpt_last_macid;
+	u8 c2h_txrpt_last_rate;
+	atomic64_t tx_data_seeded_cnt;
+	atomic64_t tx_data_hw_ra_cnt;
+	u32 last_data_tx_dw3;
+	u32 last_data_tx_dw4;
+	u32 last_data_tx_dw5;
+	u8 last_data_tx_rate;
+	u8 last_data_tx_bw;
+	u8 last_data_tx_sc;
+	s8 last_data_tx_mcs;
+	u8 c2h_swdef_seq;
 	u64 tx_drain_timeout_cnt;
 	u64 tx_stall_cnt;
 	u64 cam_err_cnt;
@@ -283,6 +316,7 @@ void rtl92fe_sync_submitters(struct rtl92fe_priv *priv);
 void rtl92fe_request_rx_recovery(struct rtl92fe_priv *priv);
 void rtl92fe_set_rcr(struct rtl92fe_priv *priv, u32 rcr);
 void rtl92fe_program_rrsr(struct rtl92fe_priv *priv);
+void rtl92fe_sync_bw_mac_regs(struct rtl92fe_priv *priv, u8 bw);
 void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif);
 void rtl92fe_stop_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif);
 void rtl92fe_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control,

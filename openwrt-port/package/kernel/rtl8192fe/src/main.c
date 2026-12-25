@@ -203,6 +203,53 @@ out:
 	return rc;
 }
 
+static int rtl92fe_start_hw(struct rtl92fe_priv *priv)
+{
+	int rc;
+
+	rc = rtl92fe_init_pon(priv, clk_mhz);
+	if (rc)
+		return rc;
+	rc = rtl92fe_load_fw(priv, fw_name);
+	if (rc)
+		return rc;
+	clear_bit(0, &priv->rx_recovery);
+	rc = rtl92fe_mac_dma_init(priv);
+	if (rc)
+		return rc;
+	pci_set_master(priv->pdev);
+	rc = rtl92fe_phy_init(priv, priv->cur_channel ? priv->cur_channel : 6);
+	if (rc)
+		return rc;
+	/* tables.h writes 0x0420=0x00 during phy_init, clearing AMPDU_RETRY set in mac_dma_init. */
+	rtl_rmw8(priv, REG_FWHW_TXQ_CTRL, FWHW_TXQ_CTRL_AMPDU_RETRY,
+		 FWHW_TXQ_CTRL_AMPDU_RETRY);
+	rtl92fe_sync_bw_mac_regs(priv, 0);
+	return 0;
+}
+
+static int rtl92fe_start_irq_and_arm(struct rtl92fe_priv *priv)
+{
+	int rc;
+
+	napi_enable(&priv->napi);
+	rc = request_irq(priv->pdev->irq, rtl92fe_irq_handler, IRQF_SHARED,
+			 DRV_NAME, priv);
+	if (rc) {
+		pci_err(priv->pdev, "request_irq(%d) failed: %d\n", priv->pdev->irq, rc);
+		napi_disable(&priv->napi);
+		return rc;
+	}
+	rc = rtl92fe_arm_runtime(priv);
+	if (rc) {
+		pci_err(priv->pdev, "BAR lost while arming interrupts\n");
+		rtl92fe_sync_submitters(priv);
+		free_irq(priv->pdev->irq, priv);
+		napi_disable(&priv->napi);
+	}
+	return rc;
+}
+
 static int rtl92fe_start(struct ieee80211_hw *hw)
 {
 	struct rtl92fe_priv *priv = hw->priv;
@@ -213,70 +260,29 @@ static int rtl92fe_start(struct ieee80211_hw *hw)
 		rc = rtl92fe_io_active(priv) ? 0 : -EIO;
 		goto out_unlock;
 	}
-
 	if (!priv->cal_loaded) {
 		rc = rtl92fe_load_cal(priv, cal_name);
 		if (rc)
 			goto out_unlock;
 	}
-
-	if (!rtl92fe_dma_fenced(priv)) {
-		rc = -EIO;
-		goto out_unlock;
-	}
-
-	rc = rtl92fe_reset_dirty_hw(priv);
+	rc = rtl92fe_dma_fenced(priv) ? rtl92fe_reset_dirty_hw(priv) : -EIO;
 	if (rc)
 		goto out_unlock;
-
-	rc = rtl92fe_init_pon(priv, clk_mhz);
-	if (rc)
-		goto out_poweroff;
-
-	rc = rtl92fe_load_fw(priv, fw_name);
-	if (rc)
-		goto out_poweroff;
-
-	clear_bit(0, &priv->rx_recovery);
-	rc = rtl92fe_mac_dma_init(priv);
-	if (rc)
-		goto out_poweroff;
-
-	pci_set_master(priv->pdev);
-	rc = rtl92fe_phy_init(priv, priv->cur_channel ? priv->cur_channel : 6);
-	if (rc)
-		goto out_poweroff;
-
-	napi_enable(&priv->napi);
-	rc = request_irq(priv->pdev->irq, rtl92fe_irq_handler, IRQF_SHARED,
-			 DRV_NAME, priv);
+	rc = rtl92fe_start_hw(priv);
+	if (!rc)
+		rc = rtl92fe_start_irq_and_arm(priv);
 	if (rc) {
-		pci_err(priv->pdev, "request_irq(%d) failed: %d\n", priv->pdev->irq, rc);
-		goto out_disable_napi;
-	}
-
-	rc = rtl92fe_arm_runtime(priv);
-	if (rc) {
-		pci_err(priv->pdev, "BAR lost while arming interrupts\n");
-		rtl92fe_sync_submitters(priv);
-		free_irq(priv->pdev->irq, priv);
-		goto out_disable_napi;
+		rtl92fe_dma_quiesce(priv);
+		(void)rtl92fe_power_off(priv);
+		if (rtl92fe_dma_fenced(priv))
+			rtl92fe_dma_free_tx_skbs(priv);
+		goto out_unlock;
 	}
 	rtl92fe_thermal_reset(priv);
 	rtl92fe_thermal_track(priv);
 	schedule_delayed_work(&priv->therm_work, msecs_to_jiffies(1000));
 	pci_info(priv->pdev, "hardware started (irq=%d ch=%u)\n",
 		 priv->pdev->irq, priv->cur_channel);
-	mutex_unlock(&priv->conf_mutex);
-	return 0;
-
-out_disable_napi:
-	napi_disable(&priv->napi);
-out_poweroff:
-	rtl92fe_dma_quiesce(priv);
-	(void)rtl92fe_power_off(priv);
-	if (rtl92fe_dma_fenced(priv))
-		rtl92fe_dma_free_tx_skbs(priv);
 out_unlock:
 	mutex_unlock(&priv->conf_mutex);
 	return rc;
@@ -515,6 +521,125 @@ static void rtl92fe_remove_interface(struct ieee80211_hw *hw, struct ieee80211_v
 	mutex_unlock(&priv->conf_mutex);
 }
 
+static int rtl92fe_ht40_pri_idx(int pri_freq, int cen_freq, int pri_ch, u8 *pri_idx_out)
+{
+	if (cen_freq == pri_freq + 10 && pri_ch <= 9) {
+		*pri_idx_out = 2; /* HT40+: primary lower (8192cd txsc_20=2) */
+		return 0;
+	}
+	if (cen_freq == pri_freq - 10 && pri_ch >= 5) {
+		*pri_idx_out = 1; /* HT40-: primary upper (8192cd txsc_20=1) */
+		return 0;
+	}
+	return -EINVAL;
+}
+
+static bool rtl92fe_ch_valid_2g(int ch)
+{
+	return ch >= 1 && ch <= 13;
+}
+
+static int rtl92fe_parse_chandef(const struct cfg80211_chan_def *cd,
+				 u8 *pri_ch_out, u8 *cen_ch_out,
+				 u8 *bw_out, u8 *pri_idx_out)
+{
+	int pri_ch, cen_ch;
+
+	if (!cd || !cd->chan)
+		return -EINVAL;
+	pri_ch = ieee80211_frequency_to_channel(cd->chan->center_freq);
+	cen_ch = ieee80211_frequency_to_channel(cd->center_freq1);
+	if (!rtl92fe_ch_valid_2g(pri_ch) || !rtl92fe_ch_valid_2g(cen_ch))
+		return -EINVAL;
+	if (cd->width == NL80211_CHAN_WIDTH_20_NOHT ||
+	    cd->width == NL80211_CHAN_WIDTH_20) {
+		*bw_out = 0;
+		*pri_idx_out = 0;
+	} else if (cd->width == NL80211_CHAN_WIDTH_40 &&
+		   !rtl92fe_ht40_pri_idx(cd->chan->center_freq, cd->center_freq1,
+					 pri_ch, pri_idx_out)) {
+		*bw_out = 1;
+	} else {
+		return -EINVAL;
+	}
+	*pri_ch_out = (u8)pri_ch;
+	*cen_ch_out = (u8)cen_ch;
+	return 0;
+}
+
+static int rtl92fe_finish_retune(struct rtl92fe_priv *priv,
+				 struct ieee80211_hw *hw, int rc,
+				 s16 old_dbm, u8 old_atten)
+{
+	unsigned long flags;
+
+	/* Keep stop/AER's enable/disable pairing intact even on fatal error. */
+	napi_enable(&priv->napi);
+	spin_lock_irqsave(&priv->himr_lock, flags);
+	if (pci_channel_offline(priv->pdev))
+		rc = -EIO;
+	if (rc) {
+		priv->txpower_dbm = old_dbm;
+		priv->tx_pwr_atten = old_atten;
+	}
+	if (!rc || rc == -ETIMEDOUT) {
+		/* A live drain timeout restored the previous channel's TXPAUSE. */
+		priv->irq_epoch++;
+		priv->irq_masked = false;
+		smp_store_release(&priv->retuning, false);
+		rtl_w32(priv, REG_HIMR0, priv->himr0);
+	} else {
+		/* Failed BAR: leave datapath admission and interrupts closed. */
+		WRITE_ONCE(priv->hw_failed, true);
+	}
+	spin_unlock_irqrestore(&priv->himr_lock, flags);
+
+	if (priv->hw_failed) {
+		ieee80211_stop_queues(hw);
+		rtl92fe_request_rx_recovery(priv);
+	}
+	return rc;
+}
+
+static int rtl92fe_retune_channel(struct rtl92fe_priv *priv,
+				  struct ieee80211_hw *hw, u32 changed)
+{
+	u8 pri_ch, cen_ch, bw, pri_idx, old_atten = priv->tx_pwr_atten;
+	s16 old_dbm = priv->txpower_dbm;
+	unsigned long flags;
+	int rc;
+
+	rc = rtl92fe_parse_chandef(&hw->conf.chandef, &pri_ch, &cen_ch, &bw, &pri_idx);
+	if (rc)
+		return rc;
+	/* Stage attenuation before channel TXAGC programming so joint changes take effect atomically. */
+	if (changed & IEEE80211_CONF_CHANGE_POWER)
+		rtl92fe_phy_update_txpower_state(priv, hw->conf.power_level);
+	/* Close both admission and IRQ rearm before taking ownership of RX. */
+	spin_lock_irqsave(&priv->himr_lock, flags);
+	WRITE_ONCE(priv->retuning, true);
+	priv->irq_masked = true;
+	priv->irq_epoch++;
+	if (!pci_channel_offline(priv->pdev))
+		rtl_w32(priv, REG_HIMR0, 0);
+	spin_unlock_irqrestore(&priv->himr_lock, flags);
+	rtl92fe_sync_submitters(priv);
+	synchronize_irq(priv->pdev->irq);
+	napi_disable(&priv->napi);
+	rtl92fe_rx_drain_pre_retune(priv);
+
+	if (pci_channel_offline(priv->pdev)) {
+		rc = -EIO;
+	} else {
+		rc = rtl92fe_set_channel_bw(priv, cen_ch, bw, pri_idx, pri_ch);
+		if (!rc)
+			rtl92fe_sync_bw_mac_regs(priv, bw);
+	}
+
+	/* Keep stop/AER's enable/disable pairing intact even on fatal error. */
+	return rtl92fe_finish_retune(priv, hw, rc, old_dbm, old_atten);
+}
+
 static int rtl92fe_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 {
 	struct rtl92fe_priv *priv = hw->priv;
@@ -525,71 +650,10 @@ static int rtl92fe_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 		mutex_unlock(&priv->conf_mutex);
 		return -ENODEV;
 	}
-	if (changed & IEEE80211_CONF_CHANGE_CHANNEL) {
-		const struct cfg80211_chan_def *cd = &hw->conf.chandef;
-		u8 pri_ch = (u8)ieee80211_frequency_to_channel(cd->chan->center_freq);
-		u8 cen_ch = (u8)ieee80211_frequency_to_channel(cd->center_freq1);
-		u8 bw = (cd->width == NL80211_CHAN_WIDTH_40) ? 1 : 0;
-		u8 pri_idx = 0;
-		s16 old_dbm = priv->txpower_dbm;
-		u8 old_atten = priv->tx_pwr_atten;
-		unsigned long flags;
-
-		if (pri_ch < 1 || pri_ch > 13 || cen_ch < 1 || cen_ch > 13) {
-			mutex_unlock(&priv->conf_mutex);
-			return -EINVAL;
-		}
-		if (bw)
-			pri_idx = (cd->chan->center_freq > cd->center_freq1) ? 1 : 2;
-		/* Stage attenuation before channel TXAGC programming so joint changes take effect atomically. */
-		if (changed & IEEE80211_CONF_CHANGE_POWER)
-			rtl92fe_phy_update_txpower_state(priv, hw->conf.power_level);
-		/* Close both admission and IRQ rearm before taking ownership of RX. */
-		spin_lock_irqsave(&priv->himr_lock, flags);
-		WRITE_ONCE(priv->retuning, true);
-		priv->irq_masked = true;
-		priv->irq_epoch++;
-		if (!pci_channel_offline(priv->pdev))
-			rtl_w32(priv, REG_HIMR0, 0);
-		spin_unlock_irqrestore(&priv->himr_lock, flags);
-		rtl92fe_sync_submitters(priv);
-		synchronize_irq(priv->pdev->irq);
-		napi_disable(&priv->napi);
-		rtl92fe_rx_drain_pre_retune(priv);
-
-		if (pci_channel_offline(priv->pdev))
-			rc = -EIO;
-		else
-			rc = rtl92fe_set_channel_bw(priv, cen_ch, bw, pri_idx, pri_ch);
-
-		/* Keep stop/AER's enable/disable pairing intact even on fatal error. */
-		napi_enable(&priv->napi);
-		spin_lock_irqsave(&priv->himr_lock, flags);
-		if (pci_channel_offline(priv->pdev))
-			rc = -EIO;
-		if (rc) {
-			priv->txpower_dbm = old_dbm;
-			priv->tx_pwr_atten = old_atten;
-		}
-		if (!rc || rc == -ETIMEDOUT) {
-			/* A live drain timeout restored the previous channel's TXPAUSE. */
-			priv->irq_epoch++;
-			priv->irq_masked = false;
-			smp_store_release(&priv->retuning, false);
-			rtl_w32(priv, REG_HIMR0, priv->himr0);
-		} else {
-			/* Failed BAR: leave datapath admission and interrupts closed. */
-			WRITE_ONCE(priv->hw_failed, true);
-		}
-		spin_unlock_irqrestore(&priv->himr_lock, flags);
-
-		if (priv->hw_failed) {
-			ieee80211_stop_queues(hw);
-			rtl92fe_request_rx_recovery(priv);
-		}
-	} else if (changed & IEEE80211_CONF_CHANGE_POWER) {
+	if (changed & IEEE80211_CONF_CHANGE_CHANNEL)
+		rc = rtl92fe_retune_channel(priv, hw, changed);
+	else if (changed & IEEE80211_CONF_CHANGE_POWER)
 		rtl92fe_phy_set_txpower(priv, hw->conf.power_level);
-	}
 	mutex_unlock(&priv->conf_mutex);
 	return rc;
 }
@@ -718,6 +782,14 @@ static int rtl92fe_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	memset(rsta, 0, sizeof(*rsta));
 	rsta->macid = (u8)bit;
 	rsta->valid = true;
+	ether_addr_copy(rsta->addr, sta->addr);
+	rsta->ht_supported = sta->deflink.ht_cap.ht_supported;
+	rsta->bw40 = !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40);
+	rsta->mcs_mask[0] = sta->deflink.ht_cap.mcs.rx_mask[0];
+	rsta->mcs_mask[1] = sta->deflink.ht_cap.mcs.rx_mask[1];
+	rsta->last_tx_rate = 0xffu;
+	rsta->last_tx_mcs = -1;
+	priv->stas[bit] = rsta;
 	mutex_unlock(&priv->conf_mutex);
 	return 0;
 }
@@ -729,8 +801,11 @@ static int rtl92fe_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	struct rtl92fe_sta *rsta = (struct rtl92fe_sta *)sta->drv_priv;
 
 	mutex_lock(&priv->conf_mutex);
-	if (rsta->valid && rsta->macid > 0 && rsta->macid < RTL92FE_MAX_MACIDS)
+	if (rsta->valid && rsta->macid > 0 && rsta->macid < RTL92FE_MAX_MACIDS) {
+		if (priv->stas[rsta->macid] == rsta)
+			priv->stas[rsta->macid] = NULL;
 		clear_bit(rsta->macid, &priv->macid_map);
+	}
 	WRITE_ONCE(rsta->ampdu_tid_mask, 0);
 	rsta->valid = false;
 	mutex_unlock(&priv->conf_mutex);
@@ -1101,7 +1176,12 @@ static int rtl92fe_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	atomic64_set(&priv->tx_dma_noack_requested_cnt, 0);
 	atomic64_set(&priv->tx_dma_status_requested_cnt, 0);
 	atomic64_set(&priv->tx_bench_assumed_ack_cnt, 0);
+	atomic64_set(&priv->tx_data_seeded_cnt, 0);
+	atomic64_set(&priv->tx_data_hw_ra_cnt, 0);
 	atomic64_set(&priv->bcn_desc_busy_cnt, 0);
+	priv->last_data_tx_rate = 0xffu;
+	priv->last_data_tx_mcs = -1;
+	priv->c2h_txrpt_last_rate = 0xffu;
 	mutex_init(&priv->conf_mutex);
 	INIT_WORK(&priv->bcn_work, rtl92fe_bcn_work);
 	INIT_DELAYED_WORK(&priv->therm_work, rtl92fe_therm_work);

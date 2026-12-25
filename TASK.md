@@ -36,8 +36,11 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] Inert maintenance script `usr/sbin/hg323dac-maint` (`ntp-check`, `pon-health`, `reconnect`)
 - [x] Disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
 - [x] **Hardware telemetry (`4659713`):** section #6 `realtek-thermal.c` signed 19-bit Q8.10 sub-°C (`60.7–63.5 °C`) + RO sysfs (`adc_raw`, `tm_max_mc`, `tm_min_mc`, `pwron_rdy`, `pwron_raw`, `pwron_mc`), `rtl8192fe` raw `RF 0x42` debugfs (`raw=36..38`, `base=35`), `gn25l95` DDM (`hwmon1`); documented in `docs/HARDWARE_TELEMETRY.md`
-- [x] **`luci-app-temp` + `tempd` ([`Mr-T-443/luci-app-temp`](https://github.com/Mr-T-443/luci-app-temp), `d0f174e`):** RAM-only 52 B-header CRC32 ring daemon + native LuCI UI (`+ucode-mod-socket`); wired into `hg323dac-dualband-router.config` (`d250e4f`, CI `51835868057` compiled `8.7 MiB` — caught & fixed `luci-app-onu` stale `tmp/.packageinfo` drop in `scripts/apply-port.sh`)
-- [x] **Live `wan_6` collision fix on `192.168.5.1`:** `network.wan.ipv6='1'` stops `autoipv6` `wan_6` crash-loop (~3×/s `ubus error: Invalid argument` triggering `https-dns-proxy` reloads); idle load dropped **`2.12 → 0.00, 0.00, 0.39`** (`99.6%` idle, `59.8 MiB` `MemAvailable`) with zero PPPoE/PD interruption
+- [x] **`luci-app-temp` + `tempd` ([`Mr-T-443/luci-app-temp`](https://github.com/Mr-T-443/luci-app-temp), `d0f174e`):** RAM-only 52 B-header CRC32 ring daemon + native LuCI UI (`+ucode-mod-socket`); fixed `metadata.pm` `$srcpackage{"openwrt"}` collision by flattening `openwrt/Makefile` in `scripts/apply-port.sh` (`8ee0571`, CI `51838761043` **`8.7 MiB`**); **live-verified on `192.168.5.1`** with all **7 sensors** (`cpu_thermal=60.732 °C`, `gn25l95` temp/V/mA/TX/RX, `rtl8192fe` raw `RF 0x42=37`), `luci.temp history` 5 s RAM ring (`26 KB`), and `luci-app-onu` + `onud` intact
+- [x] **Live `wan_6` collision fix on `192.168.5.1`:** `network.wan.ipv6='1'` stops `autoipv6` `wan_6` crash-loop (~3×/s `ubus error: Invalid argument` triggering `https-dns-proxy` reloads); idle load dropped **`2.12 → 0.00, 0.00, 0.39`** (`99.6%` idle, `59.8 MiB` `MemAvailable`), LAN TCP jumped **`480/212 → 581/356 Mbps`** (1-s) and **`372/360 → 511/472 Mbps`** (4-s)
+- [x] **Live carrier VoIP VLAN + split-DNS + QoS (zero FXS, zero creds on ONT):** isolated tagged VoIP VLAN interface + `fw4` `lan->voip` masquerade zone + dynamic hotplug routes/`dnsmasq` split-DNS (`rebind_domain`) + `CAKE diffserv4` (`Voice` tin `22.5 Mbit`) + `hg323dac_voip_qos` (`nft -c -f` OK); LAN → ONT → VoIP VLAN → SIP registrar ping **`17.39 / 17.73 / 17.98 ms` (`0%` loss)**
+- [x] **`eth0` SMT-aware `RPS=c` baked into `hg323dac-tune` (`8ad09d2`):** Core 1 (`CPU2+CPU3`) only; LAN TCP 1-s **`524/289 → 718/301 Mbps`**, 4-s **`329/260 → 679/394 Mbps` (+106% fwd!)**
+- [x] **Disaster-recovery backup + cached local build:** private GitHub repo `Mr-T-443/hg323dac-private-backup` (`PRIVATE`, `9900ea3`, 111 files, `SHA256SUMS.txt`, zero host passwords); local cached OpenWrt build environment on host (`b4e9ce138397`, `8.0 GB` compressed `ccache`, `shared-dl` warmed, `apply-port` verified)
 
 ## Phase 5.5 — Optical TX Root Cause, `PW2` Unlock & Safety Cutoffs
 - [x] Diagnose `GN25L95` locked reads (`PW2` unlock from `buf[0x24d..0x250]`, `PERSIST_OFF` `0x03`-first guard)
@@ -130,10 +133,12 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 
 ### Remaining Wi-Fi & telemetry work
 
-- [ ] Rebuild `hg323dac-dualband-router.config` after the `scripts/apply-port.sh` `luci-app-onu` + `luci-app-temp` fix, verify both `luci-app-onu`/`onud` and `luci-app-temp`/`tempd` appear in manifest, and flash to `192.168.5.1`.
-- [ ] Live-verify `luci-app-temp` dashboard/SVG graphs/RAM ring on `192.168.5.1` (`cpu_thermal` Q8.10, `THERMAL_STS`, `gn25l95`, `rtl8192fe` `RF 0x42`).
-- [ ] Live-sweep `rtl8812fe` (`data_use_hw_ra`, `data_vht_seed_mcs`, `igi` `0x1d70`, `rx_rdu` at `10 dBm` vs `28 dBm`) and `rtl8192fe` (`data_ht_seed_mcs=15`, `enable_c2h_txrpt`, `data_use_hw_ra`) with `mr90x` + `profile_ont.sh`.
-- [ ] Run `tools/perf_ab.sh` A/B sweep (`RPS`, `CAKE`, `BBR`/buffers, GMAC NAPI candidates from `docs/GMAC_DATAPATH_AUDIT.md`) + 15–30 min simultaneous dual-band soak.
+- [x] Rebuilt `hg323dac-dualband-router.config` (`8ee0571`, CI `51838761043`), confirmed both `luci-app-onu`/`onud` and `luci-app-temp`/`tempd` in manifest, flashed & live-verified all 7 sensors + RAM ring + `wan`/`wan6`/`voip` + split-DNS on `192.168.5.1`.
+- [x] Live-swept `rtl8812fe` (`IGI 0x20` vs `0x46/0x54`, `data_vht_seed_mcs`, `h2c_ra_enable`) — **`13 → 195 Mbps` PHY, `10.7 → 41.9 Mbps` `-R`** — and `rtl8192fe` (`data_ht_seed_mcs=15` **`65 → 130 Mbps`**, `enable_c2h_txrpt=Y` **`c2h_rx_cnt=6232`**).
+- [x] Run `tools/perf_ab.sh` live A/B (`baseline` vs `lowlat` vs `maxtput`, `HZ=100` skip verified) and `eth0` `RPS` sweep (`rps=c` **+106% 4-s**, baked in `8ad09d2`).
+- [ ] Flash & verify final `7f16afe` CI build (`51845825529`: `eth0 RPS=c` + `RTL8812FE_RX_RING_SIZE=256` + `napi_alloc_skb()`, reverted truncated DMA sync/copybreak regression from `56fe4ef`).
+- [ ] Future driver follow-ups: `rtl8192fe` `C2H_88XX_TX_REPORT (0x03)` parser + `data_use_hw_ra` H2C RA; `rtl8812fe` RX path attenuation (`-84` vs `-19 dBm`) & reducing `CPU2`/`CPU3` `90-100%` softirq ceiling.
+- [ ] Optional: add `siproxd` package (non-FXS, OpenSSL-free) from `telephony` feed for LAN/Wi-Fi softphone proxying (VoIP VLAN + split-DNS + `diffserv4` + `hg323dac_voip_qos` already verified live).
 
 ## Phase 7 — Release Editions & CI Build Speed
 - [x] `hg323dac-wired-router.config` + `hg323dac-minimal-onu.config` (zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`a1de69e`)

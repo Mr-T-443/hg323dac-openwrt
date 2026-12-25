@@ -214,3 +214,45 @@ If tracefs and event tracing are available, use a fresh, private ftrace instance
 Compare event rates with and without the second radio. High CPU1 softirq and squeeze with little run delay favors RX service work. High delay on both siblings during resolver churn favors removing runnable work first. Confirm with matched untraced repetitions.
 
 **Decision rule.** Alternate A/B and B/A for at least three matched pairs. Report median paired change and range in receiver Mbps, retransmits, UDP loss, loaded minus idle p95 RTT, busiest VPE, drops, minimum available memory and temperature. Require the row target in at least two pairs beyond baseline noise. Reject a >3% loss in either direction, >2 ms worse p95 inflation, memory below 30 MiB, new driver drops, failed joins, resolver failure, shaping bypass or thermal throttling. Restore A, check both IP families and repeat the failing case. Soak successful changes for 30 minutes under combined traffic before considering deployment.
+
+---
+
+## 6. Verified Live Silicon Results (`2026-12-26`)
+
+Measured on `HG323DAC` HW V4.1 (`RTL9607C`, `HZ=100`) with live dual-stack FTTH + `bpir3` LAN + `mr90x` STA client at 3 m.
+
+### 6.1 `wan_6` Crash-Loop Fix (`network.wan.ipv6='1'`)
+
+| Metric | Before (`ipv6='auto'`) | After (`ipv6='1'`) | Delta |
+|---|---:|---:|---:|
+| Idle load avg (1 m) | `1.58–2.36` | **`0.00`** (`99.6%` idle) | Eliminated |
+| LAN TCP 1-s (`bpir3`, fwd / `-R`) | `480 / 212 Mbps` | **`581 / 356 Mbps`** | **+21% / +68%** |
+| LAN TCP 4-s (`bpir3`, fwd / `-R`) | `372 / 360 Mbps` | **`511 / 472 Mbps`** | **+37% / +31%** |
+| LAN UDP 100M `-R` | `75.8 Mbps` (`0%` loss) | **`100.0 Mbps`** (`0%` loss, `0.125 ms`) | **+32%** |
+
+### 6.2 `eth0` SMT-Aware RPS Sweep (`irq24` on `CPU1`, Core 0)
+
+| `eth0` `rps_cpus` | Target VPEs | TCP 1-s (fwd / `-R`) | TCP 4-s (fwd / `-R`) | Notes |
+|---|---|---:|---:|---|
+| `0` (old default) | `CPU1` only | `524 / 289 Mbps` | `329 / 260 Mbps` | Baseline |
+| `1` (`CPU0`) | Core 0 SMT sibling | `452 / 229 Mbps` | `298 / 248 Mbps` | Regression (`-5%..-21%`) |
+| `4` (`CPU2`) | Core 1 single VPE | `704 / 294 Mbps` | `310 / 263 Mbps` | High 1-stream peak |
+| `d` (`CPU0+2+3`) | Mixed Core 0 + 1 | `575 / 298 Mbps` | `562 / 412 Mbps` | Strong multi-stream |
+| **`c` (`CPU2+CPU3`)** | **Core 1 only** | **`718 / 301 Mbps`** | **`679 / 394 Mbps`** | **Baked in `hg323dac-tune` (`8ad09d2`, +106% 4-s fwd!)** |
+
+### 6.3 Wi-Fi Driver Findings (`8ee0571` & `56fe4ef` → `7f16afe`)
+
+- **`rtl8812fe` (5 GHz):**
+  - `8ee0571` lifted `mr90x` `rx bitrate` **`13.0 → 195.0 MBit/s VHT-MCS 4 80MHz short GI`** (`last_data_dw4=0x0401ff30`) and `ONT → sta5` (`-R`) **`10.7 → 41.9 Mbps`** (~4×).
+  - Raising `IGI` (`0x1d70`) from `0x20` to `0x46`/`0x54` deafened RX (`50%`/`100%` loss), confirming `0x20` is correct and pointing to real RX path attenuation (`-84 dBm` vs `mr90x` `-19 dBm`).
+  - `tools/profile_ont.sh` during active `5 GHz` load pinned `CPU3` at **`90.6%` softirq** (`31.7` `time_squeeze/s`) at only `3,552 pkt/s` (`35.9 Mbps`), `rx_rdu=47` on 128-slot ring (`RX_RING` doubled to `256` in `56fe4ef`/`7f16afe`).
+- **`rtl8192fe` (2.4 GHz):**
+  - `data_ht_seed_mcs=15` doubled PHY rate live (`65 → 130 MBit/s MCS 15`, `0x1b`) while TCP stayed `40.5 / 38.8 Mbps` vs `40.8 / 39.1 Mbps`, confirming CPU/TX-overhead ceiling rather than PHY rate.
+  - `enable_c2h_txrpt=Y` (`0x0421`) delivered **`c2h_rx_cnt=6232`** (`c2h_malformed_cnt=0`, `c2h_last_cmd=0x03`, `C2H_88XX_TX_REPORT`, `txrpt47c=0x070a0002`). Adding a dedicated `0x03` parser is the next follow-up.
+  - `tools/profile_ont.sh` pinned `CPU2` at **`100.0%` softirq** (`34.6` `time_squeeze/s`, `irq30=0/s`) under single-radio load.
+- **Rejected optimization (`56fe4ef`, reverted in `7f16afe`):** Truncating `dma_sync_single_for_cpu()` / `for_device()` to RX descriptor byte count + `256 B` copybreak passed `AUTH` (`~30 B`) but dropped `ASSOC REQ` on non-coherent MIPS32 (stale D-cache beyond `sync_len`). Reverted while keeping `RTL8812FE_RX_RING_SIZE=256`, `napi_alloc_skb()`, and `eth0 RPS=c`.
+
+### 6.4 `perf_ab.sh` Live A/B (`baseline` vs `maxtput`, RAM only)
+
+- `baseline`: DNS cold `32 ms` / warm `20 ms` / cached `18 ms`, IPv4 `5.74/6.68/7.51 ms`, `tc_ingress_pk_delay=697 us`, `MemAvailable=55.3 MiB`.
+- `maxtput`: DNS cold **`16 ms` (-50%)** / cached **`14 ms` (-22%)**, `tc_ingress_pk_delay=379 us` (-46%), `MemAvailable=55.3 MiB` (`HZ=100` `SKIP(EINVAL:min=20000)` verified live).

@@ -19,11 +19,21 @@ set -eu
 # Defaults (all overridable via flags or environment variables).
 MODE=""
 PROFILE=""
+PROFILE_SNAP=0
 LIVE=0
 DRY_RUN=0
 COMMIT=0
 FORMAT="tsv"
 FIX_WAN6_DUP=0
+MAX_LOAD="${PERF_AB_MAX_LOAD:-1.50}"
+SYSCTL_LAST_SKIPPED=0
+TIMING_SRC="date_s"
+PREFLIGHT_STATUS="ok"
+PREFLIGHT_WAN6_DUP=0
+PREFLIGHT_UBUS_ERR=0
+PREFLIGHT_HIGH_LOAD=0
+PREFLIGHT_LOAD1="n/a"
+PREFLIGHT_WARNINGS=""
 
 STATE_FILE="${PERF_AB_STATE_FILE:-/tmp/perf_ab_baseline.state}"
 SYSCTL_CONF="${PERF_AB_SYSCTL_CONF:-/etc/sysctl.d/99-perf-ab.conf}"
@@ -60,12 +70,14 @@ SYSCTL_KEYS="net.core.netdev_budget_usecs net.core.netdev_budget vm.swappiness n
 
 usage() {
 	cat <<'EOF'
-Usage: perf_ab.sh --mode <bench|apply|restore> [options]
+Usage: perf_ab.sh --mode <bench|apply|restore|profile-snap> [options]
 
 Modes:
   --mode bench                    Measure DNS, RTT, CAKE qdisc, RAM, CPU, IRQs, thermal
   --mode apply --profile <name>   Apply profile (baseline|lowlat|maxtput|lean)
   --mode restore                  Restore untouched baseline snapshot from state file
+  --mode profile-snap             Read-only snapshot of RPS, sysctl, IRQ affinity, tc, Wi-Fi stats
+  --profile-snap                  Shorthand for --mode profile-snap (or append to --mode bench)
 
 Execution guards (required for apply and restore):
   --live                          Execute mutations on the target
@@ -98,6 +110,7 @@ Benchmark options:
   --sample-sec <sec>              CPU/IRQ delta sampling window in seconds (default: 1)
   --load-url <url>                Optional HTTP(S) URL streamed during loaded RTT test
   --load-cmd <cmd>                Optional command run during loaded RTT test
+  --max-load <num>                Preflight 1m loadavg warning threshold (default: 1.50)
   -h, --help                      Show this help message
 EOF
 }
@@ -253,22 +266,121 @@ sysctl_key_to_state() {
 	printf '%s' "$1" | tr '.' '_'
 }
 
-# Read current monotonic-ish timestamp in milliseconds (POSIX + BusyBox safe).
+append_line() {
+	if [ -n "$1" ]; then
+		printf '%s\n%s' "$1" "$2"
+	else
+		printf '%s' "$2"
+	fi
+}
+
+# Detect kernel HZ if exposed via env override or /proc/config.gz (read-only).
+detect_kernel_hz() {
+	if [ -n "${PERF_AB_KERNEL_HZ:-}" ] && is_pos_int "$PERF_AB_KERNEL_HZ"; then
+		printf '%s\n' "$PERF_AB_KERNEL_HZ"
+		return 0
+	fi
+	dk_cfg="$PROC_ROOT/config.gz"
+	if [ -r "$dk_cfg" ]; then
+		dk_hz=""
+		if command -v zcat >/dev/null 2>&1; then
+			dk_hz=$(zcat "$dk_cfg" 2>/dev/null | sed -n 's/^CONFIG_HZ=\([0-9][0-9]*\)$/\1/p' | head -n 1 || true)
+		elif command -v gzip >/dev/null 2>&1; then
+			dk_hz=$(gzip -dc "$dk_cfg" 2>/dev/null | sed -n 's/^CONFIG_HZ=\([0-9][0-9]*\)$/\1/p' | head -n 1 || true)
+		fi
+		if is_pos_int "$dk_hz"; then
+			printf '%s\n' "$dk_hz"
+			return 0
+		fi
+	fi
+	printf '\n'
+}
+
+# Linux 6.18 enforces netdev_budget_usecs >= 2 * USEC_PER_SEC / HZ.
+netdev_budget_min_usecs() {
+	nb_hz=$(detect_kernel_hz)
+	if is_pos_int "$nb_hz"; then
+		printf '%s\n' "$((2000000 / nb_hz))"
+	else
+		printf '\n'
+	fi
+}
+
+# Read integer milliseconds from /proc/uptime centiseconds (IEEE-754 awk safe on 32-bit).
+read_uptime_ms() {
+	[ -r "$PROC_ROOT/uptime" ] || return 1
+	awk 'NR == 1 {
+		tok = $1
+		if (tok ~ /^[0-9]+(\.[0-9]+)?$/) {
+			dot = index(tok, ".")
+			if (dot > 0) {
+				sec = substr(tok, 1, dot - 1) + 0
+				frac = substr(tok, dot + 1)
+				while (length(frac) < 3) frac = frac "0"
+				ms = sec * 1000 + substr(frac, 1, 3) + 0
+			} else {
+				ms = (tok + 0) * 1000
+			}
+			printf "%.0f\n", ms
+			found = 1
+			exit
+		}
+	} END { if (!found) exit 1 }' "$PROC_ROOT/uptime" 2>/dev/null
+}
+
+# Report active clock source for elapsed timing.
+detect_timing_src() {
+	if read_uptime_ms >/dev/null 2>&1; then
+		printf 'proc_uptime_cs\n'
+		return 0
+	fi
+	dt_val=$(date +%s%3N 2>/dev/null || true)
+	case "$dt_val" in
+		""|*[!0-9]*)
+			printf 'date_s\n'
+			;;
+		*)
+			if [ "${#dt_val}" -ge 13 ]; then
+				printf 'date_ms\n'
+			else
+				printf 'date_s\n'
+			fi
+			;;
+	esac
+}
+
+# Read current monotonic timestamp in milliseconds (POSIX + BusyBox safe).
+# Prefers /proc/uptime centiseconds over date +%s%3N (unsupported on BusyBox).
 now_ms() {
+	if nm_up=$(read_uptime_ms); then
+		printf '%s\n' "$nm_up"
+		return 0
+	fi
 	nm_val=$(date +%s%3N 2>/dev/null || true)
 	case "$nm_val" in
 		""|*[!0-9]*)
-			if [ -r "$PROC_ROOT/uptime" ]; then
-				awk '{ printf "%.0f\n", $1 * 1000; exit }' "$PROC_ROOT/uptime"
-			else
-				nm_s=$(date +%s 2>/dev/null || printf '0')
-				printf '%s000\n' "$nm_s"
-			fi
+			nm_s=$(date +%s 2>/dev/null || true)
+			case "$nm_s" in
+				""|*[!0-9]*) printf '0\n' ;;
+				*) printf '%s000\n' "$nm_s" ;;
+			esac
 			;;
 		*)
-			printf '%s\n' "$nm_val"
+			if [ "${#nm_val}" -ge 13 ]; then
+				printf '%s\n' "$nm_val"
+			else
+				nm_s=$(date +%s 2>/dev/null || true)
+				case "$nm_s" in
+					""|*[!0-9]*) printf '0\n' ;;
+					*) printf '%s000\n' "$nm_s" ;;
+				esac
+			fi
 			;;
 	esac
+}
+
+elapsed_ms() {
+	awk -v a="$1" -v b="$2" 'BEGIN { d = b - a; if (d < 0) d = 0; printf "%.0f\n", d }'
 }
 
 # Emit a metric row into BENCH_OUT_FILE in TSV or JSON format.
@@ -319,7 +431,7 @@ dns_query_ms() {
 			return 0
 		}
 		dq_t1=$(now_ms)
-		printf '%s\n' "$((dq_t1 - dq_t0))"
+		elapsed_ms "$dq_t0" "$dq_t1"
 		return 0
 	elif [ "$dq_tool" = "nslookup" ]; then
 		dq_t0=$(now_ms)
@@ -328,7 +440,7 @@ dns_query_ms() {
 			return 0
 		fi
 		dq_t1=$(now_ms)
-		printf '%s\n' "$((dq_t1 - dq_t0))"
+		elapsed_ms "$dq_t0" "$dq_t1"
 		return 0
 	fi
 	printf 'na\n'
@@ -687,7 +799,260 @@ read_thermal_mc() {
 	esac
 }
 
+add_preflight_warn() {
+	ap_msg=$1
+	PREFLIGHT_STATUS="warn"
+	PREFLIGHT_WARNINGS="${PREFLIGHT_WARNINGS}${PREFLIGHT_WARNINGS:+; }${ap_msg}"
+	warn "PREFLIGHT: $ap_msg"
+}
+
+# Read-only preflight check for wan_6 collision, ubus errors, and high loadavg.
+# Never mutates /etc/config/network or runtime system state.
+run_preflight_checks() {
+	PREFLIGHT_STATUS="ok"
+	PREFLIGHT_WAN6_DUP=0
+	PREFLIGHT_UBUS_ERR=0
+	PREFLIGHT_HIGH_LOAD=0
+	PREFLIGHT_LOAD1="n/a"
+	PREFLIGHT_WARNINGS=""
+
+	pf_wan_v6=$(read_uci_val 'network.wan.ipv6')
+	pf_wan6_proto=$(read_uci_val 'network.wan6.proto')
+	pf_wan6_show=""
+	if command -v uci >/dev/null 2>&1; then
+		pf_wan6_show=$(uci -q show network.wan6 2>/dev/null || true)
+	fi
+	if [ "$pf_wan_v6" = "auto" ] && { [ "$pf_wan6_proto" != "__UNSET__" ] || [ -n "$pf_wan6_show" ]; }; then
+		PREFLIGHT_WAN6_DUP=1
+		add_preflight_warn "wan_6 collision: network.wan.ipv6='auto' with explicit network.wan6 (never auto-mutated; resolve manually in /etc/config/network)"
+	fi
+
+	if command -v ubus >/dev/null 2>&1; then
+		pf_ubus_list=$(ubus list 2>/dev/null || true)
+		if printf '%s\n' "$pf_ubus_list" | grep -qx 'network.interface.wan_6' && \
+		   printf '%s\n' "$pf_ubus_list" | grep -qx 'network.interface.wan6'; then
+			PREFLIGHT_WAN6_DUP=1
+			add_preflight_warn "duplicate live ubus interfaces: network.interface.wan_6 and network.interface.wan6 both registered"
+		fi
+	fi
+
+	if command -v logread >/dev/null 2>&1; then
+		pf_logs=$(logread 2>/dev/null | tail -n 200 || true)
+		if [ -n "$pf_logs" ]; then
+			pf_ubus_cnt=$(printf '%s\n' "$pf_logs" | grep -ciE 'wan_6.*(ubus|error|fail|crash|loop)|ubus[[:space:]]+error' || true)
+			if is_pos_int "$pf_ubus_cnt"; then
+				PREFLIGHT_UBUS_ERR=1
+				add_preflight_warn "detected ${pf_ubus_cnt} wan_6/ubus error log line(s) in recent logread"
+			fi
+			pf_reload_cnt=$(printf '%s\n' "$pf_logs" | grep -ciE 'https-dns-proxy.*(reload|restart)|reloading https-dns-proxy' || true)
+			if is_pos_int "$pf_reload_cnt" && [ "$pf_reload_cnt" -ge 5 ]; then
+				PREFLIGHT_UBUS_ERR=1
+				add_preflight_warn "detected ${pf_reload_cnt} https-dns-proxy reload log line(s) (possible wan_6 churn)"
+			fi
+		fi
+	fi
+
+	if [ -r "$PROC_ROOT/loadavg" ]; then
+		pf_load1=$(awk 'NR == 1 { print $1; exit }' "$PROC_ROOT/loadavg" 2>/dev/null || true)
+		if [ -n "$pf_load1" ] && is_json_number "$pf_load1"; then
+			PREFLIGHT_LOAD1="$pf_load1"
+			if awk -v l="$pf_load1" -v th="$MAX_LOAD" 'BEGIN { exit (l + 0 >= th + 0 ? 0 : 1) }'; then
+				PREFLIGHT_HIGH_LOAD=1
+				add_preflight_warn "high load average ${pf_load1} (>= ${MAX_LOAD}); A/B measurements may be skewed"
+			fi
+		fi
+	fi
+}
+
+# --- Read-only --profile-snap helpers ---
+
+read_iface_rps() {
+	ri_dev=$1
+	ri_out=""
+	for ri_p in "$SYS_ROOT/class/net/$ri_dev/queues"/rx-*/rps_cpus; do
+		if [ -r "$ri_p" ]; then
+			ri_q=$(basename "$(dirname "$ri_p")")
+			ri_v=$(head -n 1 "$ri_p" 2>/dev/null | tr -d '[:space:]')
+			[ -n "$ri_v" ] || ri_v="n/a"
+			ri_out="${ri_out}${ri_out:+,}${ri_q}:${ri_v}"
+		fi
+	done
+	if [ -z "$ri_out" ]; then
+		printf 'n/a\n'
+	else
+		printf '%s\n' "$ri_out"
+	fi
+}
+
+read_snap_sysctl() {
+	rss_val=$(read_sysctl_val "$1")
+	if [ -z "$rss_val" ] || [ "$rss_val" = "__UNSET__" ]; then
+		printf 'n/a\n'
+	else
+		printf '%s\n' "$rss_val"
+	fi
+}
+
+read_irq_affinity_for() {
+	ria_name=$1
+	if [ ! -r "$PROC_ROOT/interrupts" ]; then
+		printf 'n/a\n'
+		return 0
+	fi
+	ria_irqs=$(awk -v pat="(^|[^a-z0-9_])${ria_name}([^a-z0-9_]|$)" '
+		NR > 1 && tolower($0) ~ pat {
+			irq = $1
+			sub(/:$/, "", irq)
+			if (irq ~ /^[0-9]+$/) print irq
+		}' "$PROC_ROOT/interrupts" 2>/dev/null || true)
+	if [ -z "$ria_irqs" ]; then
+		printf 'n/a\n'
+		return 0
+	fi
+	ria_out=""
+	for ria_n in $ria_irqs; do
+		ria_af_path="$PROC_ROOT/irq/$ria_n/smp_affinity"
+		if [ -r "$ria_af_path" ]; then
+			ria_af=$(head -n 1 "$ria_af_path" 2>/dev/null | tr -d '[:space:]')
+			[ -n "$ria_af" ] || ria_af="n/a"
+		else
+			ria_af="n/a"
+		fi
+		ria_out="${ria_out}${ria_out:+,}${ria_n}:${ria_af}"
+	done
+	printf '%s\n' "$ria_out"
+}
+
+summarize_tc_qdisc() {
+	st_dev=$1
+	if ! command -v tc >/dev/null 2>&1 || [ -z "$st_dev" ]; then
+		printf 'n/a\n'
+		return 0
+	fi
+	st_raw=$(tc -s qdisc show dev "$st_dev" 2>/dev/null || true)
+	if [ -z "$st_raw" ]; then
+		printf 'n/a\n'
+		return 0
+	fi
+	if printf '%s\n' "$st_raw" | grep -q 'qdisc cake'; then
+		st_parsed=$(printf '%s\n' "$st_raw" | parse_tc_cake)
+		printf '%s\n' "$st_parsed" | awk '{
+			pk = ($1 ~ /^[0-9]+$/) ? $1 "us" : "n/a"
+			av = ($2 ~ /^[0-9]+$/) ? $2 "us" : "n/a"
+			sp = ($3 ~ /^[0-9]+$/) ? $3 "us" : "n/a"
+			dr = ($4 ~ /^[0-9]+$/) ? $4 : "n/a"
+			mk = ($5 ~ /^[0-9]+$/) ? $5 : "n/a"
+			ad = ($6 ~ /^[0-9]+$/) ? $6 : "n/a"
+			mb = ($7 ~ /^[0-9]+$/) ? $7 "B" : "n/a"
+			printf "cake(pk=%s,av=%s,sp=%s,drops=%s,marks=%s,ack_drop=%s,mem=%s)\n", pk, av, sp, dr, mk, ad, mb
+		}'
+		return 0
+	fi
+	printf '%s\n' "$st_raw" | awk '
+		/^qdisc / {
+			kind = $2
+			if (dropped == "") dropped = "n/a"
+		}
+		/dropped [0-9]+/ {
+			for (i = 1; i <= NF; i++) {
+				if ($i == "dropped" && i + 1 <= NF) {
+					d = $(i + 1); sub(/,/, "", d)
+					if (d ~ /^[0-9]+$/) dropped = d
+				}
+			}
+		}
+		END {
+			if (kind == "") print "n/a"
+			else printf "%s(drops=%s)\n", kind, dropped
+		}'
+}
+
+find_wifi_stats_file() {
+	fw_drv=$1
+	for fw_p in "$SYS_ROOT/kernel/debug/ieee80211"/phy*/"$fw_drv"/stats; do
+		if [ -r "$fw_p" ]; then
+			printf '%s\n' "$fw_p"
+			return 0
+		fi
+	done
+	printf '\n'
+}
+
+extract_debugfs_counter() {
+	ed_file=$1
+	ed_key=$2
+	if [ -z "$ed_file" ] || [ ! -r "$ed_file" ]; then
+		printf 'n/a\n'
+		return 0
+	fi
+	awk -v k="${ed_key}:" '{
+		for (i = 1; i < NF; i++) {
+			if ($i == k) {
+				print $(i + 1)
+				found = 1
+				exit
+			}
+		}
+	} END { if (!found) print "n/a" }' "$ed_file"
+}
+
+emit_profile_snap_kvs() {
+	emit_kv "rps_cpus_eth0" "$(read_iface_rps eth0)"
+	if [ "$EGRESS_IFACE" != "eth0" ]; then
+		emit_kv "rps_cpus_${EGRESS_IFACE}" "$(read_iface_rps "$EGRESS_IFACE")"
+	fi
+	for ep_d in "$SYS_ROOT/class/net"/*; do
+		[ -d "$ep_d/queues" ] || continue
+		ep_name=$(basename "$ep_d")
+		[ "$ep_name" != "eth0" ] && [ "$ep_name" != "$EGRESS_IFACE" ] || continue
+		ep_rps=$(read_iface_rps "$ep_name")
+		[ "$ep_rps" != "n/a" ] || continue
+		emit_kv "rps_cpus_${ep_name}" "$ep_rps"
+	done
+
+	ep_hz=$(detect_kernel_hz)
+	ep_min=$(netdev_budget_min_usecs)
+	emit_kv "kernel_hz" "${ep_hz:-n/a}"
+	emit_kv "netdev_budget" "$(read_snap_sysctl 'net.core.netdev_budget')"
+	emit_kv "netdev_budget_usecs" "$(read_snap_sysctl 'net.core.netdev_budget_usecs')"
+	emit_kv "netdev_budget_usecs_min" "${ep_min:-n/a}"
+	emit_kv "tcp_congestion_control" "$(read_snap_sysctl 'net.ipv4.tcp_congestion_control')"
+
+	emit_kv "irq_affinity_eth0" "$(read_irq_affinity_for eth0)"
+	emit_kv "irq_affinity_rtl8192fe" "$(read_irq_affinity_for rtl8192fe)"
+	emit_kv "irq_affinity_rtl8812fe" "$(read_irq_affinity_for rtl8812fe)"
+
+	emit_kv "tc_qdisc_egress" "$(summarize_tc_qdisc "$EGRESS_IFACE")"
+	emit_kv "tc_qdisc_ingress" "$(summarize_tc_qdisc "$INGRESS_IFACE")"
+
+	ep_f92=$(find_wifi_stats_file rtl8192fe)
+	ep_f88=$(find_wifi_stats_file rtl8812fe)
+	emit_kv "wifi_rtl8192fe_rx_rdu" "$(extract_debugfs_counter "$ep_f92" rx_rdu)"
+	emit_kv "wifi_rtl8192fe_bcn_err" "$(extract_debugfs_counter "$ep_f92" bcn_err)"
+	emit_kv "wifi_rtl8192fe_tx_q_stop" "$(extract_debugfs_counter "$ep_f92" tx_q_stop)"
+	emit_kv "wifi_rtl8812fe_rx_rdu" "$(extract_debugfs_counter "$ep_f88" rx_rdu)"
+	emit_kv "wifi_rtl8812fe_bcn_err" "$(extract_debugfs_counter "$ep_f88" bcn_err)"
+	emit_kv "wifi_rtl8812fe_tx_q_stop" "$(extract_debugfs_counter "$ep_f88" tx_q_stop)"
+}
+
+cmd_profile_snap() {
+	if [ "$FORMAT" = "tsv" ]; then
+		printf 'metric\tvalue\n'
+	else
+		BENCH_FIRST=1
+		printf '{\n'
+	fi
+	emit_kv "schema_version" "1"
+	emit_kv "mode" "profile-snap"
+	emit_profile_snap_kvs
+	if [ "$FORMAT" = "json" ]; then
+		printf '\n}\n'
+	fi
+}
+
 cmd_bench() {
+	run_preflight_checks
+	TIMING_SRC=$(detect_timing_src)
 	MEM_AVAIL=$(read_meminfo_val "MemAvailable")
 	MEM_SLAB=$(read_meminfo_val "Slab")
 	MEM_SUNRECLAIM=$(read_meminfo_val "SUnreclaim")
@@ -745,6 +1110,13 @@ cmd_bench() {
 
 	emit_kv "schema_version" "1"
 	emit_kv "mode" "bench"
+	emit_kv "timing_source" "$TIMING_SRC"
+	emit_kv "preflight_status" "$PREFLIGHT_STATUS"
+	emit_kv "preflight_wan6_dup" "$PREFLIGHT_WAN6_DUP"
+	emit_kv "preflight_ubus_err" "$PREFLIGHT_UBUS_ERR"
+	emit_kv "preflight_high_load" "$PREFLIGHT_HIGH_LOAD"
+	emit_kv "loadavg_1m" "$PREFLIGHT_LOAD1"
+	emit_kv "preflight_warnings" "${PREFLIGHT_WARNINGS:-none}"
 	emit_kv "dns_domains_count" "$DNS_DOM_CNT"
 	emit_kv "dns_tool" "$DNS_TOOL"
 	emit_kv "dns_cold_avg_ms" "$DNS_COLD_AVG"
@@ -814,6 +1186,10 @@ cmd_bench() {
 	emit_kv "cpu_pct" "$CPU_PCT"
 	emit_kv "irq_delta" "$IRQ_DELTA"
 	emit_kv "thermal_zone0_mc" "$THERMAL_MC"
+
+	if [ "$PROFILE_SNAP" -eq 1 ]; then
+		emit_profile_snap_kvs
+	fi
 
 	if [ "$FORMAT" = "json" ]; then
 		printf '\n}\n'
@@ -992,15 +1368,61 @@ state_mark_committed() {
 apply_sysctl_kv() {
 	as_k=$1
 	as_v=$2
+	SYSCTL_LAST_SKIPPED=0
+	as_min=""
+	if [ "$as_k" = "net.core.netdev_budget_usecs" ]; then
+		as_min=$(netdev_budget_min_usecs)
+		if [ -n "$as_min" ] && is_uint "$as_v" && [ "$as_v" -lt "$as_min" ]; then
+			SYSCTL_LAST_SKIPPED=1
+			if [ "$DRY_RUN" -eq 1 ]; then
+				printf '[DRY-RUN] SKIP(EINVAL:min=%s) %s=%s\n' "$as_min" "$as_k" "$as_v"
+			else
+				warn "SKIP(EINVAL:min=${as_min}) ${as_k}=${as_v} (keeping current kernel value)"
+			fi
+			return 0
+		fi
+	fi
 	if [ "$DRY_RUN" -eq 1 ]; then
 		printf '[DRY-RUN] sysctl -w %s="%s"\n' "$as_k" "$as_v"
 		return 0
 	fi
 	if ! command -v sysctl >/dev/null 2>&1; then
 		warn "sysctl command not found; skipping $as_k"
+		SYSCTL_LAST_SKIPPED=1
 		return 0
 	fi
-	sysctl -w "${as_k}=${as_v}" >/dev/null || return 1
+	as_rc=0
+	as_out=$(sysctl -w "${as_k}=${as_v}" 2>&1) || as_rc=$?
+	if [ "$as_rc" -eq 0 ]; then
+		return 0
+	fi
+	if [ "$as_k" = "net.core.netdev_budget_usecs" ] && \
+	   printf '%s\n' "$as_out" | grep -qiE 'invalid argument|einval'; then
+		if [ -n "$as_min" ]; then
+			as_floor=$as_min
+		else
+			as_cur=$(read_sysctl_val "$as_k")
+			case "$as_cur" in
+				20000|8000|6666|4000|2000)
+					if is_uint "$as_v" && [ "$as_v" -lt "$as_cur" ]; then
+						as_floor=$as_cur
+					else
+						as_floor="unknown"
+					fi
+					;;
+				*)
+					as_floor="unknown"
+					;;
+			esac
+		fi
+		SYSCTL_LAST_SKIPPED=1
+		warn "SKIP(EINVAL:min=${as_floor}) ${as_k}=${as_v} (keeping current kernel value)"
+		return 0
+	fi
+	if [ -n "$as_out" ]; then
+		printf '%s\n' "$as_out" >&2
+	fi
+	return 1
 }
 
 apply_uci_set_or_del() {
@@ -1238,6 +1660,7 @@ apply_fail_rollback() {
 }
 
 cmd_apply() {
+	run_preflight_checks
 	if [ "$DRY_RUN" -eq 0 ]; then
 		write_baseline_snapshot
 	else
@@ -1263,11 +1686,19 @@ cmd_apply() {
 
 	case "$PROFILE" in
 		lowlat)
-			ca_sysctl_dump=$(printf 'net.core.netdev_budget_usecs=4000\nnet.core.netdev_budget=150\nvm.swappiness=10\nnet.ipv4.tcp_fastopen=3')
-			apply_sysctl_kv "net.core.netdev_budget_usecs" "4000" || apply_fail_rollback "sysctl netdev_budget_usecs failed"
+			if apply_sysctl_kv "net.core.netdev_budget_usecs" "4000"; then
+				if [ "$SYSCTL_LAST_SKIPPED" -eq 0 ]; then
+					ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "net.core.netdev_budget_usecs=4000")
+				fi
+			else
+				apply_fail_rollback "sysctl netdev_budget_usecs failed"
+			fi
 			apply_sysctl_kv "net.core.netdev_budget" "150" || apply_fail_rollback "sysctl netdev_budget failed"
+			[ "$SYSCTL_LAST_SKIPPED" -eq 0 ] && ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "net.core.netdev_budget=150")
 			apply_sysctl_kv "vm.swappiness" "10" || apply_fail_rollback "sysctl vm.swappiness failed"
+			[ "$SYSCTL_LAST_SKIPPED" -eq 0 ] && ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "vm.swappiness=10")
 			apply_sysctl_kv "net.ipv4.tcp_fastopen" "3" || apply_fail_rollback "sysctl tcp_fastopen failed"
+			[ "$SYSCTL_LAST_SKIPPED" -eq 0 ] && ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "net.ipv4.tcp_fastopen=3")
 
 			apply_uci_set_or_del "dhcp.@dnsmasq[0].cachesize" "4000" || apply_fail_rollback "uci dnsmasq cachesize failed"
 			apply_uci_set_or_del "dhcp.@dnsmasq[0].allservers" "1" || apply_fail_rollback "uci dnsmasq allservers failed"
@@ -1289,9 +1720,15 @@ cmd_apply() {
 			fi
 			;;
 		maxtput)
-			ca_sysctl_dump=$(printf 'net.core.netdev_budget_usecs=8000\nnet.core.netdev_budget=300')
-			apply_sysctl_kv "net.core.netdev_budget_usecs" "8000" || apply_fail_rollback "sysctl netdev_budget_usecs failed"
+			if apply_sysctl_kv "net.core.netdev_budget_usecs" "8000"; then
+				if [ "$SYSCTL_LAST_SKIPPED" -eq 0 ]; then
+					ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "net.core.netdev_budget_usecs=8000")
+				fi
+			else
+				apply_fail_rollback "sysctl netdev_budget_usecs failed"
+			fi
 			apply_sysctl_kv "net.core.netdev_budget" "300" || apply_fail_rollback "sysctl netdev_budget failed"
+			[ "$SYSCTL_LAST_SKIPPED" -eq 0 ] && ca_sysctl_dump=$(append_line "$ca_sysctl_dump" "net.core.netdev_budget=300")
 
 			ca_eg_opts="bandwidth ${UP_RATE} diffserv4 dual-srchost nat ack-filter rtt 100ms overhead ${OVERHEAD} memlimit 4096K"
 			ca_in_opts="bandwidth ${DOWN_RATE} diffserv4 dual-dsthost nat ingress rtt 100ms overhead ${OVERHEAD} memlimit 4096K"
@@ -1358,6 +1795,7 @@ while [ "$#" -gt 0 ]; do
 		--profile)
 			[ "$#" -ge 2 ] || die "--profile requires a value"
 			PROFILE=$2; shift 2 ;;
+		--profile-snap) PROFILE_SNAP=1; shift ;;
 		--live) LIVE=1; shift ;;
 		--dry-run) DRY_RUN=1; shift ;;
 		--commit) COMMIT=1; shift ;;
@@ -1425,6 +1863,9 @@ while [ "$#" -gt 0 ]; do
 		--load-cmd)
 			[ "$#" -ge 2 ] || die "--load-cmd requires a command string"
 			LOAD_CMD=$2; shift 2 ;;
+		--max-load)
+			[ "$#" -ge 2 ] || die "--max-load requires a numeric threshold"
+			MAX_LOAD=$2; shift 2 ;;
 		-h|--help)
 			usage; exit 0 ;;
 		*)
@@ -1433,10 +1874,22 @@ while [ "$#" -gt 0 ]; do
 done
 
 # Validate common arguments.
+if [ -z "$MODE" ] && [ "$PROFILE_SNAP" -eq 1 ]; then
+	MODE="profile-snap"
+fi
+
 case "$MODE" in
-	bench|apply|restore) ;;
-	*) die "invalid or missing --mode (expected bench|apply|restore)" ;;
+	bench|apply|restore|profile-snap) ;;
+	*) die "invalid or missing --mode (expected bench|apply|restore|profile-snap)" ;;
 esac
+
+if [ "$PROFILE_SNAP" -eq 1 ] && { [ "$MODE" = "apply" ] || [ "$MODE" = "restore" ]; }; then
+	die "--profile-snap is read-only and cannot be combined with --mode $MODE"
+fi
+
+if ! is_json_number "$MAX_LOAD" || ! awk -v v="$MAX_LOAD" 'BEGIN { exit (v + 0 > 0 ? 0 : 1) }'; then
+	die "invalid --max-load '$MAX_LOAD' (expected positive number)"
+fi
 
 case "$FORMAT" in
 	tsv|json) ;;
@@ -1499,5 +1952,8 @@ case "$MODE" in
 			die "--mode restore requires --live (or use --dry-run to preview)"
 		fi
 		do_restore 1 || exit 1
+		;;
+	profile-snap)
+		cmd_profile_snap
 		;;
 esac

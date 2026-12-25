@@ -76,20 +76,35 @@ if dsa_f.is_file():
     else:
         print(f"Already patched {dsa_f}")
 
-# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 PSEL TX (0x00b2: KEEP|LEARN_DIS|DIRTX|PSEL) + RX dispatch to rtl960x_pon_rx_dispatch.
+# 4. tag_rtl8_4ap.c: RTL9607C PON port 5 TX tag word 2 module_param pon_tx_tag2 (default 0x00b2: KEEP|LEARN_DIS|DIRTX|PSEL) + RX dispatch to rtl960x_pon_rx_dispatch.
 tag_f = ow / "target/linux/realtek/files-6.18/net/dsa/tag_rtl8_4ap.c"
 if tag_f.is_file():
     ts = tag_f.read_text()
-    tx_new = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
+    inc_anchor = "#include <linux/etherdevice.h>"
+    pon_param = """static unsigned short pon_tx_tag2 = RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX | RTL8_4AP_PSEL;
+module_param(pon_tx_tag2, ushort, 0600);
+MODULE_PARM_DESC(pon_tx_tag2, "RTL9607C PON port 5 TX CPU tag word 2 (default 0x00b2)");"""
+    wt_anchor = "static void rtl8_4ap_write_tag(struct sk_buff *skb, struct net_device *dev,\n\t\t\t       void *tag)"
+    tx_new = """\tif (IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT))
+\t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
+\t\t\t\t pon_tx_tag2);
+\telse
+\t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
+\t\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"""
+    tx_old_psel = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX |\n\t\t\t ((IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT)) ?\n\t\t\t  RTL8_4AP_PSEL : 0));"
     tx_old_nold = """\tif (IS_ENABLED(CONFIG_PON_RTL9603D) && pmask == BIT(RTL9607C_PON_PORT))
 \t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
 \t\t\t\t RTL8_4_KEEP | RTL8_4AP_PSEL);
 \telse
 \t\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |
 \t\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"""
+    has_modparam_inc = ("#include <linux/moduleparam.h>" in ts or
+                        "#include <linux/module.h>" in ts)
     if "rtl960x_pon_rx_dispatch" not in ts:
-        inc_anchor = "#include <linux/etherdevice.h>"
-        inc_add = inc_anchor + "\n#if IS_ENABLED(CONFIG_PON_RTL9603D)\n#include <linux/rtl960x_pon_rx.h>\n#endif"
+        inc_add = inc_anchor
+        if not has_modparam_inc:
+            inc_add += "\n#include <linux/moduleparam.h>"
+        inc_add += "\n#if IS_ENABLED(CONFIG_PON_RTL9603D)\n#include <linux/rtl960x_pon_rx.h>\n#endif"
         assert inc_anchor in ts, f"inc anchor not found in {tag_f}"
         ts = ts.replace(inc_anchor, inc_add, 1)
 
@@ -102,6 +117,9 @@ if tag_f.is_file():
         rx_def_add = rx_def_anchor + "\n#define RTL8_4AP_RX_STREAM_ID\t\tGENMASK(12, 6)"
         assert rx_def_anchor in ts, f"rx def anchor not found in {tag_f}"
         ts = ts.replace(rx_def_anchor, rx_def_add, 1)
+
+        assert wt_anchor in ts, f"write_tag anchor not found in {tag_f}"
+        ts = ts.replace(wt_anchor, pon_param + "\n\n" + wt_anchor, 1)
 
         tx_anchor = "\ttag16[2] = htons(FIELD_PREP(RTL8_4AP_TX_PORTMASK_HIGH, pmask_high) |\n\t\t\t RTL8_4_LEARN_DIS | RTL8_4_KEEP | RTL8_4AP_DIRTX);"
         assert tx_anchor in ts, f"tx anchor not found in {tag_f}"
@@ -166,10 +184,27 @@ if tag_f.is_file():
         ts = ts.replace(rcv_old, rcv_new, 1)
         tag_f.write_text(ts)
         print(f"Patched {tag_f}")
-    elif tx_old_nold in ts:
-        ts = ts.replace(tx_old_nold, tx_new, 1)
-        tag_f.write_text(ts)
-        print(f"Restored PON TX tag 0x00b2 in {tag_f}")
+    elif "pon_tx_tag2" not in ts or not has_modparam_inc:
+        changed = False
+        if not has_modparam_inc:
+            assert inc_anchor in ts, f"inc anchor not found in {tag_f}"
+            ts = ts.replace(inc_anchor, inc_anchor + "\n#include <linux/moduleparam.h>", 1)
+            changed = True
+        if "static unsigned short pon_tx_tag2 =" not in ts:
+            assert wt_anchor in ts, f"write_tag anchor not found in {tag_f}"
+            ts = ts.replace(wt_anchor, pon_param + "\n\n" + wt_anchor, 1)
+            changed = True
+        if tx_new not in ts:
+            if tx_old_psel in ts:
+                ts = ts.replace(tx_old_psel, tx_new, 1)
+            elif tx_old_nold in ts:
+                ts = ts.replace(tx_old_nold, tx_new, 1)
+            else:
+                raise AssertionError(f"TX tag anchor not found in {tag_f}")
+            changed = True
+        if changed:
+            tag_f.write_text(ts)
+            print(f"Added pon_tx_tag2 module_param to {tag_f}")
     else:
         print(f"Already patched {tag_f}")
 

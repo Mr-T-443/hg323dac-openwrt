@@ -1710,7 +1710,7 @@ static bool rtl92fe_rx_swap_and_deliver(struct rtl92fe_priv *priv,
 					const struct rtl92fe_rx_meta *m)
 {
 	struct device *dev = &priv->pdev->dev;
-	struct sk_buff *new_skb = napi_alloc_skb(&priv->napi, RTL92FE_RX_BUF_SIZE);
+	struct sk_buff *new_skb = dev_alloc_skb(RTL92FE_RX_BUF_SIZE);
 	dma_addr_t new_dma = 0;
 
 	if (new_skb) {

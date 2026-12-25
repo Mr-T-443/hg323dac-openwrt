@@ -1182,7 +1182,7 @@ static bool swap_and_deliver_rx(struct r8812f_priv *p, struct r8812f_rx_ring *rx
 				const struct rtl8812fe_rx_completion *comp)
 {
 	struct device *dev = &p->pdev->dev;
-	struct sk_buff *nskb = napi_alloc_skb(&p->napi, R8812F_RX_BUF_SZ);
+	struct sk_buff *nskb = dev_alloc_skb(R8812F_RX_BUF_SZ);
 	dma_addr_t ndma = 0;
 	struct ieee80211_rx_status *rxs;
 

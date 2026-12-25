@@ -13,7 +13,12 @@ End-to-end guide for building, RAM-testing, persistently installing, calibrating
 | Edition | Config Fragment | Target Role | Included Stack | Hardening |
 |---|---|---|---|---|
 | **`wired-router`** | [`hg323dac-wired-router.config`](../openwrt-port/config/hg323dac-wired-router.config) | Full wired router (`192.168.5.1/24`) | LuCI + `luci-app-onu`, `fw4` + `luci-app-firewall`, SQM/CAKE + LuCI, dual-stack `https-dns-proxy` + LuCI, non-NTS `chrony` (IPv4 LAN NTP), `oamd`, `pon-track`, `hg323dac-tidy`, `ubi-utils` (`ubihealthd`), `ethtool`, `iperf3`, C-only `i2c-tools`, `mtd`, `uboot-envtools` (`mosquitto` off by default) | Zero `DEVMEM`, zero debug info, zero OpenSSL/Python/`fw3`/VoIP |
+| **`wifi24-router`** | [`hg323dac-wifi24-router.config`](../openwrt-port/config/hg323dac-wifi24-router.config) | Router with 2.4 GHz Wi-Fi (RTL8192FR) | Everything in `wired-router` plus `kmod-rtl8192fe`, `rtl8192fu-firmware`, `wireless-regdb`, `wpad-basic-mbedtls` and `iw` | Same hardening as `wired-router`, with USB and the 5 GHz driver excluded |
 | **`minimal-onu`** | [`hg323dac-minimal-onu.config`](../openwrt-port/config/hg323dac-minimal-onu.config) | Ultra-lean EPON ONU / bridge (`192.168.5.1`, static client IP) | `fw4`, minimal LuCI + `luci-app-onu`, `oamd`, `pon-track`, `ethtool`, C-only `i2c-tools`, `uboot-envtools`, `mtd`, `ubi-utils` (drops `sqm`, `https-dns-proxy`, `chrony`, `mosquitto`, `hg323dac-tidy`, `iperf3`, `ppp`, `dnsmasq`) | Zero `DEVMEM`, zero debug info, zero OpenSSL/Python/`fw3`/VoIP |
+
+For **`wifi24-router`**, connect over Ethernet after flashing. The radio stays off until you supply the unit's own 124-byte `r15-8192fe-cal.bin`. Follow the [2.4 GHz setup guide](WIFI24_SETUP.md) to generate it from your stock backup, install it and configure the access point. This file is separate from the optical calibration in Section 6.
+
+**`dualband-router`** remains in staging pending M6 `phy1` VHT/beacon sign-off. Weekly releases exclude this edition.
 
 For initial RAM-only bring-up and low-level register diagnostics, use [`hg323dac-initramfs.config`](../openwrt-port/config/hg323dac-initramfs.config) (not a hardened release image). For Phase 5 local MQTT/WS testing, see [`hg323dac-gui-router.config`](../openwrt-port/config/hg323dac-gui-router.config).
 
@@ -28,8 +33,8 @@ For initial RAM-only bring-up and low-level register diagnostics, use [`hg323dac
    - Record `fw_printenv` / `Phoebus# printenv` output locally (do **not** commit serial numbers, MACs, LOIDs, or credentials).
    - Verify backup checksums (`sha256sum`) and extract your device's own `rtkbosa_k.bin` offline from `mtd3` (`config` YAFFS2) for Section 6.
 3. **If using prebuilt GitHub Release images:**
-   - Download the desired `*-squashfs-sysupgrade.bin` and `sha256sums`, then verify:
-     `sha256sum -c sha256sums`
+   - Download the image for your edition (for example, `*-wifi24-router-squashfs-sysupgrade.bin`) and the same release's `sha256sums` into an empty directory.
+   - Run `sha256sum -c --ignore-missing sha256sums` there and confirm your image is listed as `OK`. The checksum file covers all three editions.
 
 ## 3. Building from Scratch
 
@@ -46,8 +51,8 @@ git -C openwrt remote add origin https://github.com/openwrt/openwrt.git
 git -C openwrt fetch --depth 1 --no-tags origin b4e9ce1383970bbc50b59e082eefb453ff5f34e3
 git -C openwrt checkout -q FETCH_HEAD
 
-# Choose edition: hg323dac-wired-router.config, hg323dac-minimal-onu.config,
-# or hg323dac-initramfs.config (RAM-boot test)
+# Choose hg323dac-wired-router.config, hg323dac-wifi24-router.config
+# or hg323dac-minimal-onu.config. Use hg323dac-initramfs.config for RAM testing.
 ./scripts/apply-port.sh openwrt hg323dac-wired-router.config
 make -C openwrt download -j"$(nproc)"
 make -C openwrt -j"$(nproc)"
@@ -116,11 +121,11 @@ The board's `sysupgrade` hook intentionally **refuses implicit writes when runni
 
 ### Subsequent Upgrades (Already on Persistent NAND)
 
-- Preserve UCI config and `/etc/hg323dac/rtkbosa_k.bin` (tracked by `/lib/upgrade/keep.d/hg323dac`):
+- Preserve UCI config and local calibration files (`/etc/hg323dac/rtkbosa_k.bin` and, if present, `/lib/firmware/rtlwifi/r15-8192fe-cal.bin`) via `/lib/upgrade/keep.d/hg323dac`:
   ```sh
   sysupgrade -v /tmp/sysup.bin
   ```
-- Clean factory reset to new edition defaults (back up `rtkbosa_k.bin` off-device first, as `-n` wipes `/overlay`):
+- Clean factory reset to new edition defaults (back up all local calibration files off-device first, as `-n` wipes `/overlay`):
   ```sh
   sysupgrade -n /tmp/sysup.bin
   ```
@@ -172,7 +177,7 @@ Keep optical TX **OFF** until your fiber line is connected and you have confirme
    /etc/init.d/oamd restart
    pon-track
    ```
-   On `wired-router`, configure your ISP VLAN (e.g., VLAN `202` on `pon0`) and PPPoE credentials locally via LuCI or `/etc/config/network` (`chmod 0600`), then verify dual-stack routing, `https-dns-proxy`, and `chronyc tracking`.
+   On `wired-router` and `wifi24-router`, configure your ISP's VLAN on `pon0` and PPPoE settings locally via LuCI or `/etc/config/network` (`chmod 0600`), then verify dual-stack routing, `https-dns-proxy`, and `chronyc tracking`.
 4. To immediately kill optical TX at any time:
    ```sh
    echo 0 > /sys/kernel/debug/rtl9603d-pon/laser

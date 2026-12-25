@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Host-side safety test & static-analysis gates for tools/fxs_safety_check.{h,c}.
+
+CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -Wformat=2 \
+	  -Wframe-larger-than=256 -fsanitize=address,undefined
+SRCS   := fxs_safety_check.c test_fxs_safety_check.c
+HDR    := fxs_safety_check.h
+
+.PHONY: all test gates freestanding clean
+
+all: test
+
+test: $(SRCS) $(HDR)
+	gcc $(CFLAGS) $(SRCS) -o /tmp/test_fxs_safety_gcc
+	clang $(CFLAGS) $(SRCS) -o /tmp/test_fxs_safety_clang
+	/tmp/test_fxs_safety_gcc
+	/tmp/test_fxs_safety_clang
+
+freestanding: fxs_safety_check.c $(HDR)
+	gcc -std=c11 -ffreestanding -O2 -Wall -Wextra -Werror -Wformat=2 \
+		-Wframe-larger-than=256 -c fxs_safety_check.c -o /tmp/fxs_safety_check.o
+
+gates: test freestanding
+	lizard -C 10 -w $(HDR) $(SRCS)
+	cppcheck --std=c11 --enable=warning,style,performance,portability \
+		--error-exitcode=1 $(SRCS)
+
+clean:
+	rm -f /tmp/test_fxs_safety_gcc /tmp/test_fxs_safety_clang /tmp/fxs_safety_check.o

@@ -22,6 +22,7 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 ## Phase 3 — EPON OAM & Control Plane
 - [x] `oamd` + `pon-track` packaged in all editions
 - [x] `EPON_INTR` parity verified against working `DG-GR6011` reference
+- [x] **EPON `0x8100` (`pon0.202`) PPPoE root cause solved & verified (`a66f1cb`):** mirrored `sid < 64` to `sid + 64` in `PBO_US_SIDVALID`/`SID2QID` (proven via `tools/pppoe_sid_sweep.sh` 7-step binary search); fixed `P_TX_ERR_CNT(p)` stride `0x100` (`0103a4c`); **26.6-min soak + cold-boot `us_rx_err=0`**, live BSNL dual-stack `pppoe-wan` + `wan6` PD up uninterrupted (`55+ min` uptime on `b1beffc`, `1.1.1.1` `5.99/6.23/6.56 ms`, `0%` loss)
 
 ## Phase 4 — Base Router Stack
 - [x] `firewall4` (zero legacy `fw3`), `dnsmasq`, `odhcp6c`, `odhcpd-ipv6only`, `ppp`, `ppp-mod-pppoe`
@@ -34,6 +35,9 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 - [x] `mosquitto-nossl` + `libwebsockets-mbedtls` (LAN MQTT/WS)
 - [x] Inert maintenance script `usr/sbin/hg323dac-maint` (`ntp-check`, `pon-health`, `reconnect`)
 - [x] Disable `CONFIG_KERNEL_DEBUG_INFO*` (`db0b2d0`)
+- [x] **Hardware telemetry (`4659713`):** section #6 `realtek-thermal.c` signed 19-bit Q8.10 sub-°C (`60.7–63.5 °C`) + RO sysfs (`adc_raw`, `tm_max_mc`, `tm_min_mc`, `pwron_rdy`, `pwron_raw`, `pwron_mc`), `rtl8192fe` raw `RF 0x42` debugfs (`raw=36..38`, `base=35`), `gn25l95` DDM (`hwmon1`); documented in `docs/HARDWARE_TELEMETRY.md`
+- [x] **`luci-app-temp` + `tempd` ([`Mr-T-443/luci-app-temp`](https://github.com/Mr-T-443/luci-app-temp), `d0f174e`):** RAM-only 52 B-header CRC32 ring daemon + native LuCI UI (`+ucode-mod-socket`); wired into `hg323dac-dualband-router.config` (`d250e4f`, CI `51835868057` compiled `8.7 MiB` — caught & fixed `luci-app-onu` stale `tmp/.packageinfo` drop in `scripts/apply-port.sh`)
+- [x] **Live `wan_6` collision fix on `192.168.5.1`:** `network.wan.ipv6='1'` stops `autoipv6` `wan_6` crash-loop (~3×/s `ubus error: Invalid argument` triggering `https-dns-proxy` reloads); idle load dropped **`2.12 → 0.00, 0.00, 0.39`** (`99.6%` idle, `59.8 MiB` `MemAvailable`) with zero PPPoE/PD interruption
 
 ## Phase 5.5 — Optical TX Root Cause, `PW2` Unlock & Safety Cutoffs
 - [x] Diagnose `GN25L95` locked reads (`PW2` unlock from `buf[0x24d..0x250]`, `PERSIST_OFF` `0x03`-first guard)
@@ -104,21 +108,32 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
   - `/proc/interrupts`: `eth0` on `CPU1`, both `rtl8192fe` (`75,617`) and `rtl8812fe` (`64,344`) on `CPU0`.
   - Release kit tools added: [`tools/check_release_configs.sh`](tools/check_release_configs.sh) + expanded [`tools/bench_wifi.sh`](tools/bench_wifi.sh) (`irq-check`, `iperf-srv`, `iperf-stop`, `iperf-lan`, `soak` summary).
 
-### Round P6–P8 merged (`60fe22f`)
+### Round P6–P9 merged (`60fe22f` → `59d9705`)
 
-- [x] Wire `rtl8812fe` `debugfs` (`stats`) + `PHYSTS` RX metadata (`cc55343`).
-- [x] Add `rtl8192fe` `retry_limit` / `ampdu_retry` `debugfs` and TX rate test [`tools/test_rtl8192fe_rates.c`](tools/test_rtl8192fe_rates.c) (`8699aee`).
+- [x] Wire `rtl8812fe` `debugfs` (`stats`) + `PHYSTS` RX metadata (`cc55343`) and `rtl8812fe_h2c.{h,c}` (`h2c_ra_enable` + `Kbuild`, `95f2d34`).
+- [x] Add `rtl8192fe` `retry_limit` / `ampdu_retry` `debugfs`, CCN cleanup (`14→0` warnings), `bcn_desc_busy` skip, and TX rate test [`tools/test_rtl8192fe_rates.c`](tools/test_rtl8192fe_rates.c) (`8699aee`, `95f2d34`, `80307c3`).
+- [x] Fix `rtl8812fe` `backports-7.2` `ieee80211_tx_status_ni()` (`b1beffc`), add GMAC/silicon perf audits (`docs/GMAC_DATAPATH_AUDIT.md`, `docs/SILICON_PERF_RESEARCH.md`), and `tools/perf_ab.sh` (`80307c3`).
+- [x] **Live automated `bpir3` LAN + `mr90x` Wi-Fi benchmark on `b1beffc`** (3 m, BSNL FTTH up):
+  - LAN (`bpir3`): ping `0.45/0.60/1.10 ms`; TCP 1-s `480/212 Mbps`, 4-s `372/360 Mbps`; UDP 100M `94.0` (`5.4%` loss) / `75.8` (`0%` loss).
+  - 2.4 GHz (`sta2` HT20): ping `1.18/4.24/28.33 ms`; TCP 1-s `34.3/32.8 Mbps`, 4-s `29.2/23.5 Mbps` (`last_data_tx_rate=0x13`, `c2h_rx_cnt=0`, `rx_rdu=3`, `bcn_desc_busy=18415`).
+  - 5 GHz (`sta5` 80 MHz): `28 dBm` saturated RX (auth timed out); `10 dBm` connected (`rx_ok: 9→191k`, `rx_rdu=78→92`, TCP 1-s `29.2/10.7 Mbps` `h2c_ra=0`, `31.7/10.8 Mbps` `h2c_ra=1`); TX pinned at `13 Mbps` PHY due to `rtl8812fe_proto.h:427` `USERATE`.
+  - Simultaneous dual-band (1-s): 2.4G `20.1/16.0` + 5G `13.5/9.75` (`33.6/25.8 Mbps` combined).
+- [x] **Merged W1–W3 + Codex (`59d9705`):**
+  - `rtl8812fe` (`d47afd1`): opt-in `data_use_hw_ra`, `data_vht_seed_mcs`, `H2C_RSSI_SETTING` (`0x42`), clamped `0x1d70` `igi`, RX replenish batch `16→8` + `host_idx` sync.
+  - `rtl8192fe` (`906e4e4`): off-by-default `0x0421` `EN_QUEUE_RPT` (`0x1f`) init/teardown, `c2h_txrpt_active`-gated `HIMR0`/`SPE_RPT`, 2SS `tx2path` + STBC clamp, expanded 250k fuzz tests.
+  - `tools/perf_ab.sh` (`ae1976a`): `HZ=100` `EINVAL` skip (`min=20000`), `/proc/uptime` centisecond DNS timing, `wan_6`/load preflight, `--profile-snap` (16/16 tests).
+  - `tools/profile_ont.sh` + [`docs/DEEP_PROFILING_REPORT.md`](docs/DEEP_PROFILING_REPORT.md) (`9fedbc4`): live-verified on `192.168.5.1` (`softnet.cpu3.time_squeeze=2207`, `cpu2=824`, `cpu1=309`, `rx_rdu=92`).
 - [x] Add [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md) (`6526a38`).
 - [x] Tighten `.github/workflows/weekly-release.yml` dual-band invariants & CI-01 audit (`9d3bfc3`).
 - [x] Sync [`docs/LIVE_FTTH_CHECKLIST.md`](docs/LIVE_FTTH_CHECKLIST.md), `docs/OPTIMIZATION_BACKLOG.md`, and `docs/INSTALLATION.md` (`e3551cc`).
 - [x] Add offline-tested dual-band bench automation [`tools/bench_wifi.sh`](tools/bench_wifi.sh) + [`tools/test_bench_wifi.sh`](tools/test_bench_wifi.sh).
 
-### Remaining Wi-Fi work
+### Remaining Wi-Fi & telemetry work
 
-- [ ] Fix `rtl8812fe` `DW5` in `bcn_download_pkt` and management `tx_fill_desc`, then re-verify `HT40+` / `VHT80` TX visibility and throughput against [HT20 reliability](docs/PHASE6_RTL8812FR_TESTING.md#channel-width-comparison) using [`tools/bench_wifi.sh`](tools/bench_wifi.sh) `ab-widths`.
-- [ ] Verify merged `rtl8812fe` `debugfs` (`stats`) and `PHYSTS` RSSI/RX rate live on the next CI image.
-- [ ] Implement hardware TX-report ACKs and rate control on `rtl8192fe` and `rtl8812fe`. The 2.4 GHz driver defaults to `bench_mgmt_ack_on_reclaim=true`.
-- [ ] Measure bidirectional `iperf3` throughput on both bands and [test both APs under simultaneous load](docs/PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) for 15–30 minutes (`bench_wifi.sh iperf-seq`, `iperf-simul`, `soak`).
+- [ ] Rebuild `hg323dac-dualband-router.config` after the `scripts/apply-port.sh` `luci-app-onu` + `luci-app-temp` fix, verify both `luci-app-onu`/`onud` and `luci-app-temp`/`tempd` appear in manifest, and flash to `192.168.5.1`.
+- [ ] Live-verify `luci-app-temp` dashboard/SVG graphs/RAM ring on `192.168.5.1` (`cpu_thermal` Q8.10, `THERMAL_STS`, `gn25l95`, `rtl8192fe` `RF 0x42`).
+- [ ] Live-sweep `rtl8812fe` (`data_use_hw_ra`, `data_vht_seed_mcs`, `igi` `0x1d70`, `rx_rdu` at `10 dBm` vs `28 dBm`) and `rtl8192fe` (`data_ht_seed_mcs=15`, `enable_c2h_txrpt`, `data_use_hw_ra`) with `mr90x` + `profile_ont.sh`.
+- [ ] Run `tools/perf_ab.sh` A/B sweep (`RPS`, `CAKE`, `BBR`/buffers, GMAC NAPI candidates from `docs/GMAC_DATAPATH_AUDIT.md`) + 15–30 min simultaneous dual-band soak.
 
 ## Phase 7 — Release Editions & CI Build Speed
 - [x] `hg323dac-wired-router.config` + `hg323dac-minimal-onu.config` (zero `DEVMEM`/debug/OpenSSL/Python/`fw3`/USB/VoIP) (`a1de69e`)
@@ -134,5 +149,5 @@ Updated as work progresses. `[x]` = done & verified, `[ ]` = pending. Active wor
 
 ## Deferred — Last Priority
 - [x] Consolidate public-safe `docs/HARDWARE_NOTES.md` (incl. no physical USB port note) & read-only `docs/PHASE8_FXS_PLAN.md` (`412fca5`)
-- [ ] **Live 2nd-floor BSNL FTTH test:** reconnect fiber, verify `reg_ack` + `oamd` `OPERATIONAL` + VLAN `202` dual-stack IPv4/IPv6 PPPoE + raw vs SQM/CAKE throughput + daily/weekly NTP/reconnect checks
+- [x] **Live 2nd-floor BSNL FTTH test (`a66f1cb` / `b1beffc`):** fiber live, `oam_complete=1`, `llid 0x002b`, VLAN `202` dual-stack IPv4/IPv6 PPPoE + PD verified (`1.1.1.1` `5.99/6.23/6.56 ms`, `0%` loss, `us_rx_err=0` cold boot, `wan_6` collision fixed, `55+ min` uptime)
 - [ ] **Phase 8 — FXS / VoIP (`IC12` MaxLinear `SLLU4` `DUSLIC XS`):** **Deferred — Last of Last Priority.** SLIC bring-up + `rtkfxs` + `baresip` (plan in [`docs/PHASE8_HG323_DXS_PORT_PLAN.md`](docs/PHASE8_HG323_DXS_PORT_PLAN.md); SIP/VoIP over LAN/Wi-Fi QoS documented in [`docs/VOIP_SIP_SETUP.md`](docs/VOIP_SIP_SETUP.md); only after Phases 6–7 & live PPPoE are finalized).

@@ -94,6 +94,15 @@ fi
 python3 "${REPO_ROOT}/openwrt-port/package/utils/i2c-tools-min/strip-python.py" \
   "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile"
 
+if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}" || grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
+  if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
+    (cd "${OW_DIR}" && ./scripts/feeds update luci)
+  fi
+  (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-light)
+  grep -q '^CONFIG_PACKAGE_luci-app-sqm=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-sqm) || true
+  grep -q '^CONFIG_PACKAGE_luci-app-https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-https-dns-proxy) || true
+fi
+
 if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
   rm -rf "${OW_DIR}/luci-app-onu-src" "${OW_DIR}/package/luci-app-onu"
   gh repo clone Mr-T-443/luci-app-onu "${OW_DIR}/luci-app-onu-src" -- --depth 1
@@ -101,12 +110,6 @@ if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
   cp -a "${OW_DIR}/luci-app-onu-src/openwrt" "${OW_DIR}/luci-app-onu-src/src" \
         "${OW_DIR}/luci-app-onu-src/root" "${OW_DIR}/luci-app-onu-src/htdocs" \
         "${OW_DIR}/package/luci-app-onu/"
-  if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
-    (cd "${OW_DIR}" && ./scripts/feeds update luci)
-  fi
-  (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-light)
-  grep -q '^CONFIG_PACKAGE_luci-app-sqm=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-sqm) || true
-  grep -q '^CONFIG_PACKAGE_luci-app-https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-https-dns-proxy) || true
 fi
 
 if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
@@ -116,14 +119,6 @@ if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
   cp -a "${OW_DIR}/luci-app-temp-src/openwrt" "${OW_DIR}/luci-app-temp-src/src" \
         "${OW_DIR}/luci-app-temp-src/root" "${OW_DIR}/luci-app-temp-src/htdocs" \
         "${OW_DIR}/package/luci-app-temp/"
-  if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
-    (cd "${OW_DIR}" && ./scripts/feeds update luci)
-  fi
-  (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-base)
-  if [ ! -f "${OW_DIR}/feeds/packages/utils/ucode-mod-socket/Makefile" ] && \
-     [ ! -f "${OW_DIR}/package/utils/ucode/Makefile" ]; then
-    (cd "${OW_DIR}" && ./scripts/feeds update -i)
-  fi
 fi
 
 # Keep cached host tools/toolchain stamps valid across fresh git checkouts.
@@ -133,11 +128,20 @@ if [ -d "${OW_DIR}/staging_dir/host/stamp" ] && [ -x "${OW_DIR}/staging_dir/host
   find "${OW_DIR}/tools" "${OW_DIR}/toolchain" -exec touch -h -d '2020-01-01 00:00:00 UTC' {} +
 fi
 
+rm -rf "${OW_DIR}/tmp/info" "${OW_DIR}/tmp/.packageinfo" "${OW_DIR}/tmp/.config-package.in"
 cp "${CFG_SRC}" "${OW_DIR}/.config"
 printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> "${OW_DIR}/.config"
 make -C "${OW_DIR}" defconfig
 
 # Enforce safety & hygiene invariants
+for req_pkg in luci-app-onu luci-app-temp; do
+  if grep -q "^CONFIG_PACKAGE_${req_pkg}=y" "${CFG_SRC}"; then
+    grep -q "^CONFIG_PACKAGE_${req_pkg}=y" "${OW_DIR}/.config" || {
+      echo "ERROR: requested package ${req_pkg} dropped during defconfig!" >&2
+      exit 1
+    }
+  fi
+done
 grep -q '^CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y' "${OW_DIR}/.config" || {
   echo "ERROR: target device netlink_hg323dac-v41 not selected after defconfig!" >&2
   exit 1

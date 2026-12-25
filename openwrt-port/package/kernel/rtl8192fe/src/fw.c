@@ -7,6 +7,10 @@
 
 #include "rtl8192fe.h"
 
+/* Realtek power-gated/clock-gated bus sentinel (distinct from link-down 0xff..). */
+#define RTL92FE_PWR_GATED16		0xeaeau
+#define RTL92FE_PWR_GATED32		0xeaeaeaeau
+
 struct rtl92fe_fw_hdr {
 	__le16 signature;
 	u8 category;
@@ -53,11 +57,36 @@ static int rtl92fe_poll8(struct rtl92fe_priv *priv, u16 reg, u8 mask, u8 target,
 	return -ETIMEDOUT;
 }
 
+static int rtl92fe_power_off_drain_tx(struct rtl92fe_priv *priv)
+{
+	u32 pend = 0;
+	int t;
+
+	for (t = 0; t < 200; t++) {
+		pend = rtl_r32(priv, 0x05f8);
+		if (!pend)
+			return 0;
+		if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
+			return -EIO;
+		if (pend == RTL92FE_PWR_GATED32) {
+			pci_info(priv->pdev,
+				 "MAC power-gated during power_off drain (0x05f8=0x%08x), skipping wait\n",
+				 pend);
+			return 0;
+		}
+		udelay(50);
+	}
+	priv->tx_drain_timeout_cnt++;
+	pci_warn(priv->pdev, "power_off TX drain timeout (0x05f8=0x%08x)\n",
+		 pend);
+	return -ETIMEDOUT;
+}
+
 int rtl92fe_power_off(struct rtl92fe_priv *priv)
 {
-	u32 pend = 0, pcie_ctrl;
+	u32 pcie_ctrl;
 	u16 func_en;
-	int t, rc = 0, poll_rc;
+	int rc, poll_rc;
 
 	if (pci_channel_offline(priv->pdev))
 		return -ENODEV;
@@ -90,20 +119,9 @@ int rtl92fe_power_off(struct rtl92fe_priv *priv)
 	/* rtl8192F_enter_lps_flow */
 	rtl_w8(priv, REG_PCIE_CTRL + 1, 0xff);
 	rtl_w8(priv, REG_TXPAUSE, 0xff);
-	for (t = 0; t < 200; t++) {
-		pend = rtl_r32(priv, 0x05f8);
-		if (!pend)
-			break;
-		if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
-			return -EIO;
-		udelay(50);
-	}
-	if (pend) {
-		priv->tx_drain_timeout_cnt++;
-		pci_warn(priv->pdev, "power_off TX drain timeout (0x05f8=0x%08x)\n",
-			 pend);
-		rc = -ETIMEDOUT;
-	}
+	rc = rtl92fe_power_off_drain_tx(priv);
+	if (rc == -EIO)
+		return -EIO;
 
 	rtl_rmw8(priv, REG_SYS_FUNC_EN, BIT(0), 0x00);
 	udelay(1);
@@ -142,6 +160,13 @@ int rtl92fe_reset_dirty_hw(struct rtl92fe_priv *priv)
 	if (func_en == 0xffffu) {
 		pci_err(priv->pdev, "BAR inaccessible during reset check (SYS_FUNC_EN=0xffff)\n");
 		return -EIO;
+	}
+
+	if (func_en == RTL92FE_PWR_GATED16) {
+		pci_info(priv->pdev,
+			 "cold power-gated HW (SYS_FUNC_EN=0x%04x), skipping dirty reset\n",
+			 func_en);
+		return 0;
 	}
 
 	mac_io_on = (func_en & (BIT_FEN_MREGEN | BIT_FEN_DCORE)) ==

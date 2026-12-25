@@ -2683,43 +2683,11 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 		return err_us ?: err_ds;
 	}
 
-	/* Match RTL9607C SDK dal_rtl9607c_pbo_init: FIFO, MAC CFG/TX/RX, AER=1. */
-	{
-		u32 v;
-
-		v = readl(p->pbo + RTL9603D_PBO_US_FIFO_CFG);
-		v = (v & ~(u32)(RTL9603D_PBO_USFIFO_SPACE_MASK |
-				RTL9603D_PBO_USFIFO_START_MASK)) |
-		    RTL9603D_PBO_USFIFO_SDK_VAL;
-		writel(v, p->pbo + RTL9603D_PBO_US_FIFO_CFG);
-
-		v = readl(p->pbo + RTL9603D_PBO_US_MAC_CFG);
-		writel(v | RTL9603D_PBO_CFG_SDK_BITS,
-		       p->pbo + RTL9603D_PBO_US_MAC_CFG);
-		v = readl(p->pbo + RTL9603D_PBO_DS_MAC_CFG);
-		writel(v | RTL9603D_PBO_CFG_SDK_BITS,
-		       p->pbo + RTL9603D_PBO_DS_MAC_CFG);
-
-		v = readl(p->pbo + RTL9603D_PBO_US_TX_CFG);
-		v = (v & ~(u32)(RTL9603D_PBO_TX_IFG_MASK |
-				RTL9603D_PBO_TX_PREAMBLE_MASK)) |
-		    RTL9603D_PBO_TX_IFG_VAL | RTL9603D_PBO_TX_PREAMBLE_VAL |
-		    RTL9603D_PBO_TX_PADDING;
-		writel(v, p->pbo + RTL9603D_PBO_US_TX_CFG);
-		v = readl(p->pbo + RTL9603D_PBO_DS_TX_CFG);
-		v = (v & ~(u32)(RTL9603D_PBO_TX_IFG_MASK |
-				RTL9603D_PBO_TX_PREAMBLE_MASK)) |
-		    RTL9603D_PBO_TX_IFG_VAL | RTL9603D_PBO_TX_PREAMBLE_VAL |
-		    RTL9603D_PBO_TX_PADDING;
-		writel(v, p->pbo + RTL9603D_PBO_DS_TX_CFG);
-
-		writel(readl(p->pbo + RTL9603D_PBO_US_RX_CFG) |
-		       RTL9603D_PBO_RX_AER,
-		       p->pbo + RTL9603D_PBO_US_RX_CFG);
-		writel(readl(p->pbo + RTL9603D_PBO_DS_RX_CFG) |
-		       RTL9603D_PBO_RX_AER,
-		       p->pbo + RTL9603D_PBO_DS_RX_CFG);
-	}
+	/* Track OAM (flow 8), data (0..7), and data0 (0) in counter groups 0..2. */
+	writel(BIT(rtl9603d_epon_oam_flow(0)),
+	       p->pbo + RTL9603D_PBO_US_CNT_MASK(0));
+	writel(0xffU, p->pbo + RTL9603D_PBO_US_CNT_MASK(1));
+	writel(BIT(0), p->pbo + RTL9603D_PBO_US_CNT_MASK(2));
 
 	p->pbo_ready = true;
 	rtl9603d_pbo_us_sched_reset(p);
@@ -2864,6 +2832,45 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_DS_TX_CFG),
 			   readl(p->pbo + RTL9603D_PBO_DS_RX_CFG),
 			   readl(p->pbo + RTL9603D_PBO_DS_MAC_CFG));
+		seq_printf(s, "pbo_g012: good=%u,%u,%u bad=%u,%u,%u tx=%u,%u,%u rx=%u,%u,%u eob=%u\n",
+			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_BAD_CNT + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_BAD_CNT + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_BAD_CNT + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 0),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 4),
+			   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 8),
+			   readl(p->pbo + RTL9603D_PBO_US_TX_EMPTY_EOB));
+		seq_printf(s, "pbo_nic: ok=0x%08x err=0x%08x miss=0x%08x dsc=0x%08x runout=0x%08x io0=0x%08x io1=0x%08x\n",
+			   readl(p->pbo + RTL9603D_PBO_US_PKT_OK_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_PKT_ERR_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_PKT_MISS_CNT),
+			   readl(p->pbo + RTL9603D_PBO_US_DSC_CFG),
+			   readl(p->pbo + RTL9603D_PBO_US_LIMIT),
+			   readl(p->pbo + RTL9603D_PBO_US_DMA_CTRL),
+			   readl(p->pbo + RTL9603D_PBO_US_DMA_PAGE_CFG));
+	}
+	{
+		u32 aft = 0, ing = 0, vctl = 0, svctl = 0, pb45 = 0;
+		u32 egr5 = 0, egr9 = 0, mlen5 = 0, txerr5 = 0, misc = 0;
+
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_AFT, &aft);
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_ING, &ing);
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_CTRL, &vctl);
+		regmap_read(p->switch_regmap, RTL9603D_SW_SVLAN_CTRL, &svctl);
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_PB_VID(RTL9603D_PORT_PON), &pb45);
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_EGR_TAG(RTL9603D_PORT_PON), &egr5);
+		regmap_read(p->switch_regmap, RTL9603D_SW_VLAN_EGR_TAG(9), &egr9);
+		regmap_read(p->switch_regmap, RTL9603D_SW_ACCEPT_MAX_LEN(RTL9603D_PORT_PON), &mlen5);
+		regmap_read(p->switch_regmap, RTL9603D_SW_P_TX_ERR_CNT(RTL9603D_PORT_PON), &txerr5);
+		regmap_read(p->switch_regmap, RTL9603D_SW_CFG_MAC_MISC, &misc);
+		seq_printf(s, "sw_vlan: aft=0x%08x ing=0x%08x ctrl=0x%08x svlan=0x%08x pb45=0x%08x egr5=0x%x egr9=0x%x mlen5=%u txerr5=%u misc=0x%08x\n",
+			   aft, ing, vctl, svctl, pb45, egr5, egr9, mlen5, txerr5, misc);
 	}
 
 	rx_cnt = READ_ONCE(p->oam_rx_seq);

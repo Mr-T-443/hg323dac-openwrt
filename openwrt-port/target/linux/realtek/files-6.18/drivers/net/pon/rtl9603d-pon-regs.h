@@ -107,6 +107,17 @@
 #define RTL9603D_MIB_PORT_BASE			0x032000
 #define RTL9603D_MIB_PORT_STRIDE		0x80U
 #define RTL9603D_MIB_MAX_OFFSET			0x7cU
+/* Switch VLAN / MAC diagnostics for PBO US 802.1Q isolation */
+#define RTL9603D_SW_ACCEPT_MAX_LEN(p)		(0x011028U + 4U * (p))
+#define RTL9603D_SW_VLAN_AFT			0x013000
+#define RTL9603D_SW_VLAN_ING			0x013004
+#define RTL9603D_SW_VLAN_CTRL			0x013008
+#define RTL9603D_SW_VLAN_PB_VID(p)		(0x01300cU + 4U * ((p) / 2U))
+#define RTL9603D_SW_SVLAN_CTRL			0x01403c
+#define RTL9603D_SW_P_TX_ERR_CNT(p)		(0x020000U + 4U * (p))
+#define RTL9603D_SW_CFG_MAC_MISC		0x0230fc
+#define RTL9603D_SW_VLAN_EGR_TAG(p)		(0x02a000U + 4U * (p))
+
 /* STAT_PORT_OAM_MIB (verified stock rtk_reg_t 0x032c00, 64b, ports 0..6) */
 #define RTL9603D_STAT_PORT_OAM_MIB(p)		(0x032c00U + 8U * (p))
 
@@ -284,7 +295,11 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 /* PBO offsets relative to 0x1bf02000 (verified against reglist-rtl9607c.csv) */
 #define RTL9603D_PBO_US_RX_GOOD_CNT		0x0038	/* RX_SID_GOOD_CNT_US[0..4] */
 #define RTL9603D_PBO_US_RX_ERR_CNT		0x004c	/* RX_ERR_CNT_US */
+#define RTL9603D_PBO_US_RX_BAD_CNT		0x0050	/* RX_SID_BAD_CNT_US[0..4] */
 #define RTL9603D_PBO_US_TX_SID_CNT		0x0064	/* TX_SID_CNT_US[0..4] */
+#define RTL9603D_PBO_US_TX_EMPTY_EOB		0x008c	/* TX_EMPTY_EOB_US */
+#define RTL9603D_PBO_US_RX_SID_CNT		0x0090	/* RX_SID_CNT_US[0..4] */
+#define RTL9603D_PBO_US_CNT_MASK(g)		(0x00a4U + 0x10U * (g))
 #define RTL9603D_PBO_US_RX_DROP_CNT		0x00e4	/* RX_DROP_CNT_US */
 #define RTL9603D_PBO_US_CTRL			0x00e8	/* PONIP_CTL_US */
 #define RTL9603D_PBO_CTL_PBUF_EN		BIT(0)
@@ -312,6 +327,7 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_US_SIDVALID		0x0188	/* 4 words, 1b/flow (0..127) */
 #define RTL9603D_PBO_US_BW_THRES		0x019c	/* REG[812]: LAST[29:16], RUNT[13:0] */
 #define RTL9603D_PBO_US_BW_THRES_VAL		0x00050005U
+#define RTL9603D_PBO_US_DSC_CFG			0x01a8	/* PON_DSC_CFG_US */
 #define RTL9603D_PBO_US_POOL_CFG		0x01ac
 #define RTL9603D_PBO_US_DBA_IFG			0x01b4	/* REG[818]: bit0=1 in EPON init */
 #define RTL9603D_PBO_DBA_IFG_EN			BIT(0)
@@ -338,6 +354,9 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_NUM_QUEUES			128U
 #define RTL9603D_PBO_TCONT_QUEUES		8U
 #define RTL9603D_EPON_OAM_QUEUE			7U
+#define RTL9603D_PBO_US_PKT_OK_CNT		0x2010	/* PKT_OK_CNT_US */
+#define RTL9603D_PBO_US_PKT_ERR_CNT		0x2014	/* PKT_ERR_CNT_US */
+#define RTL9603D_PBO_US_PKT_MISS_CNT		0x2018	/* PKT_MISS_CNT_US */
 #define RTL9603D_PBO_US_TX_CFG			0x2040	/* TX_CFG_US */
 #define RTL9603D_PBO_US_RX_CFG			0x2044	/* RX_CFG_US */
 #define RTL9603D_PBO_US_MAC_CFG			0x204c	/* CFG_US */

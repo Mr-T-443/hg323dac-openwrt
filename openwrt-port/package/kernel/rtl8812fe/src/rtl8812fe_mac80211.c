@@ -305,12 +305,14 @@ static const struct ieee80211_rate r8812f_5g_rates[] = {
 };
 
 static const struct ieee80211_iface_limit r8812f_limits[] = {
-	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) | BIT(NL80211_IFTYPE_STATION) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_STATION) },
+	{ .max = 1, .types = BIT(NL80211_IFTYPE_AP) },
 };
 
 static const struct ieee80211_iface_combination r8812f_combs[] = {
 	{ .limits = r8812f_limits, .n_limits = ARRAY_SIZE(r8812f_limits),
-	  .max_interfaces = 1, .num_different_channels = 1 },
+	  .max_interfaces = 2, .num_different_channels = 1,
+	  .beacon_int_infra_match = true },
 };
 
 static bool reg_ok(u16 reg, u32 width)

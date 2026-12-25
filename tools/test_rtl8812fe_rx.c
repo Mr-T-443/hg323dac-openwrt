@@ -162,7 +162,7 @@ static TEST_NOINLINE void test_ring(void)
 {
 	static const u16 sizes[] = { 1, 2, RTL8812FE_RX_RING_SIZE, 256 };
 
-	CHECK(RTL8812FE_RX_RING_SIZE == 128);
+	CHECK(RTL8812FE_RX_RING_SIZE == 256);
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
 		u16 size = sizes[i];
 

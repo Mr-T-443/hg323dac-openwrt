@@ -4,7 +4,7 @@
 
 #include "rtl8812fe_proto.h"
 
-#define RTL8812FE_RX_RING_SIZE		128U
+#define RTL8812FE_RX_RING_SIZE		256U
 
 #define RTL8812FE_RX_RATE_MASK		0x7fU
 #define RTL8812FE_RATE_1M		0x00U

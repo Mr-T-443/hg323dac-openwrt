@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-m := rtl8812fe.o
-rtl8812fe-y := rtl8812fe_mac80211.o rtl8812fe_proto.o rtl8812fe_hw.o rtl8812fe_txpage.o rtl8812fe_rx.o
+rtl8812fe-y := rtl8812fe_mac80211.o rtl8812fe_proto.o rtl8812fe_hw.o rtl8812fe_txpage.o rtl8812fe_rx.o rtl8812fe_h2c.o
 rtl8812fe-$(CONFIG_DEBUG_FS) += rtl8812fe_debugfs.o
 ccflags-y += -Werror -Wformat=2 -Wframe-larger-than=256

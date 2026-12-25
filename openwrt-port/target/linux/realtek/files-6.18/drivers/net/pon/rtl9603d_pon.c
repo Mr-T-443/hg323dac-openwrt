@@ -541,18 +541,27 @@ static int rtl9603d_epon_any_llid_valid(struct rtl9603d_pon *p)
 	return 0;
 }
 
-static void rtl9603d_pbo_sidvalid_set(struct rtl9603d_pon *p,
-				      unsigned int sid, bool valid)
+static void rtl9603d_pbo_sidvalid_write(struct rtl9603d_pon *p,
+					unsigned int sid, bool valid)
 {
 	u32 off, bit, v;
 
-	if (!p->pbo_ready || !p->pbo || sid >= 128U)
-		return;
 	off = RTL9603D_PBO_US_SIDVALID + 4U * (sid / 32U);
 	bit = BIT(sid % 32U);
 	v = readl(p->pbo + off);
 	v = valid ? (v | bit) : (v & ~bit);
 	writel(v, p->pbo + off);
+}
+
+static void rtl9603d_pbo_sidvalid_set(struct rtl9603d_pon *p,
+				      unsigned int sid, bool valid)
+{
+	if (!p->pbo_ready || !p->pbo || sid >= 128U)
+		return;
+	rtl9603d_pbo_sidvalid_write(p, sid, valid);
+	/* RTL9607C SDK: EPON mode mirrors sid < 64 to sid + 64 (0x8100 frames). */
+	if (p->epon_mode && sid < 64U)
+		rtl9603d_pbo_sidvalid_write(p, sid + 64U, valid);
 }
 
 static int rtl9603d_pbo_queue_drain(struct rtl9603d_pon *p, unsigned int q)
@@ -569,19 +578,28 @@ static int rtl9603d_pbo_queue_drain(struct rtl9603d_pon *p, unsigned int q)
 				  !(val & RTL9603D_PBO_DRN_FLG), 5, 10000);
 }
 
-static void rtl9603d_pbo_sid2qid_set(struct rtl9603d_pon *p,
-				     unsigned int sid, unsigned int qid)
+static void rtl9603d_pbo_sid2qid_write(struct rtl9603d_pon *p,
+				       unsigned int sid, unsigned int qid)
 {
 	u32 off, shift, v;
 
-	if (!p->pbo_ready || !p->pbo || sid >= RTL9603D_PBO_NUM_QUEUES ||
-	    qid >= RTL9603D_PBO_NUM_QUEUES)
-		return;
 	off = RTL9603D_PBO_US_SID2QID + 4U * (sid / 4U);
 	shift = (sid % 4U) * 7U;
 	v = readl(p->pbo + off);
 	v = (v & ~(0x7fU << shift)) | ((qid & 0x7fU) << shift);
 	writel(v, p->pbo + off);
+}
+
+static void rtl9603d_pbo_sid2qid_set(struct rtl9603d_pon *p,
+				     unsigned int sid, unsigned int qid)
+{
+	if (!p->pbo_ready || !p->pbo || sid >= RTL9603D_PBO_NUM_QUEUES ||
+	    qid >= RTL9603D_PBO_NUM_QUEUES)
+		return;
+	rtl9603d_pbo_sid2qid_write(p, sid, qid);
+	/* RTL9607C SDK: EPON mode mirrors sid < 64 to sid + 64 (0x8100 frames). */
+	if (p->epon_mode && sid < 64U)
+		rtl9603d_pbo_sid2qid_write(p, sid + 64U, qid);
 }
 
 static void rtl9603d_pbo_qmap_set(struct rtl9603d_pon *p,

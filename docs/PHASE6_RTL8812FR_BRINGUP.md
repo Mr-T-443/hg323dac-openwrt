@@ -131,4 +131,4 @@ The earlier `rtl8192fe` cold-start guard (`890c38a`) also handles power-gated re
 - [ ] Add `rtl8812fe` `debugfs` statistics and parse `PHYSTS` for RSSI and RX rate. Current values are fixed at `-60 dBm` and `6 Mbit/s`.
 - [ ] Implement hardware TX-report ACK feedback and rate control on both drivers. Reported TX rates stay at MCS 0 (2.4 GHz) and MCS 8 (5 GHz).
 - [ ] Repeat joins after soft reboot and run [bidirectional iperf3 tests](PHASE6_RTL8812FR_TESTING.md#client-and-dual-band-checklist) on both bands.
-- [ ] Run both APs under load for 15–30 minutes in the closed enclosure. Track beacon errors, `thermal_zone0` and `MemAvailable` against the [single-radio baselines](WIFI5_SETUP.md#thermal--ram-reference-baselines). Check [rollback](WIFI5_SETUP.md#7-rollback) after testing.
+- [ ] Run both APs under load for 15–30 minutes in the closed enclosure. Track beacon errors, `thermal_zone0` and `MemAvailable` against the [single-radio baselines](WIFI5_SETUP.md#thermal-ram-reference-baselines). Check [rollback](WIFI5_SETUP.md#7-rollback) after testing.

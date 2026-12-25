@@ -87,9 +87,11 @@ for u in sh awk sed grep tr cut head tail cat mkdir rm mv printf basename dirnam
 done
 
 reset_fixtures() {
-	unset MOCK_DNSMASQ_STALE MOCK_DOH_COUNT MOCK_FAIL_TC MOCK_FAIL_SYSCTL || true
+	unset MOCK_DNSMASQ_STALE MOCK_DOH_COUNT MOCK_FAIL_TC MOCK_FAIL_SYSCTL MOCK_BUDGET_EINVAL PERF_AB_KERNEL_HZ MOCK_UBUS_LIST MOCK_LOGREAD_FILE || true
 	: > "$MOCK_LOG"
-	rm -f "$STATE_FILE" "$SYSCTL_CONF"
+	rm -f "$STATE_FILE" "$SYSCTL_CONF" "$MOCK_PROC/config.gz" "$MOCK_PROC/loadavg" \
+		"$MOCK_BIN/ubus" "$MOCK_BIN/logread"
+	rm -rf "$MOCK_PROC/irq" "$MOCK_SYS/kernel" "$MOCK_SYS/class/net/eth0"
 	printf '0\n' > "$MOCK_DNS_CNT"
 
 	cat > "$MOCK_PROC/meminfo" <<'EOF'
@@ -110,6 +112,7 @@ ERR:          0
 MIS:          0
 EOF
 	printf '1234.56 4000.00\n' > "$MOCK_PROC/uptime"
+	printf '0.18 0.14 0.10 1/64 512\n' > "$MOCK_PROC/loadavg"
 	printf '51250\n' > "$MOCK_SYS/class/thermal/thermal_zone0/temp"
 	printf '0\n' > "$MOCK_SYS/class/net/pppoe-wan/queues/rx-0/rps_cpus"
 
@@ -172,6 +175,10 @@ if [ "${1:-}" = "-w" ]; then
 	fi
 	key=${kv%%=*}
 	val=${kv#*=}
+	if [ "${MOCK_BUDGET_EINVAL:-0}" = "1" ] && [ "$key" = "net.core.netdev_budget_usecs" ] && [ "$val" -lt 20000 ]; then
+		printf "sysctl: error setting key '%s': Invalid argument\n" "$key" >&2
+		exit 1
+	fi
 	tmp="${MOCK_SYSCTL_DB}.tmp.$$"
 	awk -v k="$key" -v v="$val" '
 	BEGIN { done = 0 }
@@ -636,5 +643,304 @@ assert_rc 0 "apply missing cmds" env PATH="$MIN_BIN" \
 	"$SCRIPT" --mode apply --profile lowlat --live
 assert_contains "$LAST_OUT" "not found" "warns on missing tools"
 ok "apply handles missing commands cleanly"
+
+# 13. HZ=100 netdev_budget_usecs EINVAL skip (config.gz detection + sysctl probe).
+reset_fixtures
+sed -i 's/^net\.core\.netdev_budget_usecs=.*/net.core.netdev_budget_usecs=20000/' "$MOCK_SYSCTL_DB"
+printf 'CONFIG_HZ=100\n' | gzip > "$MOCK_PROC/config.gz"
+HZ_BIN="$TMP_ROOT/hzbin"
+mkdir -p "$HZ_BIN"
+gzip_path=$(command -v gzip || true)
+[ -n "$gzip_path" ] && ln -sf "$gzip_path" "$HZ_BIN/gzip"
+zcat_path=$(command -v zcat || true)
+[ -n "$zcat_path" ] && ln -sf "$zcat_path" "$HZ_BIN/zcat"
+assert_rc 0 "dry-run lowlat HZ=100 skips budget_usecs" env PATH="$MOCK_BIN:$HZ_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode apply --profile lowlat --dry-run
+assert_contains "$LAST_OUT" "SKIP(EINVAL:min=20000) net.core.netdev_budget_usecs=4000" "dry-run HZ=100 skip msg"
+
+assert_rc 0 "live lowlat HZ=100 config.gz skips budget_usecs" env PATH="$MOCK_BIN:$HZ_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode apply --profile lowlat --live --commit
+assert_contains "$LAST_OUT" "SKIP(EINVAL:min=20000) net.core.netdev_budget_usecs=4000" "lowlat config.gz skip msg"
+assert_not_contains "$(cat "$MOCK_LOG")" "SYSCTL_W net.core.netdev_budget_usecs=4000" "did not invoke sysctl for blocked value"
+assert_not_contains "$(cat "$SYSCTL_CONF")" "netdev_budget_usecs" "omitted skipped key from persistent sysctl.d"
+assert_contains "$(cat "$SYSCTL_CONF")" "net.core.netdev_budget=150" "kept valid sysctl in persistent sysctl.d"
+[ "$(grep '^net.core.netdev_budget_usecs=' "$MOCK_SYSCTL_DB")" = "net.core.netdev_budget_usecs=20000" ] || fail "budget_usecs did not stay 20000"
+
+assert_rc 0 "live maxtput HZ=100 config.gz skips budget_usecs" env PATH="$MOCK_BIN:$HZ_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode apply --profile maxtput --live
+assert_contains "$LAST_OUT" "SKIP(EINVAL:min=20000) net.core.netdev_budget_usecs=8000" "maxtput config.gz skip msg"
+
+# Probe path without config.gz: mock sysctl returns Invalid argument for <20000.
+reset_fixtures
+sed -i 's/^net\.core\.netdev_budget_usecs=.*/net.core.netdev_budget_usecs=20000/' "$MOCK_SYSCTL_DB"
+MOCK_BUDGET_EINVAL=1
+export MOCK_BUDGET_EINVAL
+assert_rc 0 "live lowlat probes EINVAL cleanly" run_ab --mode apply --profile lowlat --live --commit
+assert_contains "$LAST_OUT" "SKIP(EINVAL:min=20000) net.core.netdev_budget_usecs=4000" "probe skip msg"
+assert_not_contains "$LAST_OUT" "rolling back" "EINVAL skip did not trigger rollback"
+assert_not_contains "$(cat "$SYSCTL_CONF")" "netdev_budget_usecs" "probe omitted skipped key from sysctl.d"
+assert_rc 0 "live maxtput probes EINVAL cleanly" run_ab --mode apply --profile maxtput --live
+assert_contains "$LAST_OUT" "SKIP(EINVAL:min=20000) net.core.netdev_budget_usecs=8000" "maxtput probe skip msg"
+unset MOCK_BUDGET_EINVAL
+
+# Non-EINVAL sysctl error on netdev_budget_usecs still fails and rolls back.
+reset_fixtures
+MOCK_FAIL_SYSCTL="netdev_budget_usecs"
+export MOCK_FAIL_SYSCTL
+assert_rc 1 "non-EINVAL sysctl error still rolls back" run_ab --mode apply --profile lowlat --live
+assert_contains "$LAST_OUT" "rolling back to pristine baseline" "non-EINVAL rollback emitted"
+unset MOCK_FAIL_SYSCTL
+ok "HZ=100 netdev_budget_usecs EINVAL detection and probe skip"
+
+# 14. BusyBox date ignoring %3N uses /proc/uptime centiseconds with clean fallback.
+reset_fixtures
+BB_BIN="$TMP_ROOT/bbbin"
+mkdir -p "$BB_BIN"
+cat > "$BB_BIN/date" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "+%s%3N" ]; then
+	printf '1766680000%%3N\n'
+	exit 0
+fi
+printf '1766680000\n'
+EOF
+cat > "$BB_BIN/nslookup" <<'EOF'
+#!/bin/sh
+cur=$(awk 'NR == 1 { print $1 }' "$MOCK_PROC_UPTIME")
+nxt=$(awk -v c="$cur" 'BEGIN { printf "%.2f", c + 0.05 }')
+printf '%s 200.00\n' "$nxt" > "$MOCK_PROC_UPTIME"
+printf 'Server: 127.0.0.1\nAddress: 127.0.0.1#53\nName: %s\nAddress: 93.184.216.34\n' "${1:-example.com}"
+exit 0
+EOF
+chmod +x "$BB_BIN/date" "$BB_BIN/nslookup"
+rm -f "$MOCK_BIN/dig"
+printf '100.10 200.00\n' > "$MOCK_PROC/uptime"
+STD_OUT="$TMP_ROOT/bench.stdout"
+STD_ERR="$TMP_ROOT/bench.stderr"
+PATH="$BB_BIN:$MOCK_BIN:$MIN_BIN" \
+	MOCK_PROC_UPTIME="$MOCK_PROC/uptime" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode bench --format json --sample-sec 0 --domains "example.com" > "$STD_OUT" 2> "$STD_ERR"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["timing_source"] == "proc_uptime_cs", d["timing_source"]
+assert d["dns_tool"] == "nslookup"
+assert d["dns_cold_avg_ms"] == 50.0, d["dns_cold_avg_ms"]
+assert d["dns_warm_avg_ms"] == 50.0, d["dns_warm_avg_ms"]
+assert d["dns_cached_avg_ms"] == 50.0, d["dns_cached_avg_ms"]
+PY
+
+# Fallback when /proc/uptime is unavailable and BusyBox date prints literal %3N.
+rm -f "$MOCK_PROC/uptime"
+cat > "$BB_BIN/nslookup" <<'EOF'
+#!/bin/sh
+printf 'Server: 127.0.0.1\nAddress: 127.0.0.1#53\nName: %s\nAddress: 93.184.216.34\n' "${1:-example.com}"
+exit 0
+EOF
+chmod +x "$BB_BIN/nslookup"
+PATH="$BB_BIN:$MOCK_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode bench --format json --sample-sec 0 --domains "example.com" > "$STD_OUT" 2> "$STD_ERR"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["timing_source"] == "date_s", d["timing_source"]
+assert d["dns_cold_avg_ms"] == 0.0, d["dns_cold_avg_ms"]
+PY
+# Restore dig mock for remaining tests.
+cat > "$MOCK_BIN/dig" <<'EOF'
+#!/bin/sh
+cnt=$(cat "$MOCK_DNS_CNT")
+cnt=$((cnt + 1))
+printf '%s\n' "$cnt" > "$MOCK_DNS_CNT"
+mod=$(( (cnt - 1) % 3 ))
+case "$mod" in
+	0) ms=42 ;;
+	1) ms=12 ;;
+	2) ms=2 ;;
+esac
+printf ';; Query time: %s msec\n' "$ms"
+exit 0
+EOF
+chmod +x "$MOCK_BIN/dig"
+ok "BusyBox date without %3N uses /proc/uptime centiseconds with fallback"
+
+# 15. Read-only preflight health check (clean vs wan_6 collision / ubus error / high load).
+reset_fixtures
+run_ab --mode bench --format json --sample-sec 0 > "$STD_OUT" 2> "$STD_ERR"
+assert_not_contains "$(cat "$STD_ERR")" "PREFLIGHT:" "clean state emits no preflight warnings"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["preflight_status"] == "ok", d
+assert d["preflight_wan6_dup"] == 0, d
+assert d["preflight_ubus_err"] == 0, d
+assert d["preflight_high_load"] == 0, d
+assert d["loadavg_1m"] == 0.18, d
+PY
+
+# Inject wan_6 collision, duplicate live ubus interfaces, logread errors + reloads, and high loadavg.
+printf 'network.wan6.proto=dhcpv6\n' >> "$MOCK_UCI_DB"
+printf '2.05 1.90 1.75 2/85 900\n' > "$MOCK_PROC/loadavg"
+cat > "$MOCK_BIN/ubus" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "list" ]; then
+	printf 'network.interface.wan\nnetwork.interface.wan6\nnetwork.interface.wan_6\n'
+	exit 0
+fi
+exit 1
+EOF
+MOCK_LOGREAD_FILE="$TMP_ROOT/logread.txt"
+cat > "$MOCK_LOGREAD_FILE" <<'EOF'
+Sat Dec 26 00:01:00 2026 daemon.notice netifd: Interface 'wan_6' has ubus error
+Sat Dec 26 00:01:01 2026 daemon.notice procd: reloading https-dns-proxy
+Sat Dec 26 00:01:02 2026 daemon.notice procd: reloading https-dns-proxy
+Sat Dec 26 00:01:03 2026 daemon.notice procd: reloading https-dns-proxy
+Sat Dec 26 00:01:04 2026 daemon.notice procd: reloading https-dns-proxy
+Sat Dec 26 00:01:05 2026 daemon.notice procd: reloading https-dns-proxy
+EOF
+cat > "$MOCK_BIN/logread" <<'EOF'
+#!/bin/sh
+cat "$MOCK_LOGREAD_FILE"
+EOF
+chmod +x "$MOCK_BIN/ubus" "$MOCK_BIN/logread"
+export MOCK_LOGREAD_FILE
+run_ab --mode bench --format json --sample-sec 0 > "$STD_OUT" 2> "$STD_ERR"
+ERR_NOW=$(cat "$STD_ERR")
+assert_contains "$ERR_NOW" "PREFLIGHT: wan_6 collision" "preflight flags wan_6 config collision"
+assert_contains "$ERR_NOW" "duplicate live ubus interfaces" "preflight flags live ubus dup"
+assert_contains "$ERR_NOW" "wan_6/ubus error" "preflight flags ubus error logs"
+assert_contains "$ERR_NOW" "https-dns-proxy reload" "preflight flags reload churn"
+assert_contains "$ERR_NOW" "high load average 2.05" "preflight flags high loadavg"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["preflight_status"] == "warn", d
+assert d["preflight_wan6_dup"] == 1, d
+assert d["preflight_ubus_err"] == 1, d
+assert d["preflight_high_load"] == 1, d
+assert d["loadavg_1m"] == 2.05, d
+PY
+[ "$(grep '^network\.wan\.ipv6=' "$MOCK_UCI_DB")" = "network.wan.ipv6=auto" ] || fail "preflight mutated network.wan.ipv6"
+[ ! -s "$MOCK_LOG" ] || fail "preflight performed mutation during bench"
+
+assert_rc 0 "apply dry-run emits preflight warnings" run_ab --mode apply --profile lowlat --dry-run
+assert_contains "$LAST_OUT" "PREFLIGHT: wan_6 collision" "apply dry-run preflight warning"
+[ "$(grep '^network\.wan\.ipv6=' "$MOCK_UCI_DB")" = "network.wan.ipv6=auto" ] || fail "preflight dry-run mutated network.wan.ipv6"
+ok "read-only preflight wan_6 collision, ubus error, and loadavg check"
+
+# 16. Read-only --profile-snap (populated + bench combined + missing files -> n/a).
+reset_fixtures
+mkdir -p "$MOCK_SYS/class/net/eth0/queues/rx-0" \
+	"$MOCK_SYS/class/net/eth0/queues/rx-1" \
+	"$MOCK_PROC/irq/24" "$MOCK_PROC/irq/31" "$MOCK_PROC/irq/32" \
+	"$MOCK_SYS/kernel/debug/ieee80211/phy0/rtl8192fe" \
+	"$MOCK_SYS/kernel/debug/ieee80211/phy1/rtl8812fe"
+printf '3\n' > "$MOCK_SYS/class/net/eth0/queues/rx-0/rps_cpus"
+printf 'c\n' > "$MOCK_SYS/class/net/eth0/queues/rx-1/rps_cpus"
+printf '5\n' > "$MOCK_SYS/class/net/pppoe-wan/queues/rx-0/rps_cpus"
+printf 'net.ipv4.tcp_congestion_control=cubic\n' >> "$MOCK_SYSCTL_DB"
+printf 'CONFIG_HZ=100\n' | gzip > "$MOCK_PROC/config.gz"
+cat > "$MOCK_PROC/interrupts" <<'EOF'
+           CPU0       CPU1
+  8:       1000        500   MIPS  timer
+ 24:       2000        300   GIC   eth0
+ 31:        400         50   GIC   rtl8192fe
+ 32:        250        100   GIC   rtl8812fe
+EOF
+printf '3\n' > "$MOCK_PROC/irq/24/smp_affinity"
+printf '1\n' > "$MOCK_PROC/irq/31/smp_affinity"
+printf '2\n' > "$MOCK_PROC/irq/32/smp_affinity"
+cat > "$MOCK_SYS/kernel/debug/ieee80211/phy0/rtl8192fe/stats" <<'EOF'
+irq: 400 rx_ok: 1200 rx_rdu: 8 rx_drop: 0
+tx_dma_reclaimed: 50 tx_dma_noack_requested: 2 tx_bd_err: 0 tx_stall: 0 cam_err: 0 bcn_ok: 99 bcn_err: 3 tag_err: 0 rx_err: 0 c2h_rx: 0 drain_tmo: 0
+EOF
+cat > "$MOCK_SYS/kernel/debug/ieee80211/phy1/rtl8812fe/stats" <<'EOF'
+rx_rdu: 4
+tx_q_stop: 2
+bcn_err: 1
+EOF
+
+assert_rc 0 "profile-snap tsv" env PATH="$MOCK_BIN:$HZ_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --profile-snap
+assert_contains "$LAST_OUT" "rps_cpus_eth0	rx-0:3,rx-1:c" "snap eth0 rps_cpus"
+assert_contains "$LAST_OUT" "rps_cpus_pppoe-wan	rx-0:5" "snap pppoe-wan rps_cpus"
+assert_contains "$LAST_OUT" "netdev_budget	300" "snap netdev_budget"
+assert_contains "$LAST_OUT" "netdev_budget_usecs	2000" "snap netdev_budget_usecs"
+assert_contains "$LAST_OUT" "tcp_congestion_control	cubic" "snap tcp_congestion_control"
+assert_contains "$LAST_OUT" "irq_affinity_eth0	24:3" "snap irq eth0"
+assert_contains "$LAST_OUT" "irq_affinity_rtl8192fe	31:1" "snap irq rtl8192fe"
+assert_contains "$LAST_OUT" "irq_affinity_rtl8812fe	32:2" "snap irq rtl8812fe"
+assert_contains "$LAST_OUT" "tc_qdisc_egress	cake(pk=2500us,av=500us,sp=40us,drops=3,marks=5,ack_drop=5,mem=131072B)" "snap tc egress"
+assert_contains "$LAST_OUT" "wifi_rtl8192fe_rx_rdu	8" "snap 8192fe rx_rdu"
+assert_contains "$LAST_OUT" "wifi_rtl8192fe_bcn_err	3" "snap 8192fe bcn_err"
+assert_contains "$LAST_OUT" "wifi_rtl8192fe_tx_q_stop	n/a" "snap 8192fe missing tx_q_stop -> n/a"
+assert_contains "$LAST_OUT" "wifi_rtl8812fe_rx_rdu	4" "snap 8812fe rx_rdu"
+assert_contains "$LAST_OUT" "wifi_rtl8812fe_bcn_err	1" "snap 8812fe bcn_err"
+assert_contains "$LAST_OUT" "wifi_rtl8812fe_tx_q_stop	2" "snap 8812fe tx_q_stop"
+
+env PATH="$MOCK_BIN:$HZ_BIN:$MIN_BIN" \
+	MOCK_LOG="$MOCK_LOG" MOCK_SYSCTL_DB="$MOCK_SYSCTL_DB" MOCK_UCI_DB="$MOCK_UCI_DB" \
+	MOCK_TC_DB="$MOCK_TC_DB" MOCK_DNS_CNT="$MOCK_DNS_CNT" \
+	PERF_AB_STATE_FILE="$STATE_FILE" PERF_AB_SYSCTL_CONF="$SYSCTL_CONF" \
+	PERF_AB_PROC_ROOT="$MOCK_PROC" PERF_AB_SYS_ROOT="$MOCK_SYS" PERF_AB_DNSMASQ_INIT="$DNSMASQ_INIT" \
+	"$SCRIPT" --mode bench --profile-snap --format json --sample-sec 0 > "$STD_OUT" 2> "$STD_ERR"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["kernel_hz"] == 100, d
+assert d["netdev_budget_usecs_min"] == 20000, d
+assert d["tcp_congestion_control"] == "cubic", d
+assert d["wifi_rtl8192fe_rx_rdu"] == 8, d
+assert d["wifi_rtl8812fe_tx_q_stop"] == 2, d
+assert d["wifi_rtl8192fe_tx_q_stop"] == "n/a", d
+assert d["dns_tool"] == "dig", d
+PY
+assert_rc 1 "profile-snap rejected with --mode apply" run_ab --mode apply --profile lowlat --dry-run --profile-snap
+[ ! -e "$STATE_FILE" ] || fail "profile-snap created state file"
+[ ! -s "$MOCK_LOG" ] || fail "profile-snap performed mutations"
+
+# Missing files path -> all fields emit n/a cleanly.
+env PATH="$MIN_BIN" \
+	PERF_AB_PROC_ROOT="$TMP_ROOT/no-proc" \
+	PERF_AB_SYS_ROOT="$TMP_ROOT/no-sys" \
+	"$SCRIPT" --profile-snap --format json > "$STD_OUT" 2> "$STD_ERR"
+python3 - "$STD_OUT" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+for k in (
+    "rps_cpus_eth0", "rps_cpus_pppoe-wan", "kernel_hz", "netdev_budget",
+    "netdev_budget_usecs", "netdev_budget_usecs_min", "tcp_congestion_control",
+    "irq_affinity_eth0", "irq_affinity_rtl8192fe", "irq_affinity_rtl8812fe",
+    "tc_qdisc_egress", "tc_qdisc_ingress",
+    "wifi_rtl8192fe_rx_rdu", "wifi_rtl8192fe_bcn_err", "wifi_rtl8192fe_tx_q_stop",
+    "wifi_rtl8812fe_rx_rdu", "wifi_rtl8812fe_bcn_err", "wifi_rtl8812fe_tx_q_stop",
+):
+    assert d[k] == "n/a", (k, d[k])
+PY
+ok "--profile-snap normal, combined bench JSON, and missing-files n/a"
 
 printf 'ALL %d TESTS PASSED\n' "$PASS"

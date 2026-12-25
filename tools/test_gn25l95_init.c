@@ -60,6 +60,9 @@ struct mock_chip {
 	u8 pw_latch[4];
 	u8 req_pw2[4];
 	bool require_pw2;
+	bool allow_ff_or_zero_pw;
+	bool allow_zero_pw_only;
+	bool cold_boot_blank;
 	bool force_c7_ff;
 	bool force_b1_ff;
 	bool force_a9_zero;
@@ -122,6 +125,18 @@ static void mock_record_warn(struct gn25l95 *gn, const char *msg)
 
 static bool mock_t2_unlocked(const struct mock_chip *c)
 {
+	static const u8 ff[4] = { 0xff, 0xff, 0xff, 0xff };
+	static const u8 zero[4] = { 0x00, 0x00, 0x00, 0x00 };
+
+	if (c->allow_zero_pw_only)
+		return memcmp(c->pw_latch, zero, 4) == 0;
+	if (c->cold_boot_blank && !c->saw_any_t2_data_write)
+		return memcmp(c->pw_latch, ff, 4) == 0 ||
+		       memcmp(c->pw_latch, zero, 4) == 0;
+	if (c->allow_ff_or_zero_pw)
+		return memcmp(c->pw_latch, ff, 4) == 0 ||
+		       memcmp(c->pw_latch, zero, 4) == 0 ||
+		       memcmp(c->pw_latch, c->req_pw2, 4) == 0;
 	if (!c->require_pw2)
 		return true;
 	return memcmp(c->pw_latch, c->req_pw2, 4) == 0;
@@ -333,9 +348,23 @@ static int gn25l95_t2_unlock(struct gn25l95 *gn)
 	return err ? err : gn25l95_write_busy(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02);
 }
 
+static const u8 gn25l95_zero_pw[4] = { 0x00, 0x00, 0x00, 0x00 };
+
 static bool gn25l95_pw_is_uniform(const u8 pw[4], u8 val)
 {
 	return pw[0] == val && pw[1] == val && pw[2] == val && pw[3] == val;
+}
+
+static int gn25l95_try_pw(struct gn25l95 *gn, const u8 pw[4], u8 *c7)
+{
+	int err;
+
+	err = gn25l95_write_pw(gn, pw);
+	if (!err)
+		err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02);
+	if (!err)
+		err = gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, c7);
+	return err;
 }
 
 static int gn25l95_unlock_pw2(struct gn25l95 *gn, const u8 *buf,
@@ -344,15 +373,29 @@ static int gn25l95_unlock_pw2(struct gn25l95 *gn, const u8 *buf,
 	const u8 *pw2 = &buf[GN25L95_BIN_TBL2_PW2];
 	bool all_zero = gn25l95_pw_is_uniform(pw2, 0x00);
 	bool all_ff = gn25l95_pw_is_uniform(pw2, 0xff);
+	u8 c7 = 0xff;
 	int err;
 
 	*non_default = !all_zero && !all_ff;
-	err = gn25l95_write_pw(gn, gn25l95_default_pw);
-	if (!err && all_zero)
-		gn->chip->info_count++;
-	if (!err && *non_default)
-		err = gn25l95_write_pw(gn, pw2);
-	return err;
+	err = gn25l95_try_pw(gn, gn25l95_default_pw, &c7);
+	if (err)
+		return err;
+	if (c7 != 0xff)
+		return 0;
+	if (*non_default) {
+		err = gn25l95_try_pw(gn, pw2, &c7);
+		if (err)
+			return err;
+		if (c7 != 0xff)
+			return 0;
+	}
+	err = gn25l95_try_pw(gn, gn25l95_zero_pw, &c7);
+	if (err)
+		return err;
+	if (c7 != 0xff)
+		return 0;
+	mock_record_warn(gn, "T2 stayed locked after ff, pw2, and 00");
+	return -EIO;
 }
 
 static int gn25l95_write_range(struct gn25l95 *gn, u8 page,
@@ -468,12 +511,17 @@ static int gn25l95_enable_t1_alarms(struct gn25l95 *gn, const u8 *buf)
 	return err;
 }
 
-static int gn25l95_finish_t2(struct gn25l95 *gn, const u8 *buf)
+static int gn25l95_finish_t2(struct gn25l95 *gn, const u8 *buf, bool non_default)
 {
-	u8 val = 0;
+	u8 val = 0, c7 = 0;
 	int err;
 
 	err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x02);
+	if (!err && non_default) {
+		err = gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, &c7);
+		if (!err && c7 == 0xff)
+			err = gn25l95_try_pw(gn, &buf[GN25L95_BIN_TBL2_PW2], &c7);
+	}
 	if (!err)
 		err = gn25l95_write(gn, GN25L95_A2 + GN25L95_TBL2_SAFE_MODE, 0x6a);
 	if (!err)
@@ -552,7 +600,7 @@ static int gn25l95_apply_init_bin(struct gn25l95 *gn, const u8 *buf,
 	if (!err)
 		err = gn25l95_enable_t1_alarms(gn, buf);
 	if (!err)
-		err = gn25l95_finish_t2(gn, buf);
+		err = gn25l95_finish_t2(gn, buf, *non_default);
 	if (!err)
 		err = gn25l95_read_t2_rb(gn, rb);
 	if (!err)
@@ -649,14 +697,17 @@ static void assert_pw_order(const struct mock_chip *c, const u8 pw2[4])
 {
 	size_t i;
 
-	assert(c->log_len >= 8);
+	/* First 4 writes: default ff; log[4]: page 2 select; log[5..8]: pw2. */
+	assert(c->log_len >= 9);
 	for (i = 0; i < 4; i++) {
 		assert(c->log[i].reg == GN25L95_A2 + GN25L95_A2_PASSWORD + i);
 		assert(c->log[i].val == 0xff);
 	}
+	assert(c->log[4].reg == GN25L95_A2 + GN25L95_A2_PAGE);
+	assert(c->log[4].val == 0x02);
 	for (i = 0; i < 4; i++) {
-		assert(c->log[4 + i].reg == GN25L95_A2 + GN25L95_A2_PASSWORD + i);
-		assert(c->log[4 + i].val == pw2[i]);
+		assert(c->log[5 + i].reg == GN25L95_A2 + GN25L95_A2_PASSWORD + i);
+		assert(c->log[5 + i].val == pw2[i]);
 	}
 }
 
@@ -735,14 +786,79 @@ static void test_gr6011_default_and_zero_pw2(void)
 	assert(gn25l95_t2_unlock(&g_gn) == 0);
 	assert(memcmp(g_chip.pw_latch, ff_pw, 4) == 0);
 
-	/* All-zero PW2 falls back cleanly to ff ff ff ff. */
+	/* All-zero PW2 falls back cleanly to ff ff ff ff (unlocked by default ff). */
 	init_chip(&g_chip);
 	g_gn.chip = &g_chip;
 	build_synthetic_buf(g_buf, zero_pw);
 	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
 	assert(!g_gn.has_pw2);
-	assert(g_chip.info_count == 1);
 	assert(memcmp(g_chip.pw_latch, ff_pw, 4) == 0);
+}
+
+static void test_coldboot_and_zero_pw_regressions(void)
+{
+	static const u8 pw2[4] = { 0x12, 0x34, 0x56, 0x78 };
+	static const u8 ff_pw[4] = { 0xff, 0xff, 0xff, 0xff };
+	static const u8 zero_pw[4] = { 0x00, 0x00, 0x00, 0x00 };
+
+	/* (a) Cold-boot blank chip: ff unlocks, non-default pw2 would re-lock before T2 load. */
+	init_chip(&g_chip);
+	g_chip.require_pw2 = true;
+	g_chip.cold_boot_blank = true;
+	g_chip.t2_locked_reads_ff = true;
+	memcpy(g_chip.req_pw2, pw2, 4);
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
+	build_synthetic_buf(g_buf, pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert(g_chip.saw_c7_verified_write);
+	assert(g_chip.saw_any_t2_data_write);
+	assert(g_gn.has_pw2);
+	assert(memcmp(g_gn.pw2, pw2, 4) == 0);
+	assert(g_chip.log[4].reg == GN25L95_A2 + GN25L95_A2_PAGE);
+	assert(g_chip.log[5].reg != GN25L95_A2 + GN25L95_A2_PASSWORD);
+
+	/* (b) Warm-boot chip where only non-default pw2 unlocks. */
+	init_chip(&g_chip);
+	g_chip.require_pw2 = true;
+	g_chip.t2_locked_reads_ff = true;
+	memcpy(g_chip.req_pw2, pw2, 4);
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
+	build_synthetic_buf(g_buf, pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert_pw_order(&g_chip, pw2);
+	assert(g_gn.has_pw2);
+
+	/* (c) Chip where only 0x00000000 unlocks. */
+	init_chip(&g_chip);
+	g_chip.require_pw2 = true;
+	g_chip.allow_zero_pw_only = true;
+	g_chip.t2_locked_reads_ff = true;
+	memcpy(g_chip.req_pw2, zero_pw, 4);
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
+	build_synthetic_buf(g_buf, ff_pw);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert(memcmp(g_chip.pw_latch, zero_pw, 4) == 0);
+
+	/* (d) Locked chip where ff, pw2, and 00 all fail -> -EIO with zero T2 writes. */
+	init_chip(&g_chip);
+	g_chip.require_pw2 = true;
+	g_chip.force_c7_ff = true;
+	g_chip.t2_locked_reads_ff = true;
+	memcpy(g_chip.req_pw2, pw2, 4);
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
+	build_synthetic_buf(g_buf, pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == -EIO);
+	assert(!g_chip.saw_any_t2_data_write);
+	assert(!g_chip.t2_c7_first_t2_write);
+	assert(!g_gn.has_pw2);
 }
 
 static void test_locked_and_readback_warnings(void)
@@ -825,6 +941,7 @@ int main(void)
 	test_reject_bad_len_and_persist();
 	test_non_default_pw2_happy_path();
 	test_gr6011_default_and_zero_pw2();
+	test_coldboot_and_zero_pw_regressions();
 	test_locked_and_readback_warnings();
 	puts("OK: all GN25L95 init_from_bin & PW2 tests passed");
 	return 0;

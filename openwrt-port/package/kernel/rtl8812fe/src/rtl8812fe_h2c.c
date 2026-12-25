@@ -119,33 +119,37 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_rate_mask(u8 raid, u8 bw, u8 nss,
 	return RTL8812FE_H2C_OK;
 }
 
+static u8 macid_cfg_flags(const struct rtl8812fe_macid_cfg *cfg)
+{
+	u8 flags = (u8)(((cfg->bw & RTL8812FE_MACID_CFG_BW_MASK) <<
+			 RTL8812FE_MACID_CFG_BW_SHIFT) |
+			RTL8812FE_MACID_CFG_DISPT);
+
+	if (cfg->ldpc)
+		flags |= RTL8812FE_MACID_CFG_LDPC_BIT;
+	if (cfg->no_update)
+		flags |= RTL8812FE_MACID_CFG_NO_UPDATE;
+	if (cfg->raid == RTL8812FE_RAID_VHT_1SS ||
+	    cfg->raid == RTL8812FE_RAID_VHT_2SS)
+		flags |= RTL8812FE_MACID_CFG_VHT_EN;
+	return flags;
+}
+
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_macid_cfg(
 	const struct rtl8812fe_macid_cfg *cfg, u8 out[RTL8812FE_H2C_PKT_LEN])
 {
-	u8 flags = 0U;
-
 	if (!cfg || !out)
 		return RTL8812FE_H2C_ERR_ARG;
 	if (cfg->macid > RTL8812FE_H2C_MAX_MACID ||
 	    cfg->bw > RTL8812FE_BW_80MHZ || !raid_is_valid(cfg->raid))
 		return RTL8812FE_H2C_ERR_RANGE;
 
-	flags = (u8)((cfg->bw & RTL8812FE_MACID_CFG_BW_MASK) <<
-		     RTL8812FE_MACID_CFG_BW_SHIFT);
-	if (cfg->sgi)
-		flags |= RTL8812FE_MACID_CFG_SGI_BIT;
-	if (cfg->ldpc)
-		flags |= RTL8812FE_MACID_CFG_LDPC_BIT;
-	if (cfg->stbc)
-		flags |= RTL8812FE_MACID_CFG_STBC_BIT;
-	if (cfg->no_update)
-		flags |= RTL8812FE_MACID_CFG_NO_UPDATE;
-
 	zero_pkt(out);
 	out[0] = RTL8812FE_H2C_CMD_MACID_CFG;
 	out[1] = cfg->macid;
-	out[2] = (u8)(cfg->raid & RTL8812FE_MACID_CFG_RAID_MASK);
-	out[3] = flags;
+	out[2] = (u8)((cfg->raid & RTL8812FE_MACID_CFG_RAID_MASK) |
+		      (cfg->sgi ? RTL8812FE_MACID_CFG_SGI_BIT : 0U));
+	out[3] = macid_cfg_flags(cfg);
 	rtl8812fe_put32(out + 4, cfg->rate_mask);
 	return RTL8812FE_H2C_OK;
 }
@@ -208,8 +212,8 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(
 	zero_pkt(out);
 	out[0] = RTL8812FE_H2C_CMD_RSSI_SETTING;
 	out[1] = cfg->macid;
-	out[2] = cfg->rssi;
-	out[3] = cfg->is_ra_reset ? H2C_RSSI_RESET_BIT : 0U;
+	out[3] = (u8)(cfg->rssi & 0x7fU);
+	out[4] = cfg->is_ra_reset ? H2C_RSSI_RESET_BIT : 0U;
 	return RTL8812FE_H2C_OK;
 }
 
@@ -224,7 +228,8 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_txrpt_req(
 	zero_pkt(out);
 	out[0] = RTL8812FE_H2C_CMD_AP_REQ_TXRPT;
 	out[1] = req->macid;
-	out[2] = req->rpt_type ? H2C_TXRPT_PERIODIC_BIT : 0U;
+	out[2] = 0xffU;
+	out[3] = req->rpt_type ? H2C_TXRPT_PERIODIC_BIT : 0U;
 	return RTL8812FE_H2C_OK;
 }
 

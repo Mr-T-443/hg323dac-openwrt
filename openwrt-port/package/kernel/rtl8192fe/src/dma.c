@@ -4,6 +4,7 @@
 #include <linux/delay.h>
 #include <linux/etherdevice.h>
 #include <linux/ieee80211.h>
+#include <linux/prefetch.h>
 
 #include "rtl8192fe.h"
 
@@ -663,6 +664,12 @@ void rtl92fe_stop_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 		rtl92fe_refresh_himr0(priv);
 }
 
+static bool rtl92fe_bcn_desc_is_busy(const struct rtl92fe_priv *priv)
+{
+	return priv->bcn_bd &&
+	       !!(le32_to_cpu(READ_ONCE(priv->bcn_bd->ele[0].dword0)) & RTL92FE_BCN_OWN);
+}
+
 /* Called with priv->bcn_lock held. */
 static bool rtl92fe_bcn_can_update(struct rtl92fe_priv *priv,
 				   const struct ieee80211_vif *vif,
@@ -678,7 +685,7 @@ static bool rtl92fe_bcn_can_update(struct rtl92fe_priv *priv,
 	 * A beacon interrupt is not proof that the buffer is free to edit.
 	 * Never clear OWN in software to make room for a newer template.
 	 */
-	if (le32_to_cpu(READ_ONCE(priv->bcn_bd->ele[0].dword0)) & RTL92FE_BCN_OWN) {
+	if (rtl92fe_bcn_desc_is_busy(priv)) {
 		atomic64_inc(&priv->bcn_desc_busy_cnt);
 		return false;
 	}
@@ -781,6 +788,11 @@ void rtl92fe_update_beacon(struct rtl92fe_priv *priv, struct ieee80211_vif *vif)
 	rvif = (const struct rtl92fe_vif *)vif->drv_priv;
 	if (!rvif->beacon_enabled)
 		return;
+	/* Avoid allocating/building a beacon SKB when BCN_OWN is still held by HW. */
+	if (rtl92fe_bcn_desc_is_busy(priv)) {
+		atomic64_inc(&priv->bcn_desc_busy_cnt);
+		return;
+	}
 
 	skb = ieee80211_beacon_get_tim(priv->hw, vif, &tim_offset, NULL, 0);
 	if (!skb)
@@ -1369,6 +1381,19 @@ static void rtl92fe_tx_maybe_wake_queue(struct rtl92fe_priv *priv,
 	spin_unlock_irqrestore(&ring->lock, flags);
 }
 
+static void rtl92fe_tx_complete_batch(struct rtl92fe_priv *priv,
+				      const struct rtl92fe_tx_done *batch,
+				      int count, u8 qid)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		if (i + 1 < count && batch[i + 1].skb)
+			prefetch(batch[i + 1].skb->data);
+		rtl92fe_tx_complete_skb(priv, &batch[i], qid);
+	}
+}
+
 static void rtl92fe_tx_reclaim_ring(struct rtl92fe_priv *priv, u8 qid)
 {
 	struct rtl92fe_tx_ring *ring = &priv->txq[qid];
@@ -1376,21 +1401,20 @@ static void rtl92fe_tx_reclaim_ring(struct rtl92fe_priv *priv, u8 qid)
 	bool wake = false;
 	int round;
 
-	if (unlikely(!rtl92fe_io_active(priv)))
+	if (unlikely(!rtl92fe_io_active(priv)) ||
+	    READ_ONCE(ring->host_idx) == READ_ONCE(ring->hw_idx))
 		return;
 
 	for (round = 0; round < DIV_ROUND_UP(RTL92FE_TX_RING_SIZE, 16); round++) {
-		int count, i;
+		int count = rtl92fe_tx_detach_batch(priv, ring, qid, batch,
+						    ARRAY_SIZE(batch));
 
-		count = rtl92fe_tx_detach_batch(priv, ring, qid, batch,
-						ARRAY_SIZE(batch));
 		if (count < 0)
 			return;
 		if (!count)
 			break;
 		wake = true;
-		for (i = 0; i < count; i++)
-			rtl92fe_tx_complete_skb(priv, &batch[i], qid);
+		rtl92fe_tx_complete_batch(priv, batch, count, qid);
 		if (count < (int)ARRAY_SIZE(batch))
 			break;
 	}
@@ -1812,7 +1836,10 @@ static bool rtl92fe_rx_wait_tag(struct rtl92fe_priv *priv,
 		tag = (u16)((dw0 >> 16) & 0xffffu);
 		if (tag == rxq->rx_tag)
 			break;
-		udelay(1);
+		if (poll < 8)
+			cpu_relax();
+		else
+			udelay(1);
 	}
 	if (poll >= 100) {
 		priv->rx_tag_mismatch++;
@@ -1888,6 +1915,15 @@ static void rtl92fe_rx_flush_doorbell(struct rtl92fe_priv *priv,
 	*pending = 0;
 }
 
+static void rtl92fe_rx_prefetch_next(const struct rtl92fe_rx_ring *rxq,
+				     u16 next, u16 hw_idx)
+{
+	if (next != hw_idx && rxq->skb[next]) {
+		prefetch(&rxq->bd[next]);
+		prefetch(rxq->skb[next]->data);
+	}
+}
+
 static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
 			      bool discard)
 {
@@ -1900,15 +1936,17 @@ static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
 
 	while (rxq->host_idx != hw_idx && done < budget) {
 		u16 cur = rxq->host_idx;
+		u16 next = (cur + 1u) % RTL92FE_RX_RING_SIZE;
 		u32 dw0;
 
 		if (unlikely(!rtl92fe_io_active(priv)) ||
 		    !rtl92fe_rx_wait_tag(priv, rxq, cur, &dw0))
 			break;
+		rtl92fe_rx_prefetch_next(rxq, next, hw_idx);
 		rtl92fe_rx_handle_slot(priv, rxq, cur, dw0, discard);
 		rxq->bd[cur].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
 						  (dw0 & 0xffff0000u));
-		rxq->host_idx = (cur + 1u) % RTL92FE_RX_RING_SIZE;
+		rxq->host_idx = next;
 		done++;
 		pending++;
 		rtl92fe_rx_flush_doorbell(priv, rxq, &pending, false);
@@ -2126,8 +2164,12 @@ irqreturn_t rtl92fe_irq_handler(int irq, void *dev_id)
 		napi_schedule(&priv->napi);
 	if (active & (BIT_TXBCN0OK_MSK | BIT_TXBCN0ERR_MSK)) {
 		spin_lock(&priv->bcn_lock);
-		if (rtl92fe_io_active(priv) && priv->bcn_enabled && priv->bcn_vif)
-			schedule_work(&priv->bcn_work);
+		if (rtl92fe_io_active(priv) && priv->bcn_enabled && priv->bcn_vif) {
+			if (rtl92fe_bcn_desc_is_busy(priv))
+				atomic64_inc(&priv->bcn_desc_busy_cnt);
+			else
+				schedule_work(&priv->bcn_work);
+		}
 		spin_unlock(&priv->bcn_lock);
 	}
 	return IRQ_HANDLED;

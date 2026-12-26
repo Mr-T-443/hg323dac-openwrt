@@ -742,6 +742,8 @@ static TEST_NOINLINE void check_fuzz_rssi_pkt(u32 w)
 	}
 }
 
+static void check_fuzz_wd(u32 w);
+
 static TEST_NOINLINE void test_fuzz(void)
 {
 	for (fuzz_iter = 0; fuzz_iter < FUZZ_ITERS; fuzz_iter++) {
@@ -752,25 +754,86 @@ static TEST_NOINLINE void test_fuzz(void)
 		check_fuzz_h2c(w);
 		check_fuzz_hw_ra_seed(next_u32());
 		check_fuzz_rssi_pkt(w);
+		check_fuzz_wd(next_u32());
 	}
 }
 
 #define TX_RING_SZ	128U
 #define TX_STOP_THRESH	4U
 #define TX_WAKE_THRESH	16U
+#define TX_PWR_GATED16	0xeaeaU
+#define TX_STALL_TO_32	200U /* 2000 ms at HZ=100 */
+#define TX_MAX_RECOV	5U
 
 struct tx_q_model {
 	bool started;
 	bool q_stopped;
+	bool dma_quarantined;
+	bool last_hw_invalid;
 	u16 host_idx;
 	u16 hw_idx;
+	u16 last_raw_hw;
+	u32 mapped_skbs;
+	u32 freed_skbs;
 	u32 tx_drop_full;
 	u32 tx_q_stop;
+	u32 invalid_hw_idx_cnt;
+	u32 tx_stall_cnt;
+	u32 tx_recovery_cnt;
+	u32 tx_stall_consec;
+	uint32_t last_progress;
 };
 
 static u16 tx_free_128(u16 host, u16 hw)
 {
 	return (u16)((hw + TX_RING_SZ - host - 1U) & (TX_RING_SZ - 1U));
+}
+
+static u16 tx_pending_128(u16 host, u16 hw)
+{
+	return (u16)((host - hw) & (TX_RING_SZ - 1U));
+}
+
+/* Wraparound mirrors of Linux time_after_eq() + unsigned delta check. */
+static bool tx_time_after_eq_32(uint32_t a, uint32_t b)
+{
+	return (uint32_t)(a - b) < 0x80000000U;
+}
+
+static bool tx_ring_stalled_32(u16 pending, uint32_t now, uint32_t last_progress,
+			       uint32_t timeout)
+{
+	if (!pending)
+		return false;
+	return tx_time_after_eq_32(now, last_progress) &&
+	       (uint32_t)(now - last_progress) >= timeout;
+}
+
+static bool tx_ring_stalled_ul(u16 pending, unsigned long now,
+			       unsigned long last_progress,
+			       unsigned long timeout)
+{
+	if (!pending)
+		return false;
+	return (unsigned long)(now - last_progress) <= (unsigned long)LONG_MAX &&
+	       (unsigned long)(now - last_progress) >= timeout;
+}
+
+static bool tx_hw_idx_valid_128(u16 host, u16 hw, u16 raw_hw, u16 *out_idx)
+{
+	u16 idx, pending, adv;
+
+	if (raw_hw == 0xffffU || raw_hw == TX_PWR_GATED16)
+		return false;
+	idx = raw_hw & 0xfffU;
+	if (idx >= TX_RING_SZ)
+		return false;
+	pending = tx_pending_128(host, hw);
+	adv = (u16)((idx - hw) & (TX_RING_SZ - 1U));
+	if (adv > pending)
+		return false;
+	*out_idx = idx;
+	return true;
 }
 
 static bool tx_submit_model(struct tx_q_model *q)
@@ -785,6 +848,7 @@ static bool tx_submit_model(struct tx_q_model *q)
 		q->tx_q_stop++;
 		return false;
 	}
+	q->mapped_skbs++;
 	q->host_idx = next;
 	if (tx_free_128(q->host_idx, q->hw_idx) < TX_STOP_THRESH) {
 		q->q_stopped = true;
@@ -793,11 +857,88 @@ static bool tx_submit_model(struct tx_q_model *q)
 	return true;
 }
 
+static bool tx_submit_at(struct tx_q_model *q, uint32_t now)
+{
+	bool was_empty = q->host_idx == q->hw_idx;
+
+	if (!tx_submit_model(q))
+		return false;
+	if (was_empty)
+		q->last_progress = now;
+	return true;
+}
+
+static int tx_reclaim_raw(struct tx_q_model *q, u16 raw_hw, uint32_t now)
+{
+	u16 new_hw = 0U;
+	u16 count;
+
+	if (!q->started)
+		return -1;
+	q->last_raw_hw = raw_hw;
+	if (!tx_hw_idx_valid_128(q->host_idx, q->hw_idx, raw_hw, &new_hw)) {
+		q->invalid_hw_idx_cnt++;
+		q->last_hw_invalid = true;
+		return -1;
+	}
+	q->last_hw_invalid = false;
+	count = (u16)((new_hw - q->hw_idx) & (TX_RING_SZ - 1U));
+	q->hw_idx = new_hw;
+	q->mapped_skbs -= count;
+	q->freed_skbs += count;
+	if (count) {
+		q->last_progress = now;
+		q->tx_stall_consec = 0U;
+		if (tx_free_128(q->host_idx, q->hw_idx) >= TX_WAKE_THRESH)
+			q->q_stopped = false;
+	}
+	return (int)count;
+}
+
 static void tx_reclaim_model(struct tx_q_model *q, u16 count)
 {
 	q->hw_idx = (u16)((q->hw_idx + count) & (TX_RING_SZ - 1U));
 	if (count && tx_free_128(q->host_idx, q->hw_idx) >= TX_WAKE_THRESH)
 		q->q_stopped = false;
+}
+
+/* Mirrors tx_wd_check_ring() + r8812f_recover_tx_stall_locked(). */
+static bool tx_wd_step(struct tx_q_model *q, u16 raw_hw, uint32_t now,
+		       bool fence_ok, bool bar_ok)
+{
+	u16 pending;
+
+	if (!q->started)
+		return false;
+	pending = tx_pending_128(q->host_idx, q->hw_idx);
+	if (!tx_ring_stalled_32(pending, now, q->last_progress, TX_STALL_TO_32))
+		return false;
+	(void)tx_reclaim_raw(q, raw_hw, now);
+	pending = tx_pending_128(q->host_idx, q->hw_idx);
+	if (!tx_ring_stalled_32(pending, now, q->last_progress, TX_STALL_TO_32))
+		return false;
+
+	q->tx_stall_cnt++;
+	q->q_stopped = true;
+	q->started = false;
+	if (!fence_ok) {
+		q->dma_quarantined = true;
+		return false;
+	}
+	q->freed_skbs += q->mapped_skbs;
+	q->mapped_skbs = 0U;
+	q->host_idx = 0U;
+	q->hw_idx = 0U;
+	q->last_hw_invalid = false;
+	q->last_progress = now;
+	q->dma_quarantined = false;
+	if (!bar_ok || q->tx_stall_consec >= TX_MAX_RECOV)
+		return false;
+	q->tx_stall_consec++;
+	q->tx_recovery_cnt++;
+	q->started = true;
+	q->q_stopped = false;
+	return true;
 }
 
 struct ampdu_sta_model {
@@ -891,6 +1032,162 @@ static TEST_NOINLINE void test_tx_queue_balance_and_ampdu_state(void)
 	CHECK(active == 0U && !s2.valid);
 }
 
+static TEST_NOINLINE void test_wd_jiffies_wrap_and_healthy(void)
+{
+	struct tx_q_model q = { .started = true, .host_idx = 120U, .hw_idx = 120U };
+	const uint32_t t0 = UINT32_MAX - 50U;
+	const unsigned long ul0 = ULONG_MAX - 50UL;
+	u16 idx = 0U;
+
+	/* Wraparound boundary checks near ULONG_MAX (both 32-bit MIPS and host UL). */
+	CHECK(!tx_ring_stalled_32(0U, t0 + 500U, t0, TX_STALL_TO_32));
+	CHECK(!tx_ring_stalled_32(1U, t0 - 1U, t0, TX_STALL_TO_32));
+	CHECK(!tx_ring_stalled_32(1U, t0 + TX_STALL_TO_32 - 1U, t0, TX_STALL_TO_32));
+	CHECK(tx_ring_stalled_32(1U, t0 + TX_STALL_TO_32, t0, TX_STALL_TO_32));
+	CHECK(tx_ring_stalled_32(1U, t0 + TX_STALL_TO_32 + 50U, t0, TX_STALL_TO_32));
+	CHECK(!tx_ring_stalled_ul(1U, ul0 - 1UL, ul0, TX_STALL_TO_32));
+	CHECK(!tx_ring_stalled_ul(1U, ul0 + TX_STALL_TO_32 - 1UL, ul0, TX_STALL_TO_32));
+	CHECK(tx_ring_stalled_ul(1U, ul0 + TX_STALL_TO_32, ul0, TX_STALL_TO_32));
+	CHECK(!tx_hw_idx_valid_128(10U, 5U, 0xffffU, &idx));
+	CHECK(!tx_hw_idx_valid_128(10U, 5U, TX_PWR_GATED16, &idx));
+	CHECK(!tx_hw_idx_valid_128(10U, 5U, 128U, &idx));
+	CHECK(!tx_hw_idx_valid_128(10U, 5U, 11U, &idx));
+	CHECK(tx_hw_idx_valid_128(2U, 125U, 1U, &idx) && idx == 1U);
+
+	/* Healthy progress (lost IRQ reclaimed at deadline) never resets ring. */
+	for (u32 i = 0U; i < TX_RING_SZ - 1U; i++)
+		CHECK(tx_submit_at(&q, t0));
+	CHECK(q.q_stopped && q.mapped_skbs == TX_RING_SZ - 1U);
+	CHECK(!tx_wd_step(&q, q.hw_idx, t0 + 199U, true, true));
+	CHECK(q.tx_stall_cnt == 0U && q.tx_recovery_cnt == 0U);
+	CHECK(!tx_wd_step(&q, (u16)((q.hw_idx + 16U) & 127U), t0 + 200U, true, true));
+	CHECK(q.started && !q.q_stopped && q.tx_stall_cnt == 0U);
+	CHECK(q.freed_skbs == 16U && q.mapped_skbs == TX_RING_SZ - 1U - 16U);
+	/* Empty ring never stalls even long past timeout. */
+	CHECK(tx_reclaim_raw(&q, q.host_idx, t0 + 200U) == (int)(TX_RING_SZ - 1U - 16U));
+	CHECK(!tx_wd_step(&q, 0xffffU, t0 + 5000U, true, true));
+	CHECK(q.tx_stall_cnt == 0U && q.mapped_skbs == 0U);
+}
+
+static TEST_NOINLINE void test_wd_cap_and_fence(struct tx_q_model *q, uint32_t t0)
+{
+	for (u32 r = 2U; r < TX_MAX_RECOV; r++) {
+		CHECK(tx_submit_at(q, t0 + 600U + r * 300U));
+		CHECK(tx_wd_step(q, 0xffffU, t0 + 800U + r * 300U, true, true));
+	}
+	CHECK(q->started && q->tx_stall_consec == TX_MAX_RECOV);
+	CHECK(tx_submit_at(q, t0 + 4000U));
+	CHECK(!tx_wd_step(q, 0xffffU, t0 + 4200U, true, true));
+	CHECK(!q->started && q->q_stopped && q->mapped_skbs == 0U);
+
+	/* Failed DMA fence retains mapped SKBs and keeps queues stopped. */
+	*q = (struct tx_q_model){ .started = true };
+	CHECK(tx_submit_at(q, 100U));
+	CHECK(!tx_wd_step(q, 0U, 300U, false, true));
+	CHECK(!q->started && q->q_stopped && q->dma_quarantined);
+	CHECK(q->mapped_skbs == 1U);
+
+	/* Dead BAR unwinds SKBs after fence succeeds, leaving queues stopped. */
+	*q = (struct tx_q_model){ .started = true };
+	CHECK(tx_submit_at(q, 100U));
+	CHECK(!tx_wd_step(q, 0xffffU, 300U, true, false));
+	CHECK(!q->started && q->q_stopped && !q->dma_quarantined);
+	CHECK(q->mapped_skbs == 0U);
+}
+
+static TEST_NOINLINE void test_wd_stall_invalid_and_fence(void)
+{
+	struct tx_q_model q = { .started = true, .host_idx = 0U, .hw_idx = 0U };
+	const uint32_t t0 = UINT32_MAX - 10U;
+
+	/* Stationary HW_IDX on stopped AC unwinds, frees SKBs, and wakes queue. */
+	for (u32 i = 0U; i < TX_RING_SZ - 1U; i++)
+		CHECK(tx_submit_at(&q, t0));
+	CHECK(q.q_stopped);
+	CHECK(tx_wd_step(&q, q.hw_idx, t0 + TX_STALL_TO_32, true, true));
+	CHECK(q.started && !q.q_stopped);
+	CHECK(q.tx_stall_cnt == 1U && q.tx_recovery_cnt == 1U);
+	CHECK(q.mapped_skbs == 0U && q.freed_skbs == TX_RING_SZ - 1U);
+
+	/* Invalid 0xffff HW_IDX with live BAR counts invalid & recovers cleanly. */
+	CHECK(tx_submit_at(&q, t0 + 300U));
+	CHECK(tx_wd_step(&q, 0xffffU, t0 + 500U, true, true));
+	CHECK(q.invalid_hw_idx_cnt == 1U && q.tx_recovery_cnt == 2U);
+	CHECK(q.mapped_skbs == 0U);
+
+	test_wd_cap_and_fence(&q, t0);
+}
+
+static void verify_wd_fuzz_no_stall(const struct tx_q_model *q, bool recov)
+{
+	CHECK(!recov);
+	CHECK(q->tx_stall_cnt == 0U);
+	CHECK(q->started);
+}
+
+static void verify_wd_fuzz_aborted(const struct tx_q_model *q, u16 pending,
+				   bool fence_ok, bool recov)
+{
+	CHECK(!recov);
+	CHECK(!q->started);
+	CHECK(q->q_stopped);
+	CHECK(q->dma_quarantined == !fence_ok);
+	CHECK(q->mapped_skbs == (fence_ok ? 0U : pending));
+	CHECK(q->freed_skbs == (fence_ok ? pending : 0U));
+}
+
+static void verify_wd_fuzz_result(const struct tx_q_model *q, u16 pending,
+				  uint32_t delta, bool can_advance,
+				  bool fence_ok, bool bar_ok, bool recov)
+{
+	if (!pending || delta < TX_STALL_TO_32 || can_advance) {
+		verify_wd_fuzz_no_stall(q, recov);
+		return;
+	}
+	if (!fence_ok || !bar_ok) {
+		verify_wd_fuzz_aborted(q, pending, fence_ok, recov);
+		return;
+	}
+	CHECK(recov);
+	CHECK(q->started);
+	CHECK(!q->q_stopped);
+	CHECK(q->mapped_skbs == 0U);
+	CHECK(q->freed_skbs == pending);
+}
+
+static u16 fuzz_wd_raw_hw(u32 w)
+{
+	if (w & (1U << 30))
+		return 0xffffU;
+	if (w & (1U << 31))
+		return TX_PWR_GATED16;
+	return (u16)((w >> 20) & 0x1ffU);
+}
+
+static void check_fuzz_wd(u32 w)
+{
+	struct tx_q_model q = {
+		.started = true,
+		.host_idx = (u16)(w & 127U),
+		.hw_idx = (u16)((w >> 7) & 127U),
+		.last_progress = (w & (1U << 29)) ? (UINT32_MAX - (w & 255U)) : w,
+	};
+	u16 pending = tx_pending_128(q.host_idx, q.hw_idx);
+	uint32_t delta = (w >> 14) & 511U;
+	u16 raw_hw = fuzz_wd_raw_hw(w);
+	u16 valid_idx = 0U;
+	bool can_advance = tx_hw_idx_valid_128(q.host_idx, q.hw_idx, raw_hw, &valid_idx) &&
+			   valid_idx != q.hw_idx;
+	bool fence_ok = (w & (1U << 28)) != 0U;
+	bool bar_ok = (w & (1U << 27)) != 0U;
+	bool recov;
+
+	q.mapped_skbs = pending;
+	q.q_stopped = pending > 0U && tx_free_128(q.host_idx, q.hw_idx) < TX_STOP_THRESH;
+	recov = tx_wd_step(&q, raw_hw, q.last_progress + delta, fence_ok, bar_ok);
+	verify_wd_fuzz_result(&q, pending, delta, can_advance, fence_ok, bar_ok, recov);
+}
+
 int main(void)
 {
 	test_channels_20();
@@ -907,8 +1204,10 @@ int main(void)
 	test_h2c_ra_helpers();
 	test_c2h_decode();
 	test_tx_queue_balance_and_ampdu_state();
+	test_wd_jiffies_wrap_and_healthy();
+	test_wd_stall_invalid_and_fence();
 	test_fuzz();
-	printf("rtl8812fe_tx: all tests + H2C/C2H/RA/RSSI + balance/AMPDU + %u fuzz iterations passed\n",
+	printf("rtl8812fe_tx: all tests + H2C/C2H/RA/RSSI + balance/AMPDU/WD + %u fuzz iterations passed\n",
 	       FUZZ_ITERS);
 	return EXIT_SUCCESS;
 }

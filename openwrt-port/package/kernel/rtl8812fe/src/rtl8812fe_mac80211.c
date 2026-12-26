@@ -14,6 +14,7 @@
 #include <linux/ieee80211.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/netdevice.h>
@@ -205,6 +206,11 @@
 #define R8812F_H2C_POLL_MAX		50U
 #define R8812F_H2C_POLL_US		10U
 #define R8812F_RSSI_PERIOD_MS		2000U
+#define R8812F_TX_STALL_TIMEOUT_MS	2000U
+#define R8812F_TX_WD_PERIOD_MS		1000U
+#define R8812F_TX_STALL_MAX_RECOVERIES	5U
+#define R8812F_PWR_GATED16		0xeaeaU
+#define R8812F_PWR_GATED32		0xeaeaeaeaU
 /* Proven Jaguar3 IGI register (phydm_igi_toggle_8812f / rtl8812fe_tables.h). */
 #define R_IGI_JAGUAR3			0x1d70U
 #define M_IGI_PATH_A			0x7fU
@@ -260,6 +266,10 @@ struct r8812f_tx_ring {
 	u16 reg_idx;
 	u16 host_idx;
 	u16 hw_idx;
+	u16 last_raw_hw_idx;
+	bool last_hw_idx_invalid;
+	unsigned long last_progress_jiffies;
+	unsigned long invalid_hw_idx_cnt;
 	spinlock_t lock;
 };
 
@@ -298,6 +308,9 @@ struct r8812f_priv {
 	bool cal_loaded;
 	bool fw_ready;
 	bool started;
+	bool stopping;
+	bool napi_enabled;
+	bool dma_quarantined;
 	bool irq_registered;
 	bool master_set;
 	u8 mac_addr[ETH_ALEN];
@@ -319,6 +332,7 @@ struct r8812f_priv {
 	struct napi_struct napi;
 	struct work_struct bcn_work;
 	struct delayed_work rssi_work;
+	struct delayed_work tx_wd_work;
 	struct r8812f_vif *vifs[R8812F_MAX_VIFS];
 	struct ieee80211_vif *bcn_vif;
 	bool bcn_enabled;
@@ -335,9 +349,12 @@ struct r8812f_priv {
 	unsigned long rx_ok_cnt;
 	unsigned long rx_err_cnt;
 	unsigned long rx_rdu_cnt;
-	unsigned long tx_ok_cnt;
+	atomic_long_t tx_ok_cnt;
 	unsigned long tx_drop_full_cnt;
 	unsigned long tx_q_stop_cnt;
+	unsigned long tx_stall_cnt;
+	unsigned long tx_recovery_cnt;
+	unsigned int tx_stall_consec;
 	unsigned long napi_polls_cnt;
 	unsigned long ampdu_tx_ok_cnt;
 	unsigned long ampdu_active_cnt;
@@ -906,19 +923,26 @@ static void init_llt_and_mac(struct r8812f_priv *p)
 
 static void init_tx_rings_hw(struct r8812f_priv *p)
 {
+	unsigned long flags;
 	u32 q;
 
 	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		struct r8812f_tx_ring *ring = &p->txq[q];
 		u16 tx_hw;
 
-		iowrite32((u32)p->txq[q].bd_dma, p->mmio + txq_desa[q]);
+		spin_lock_irqsave(&ring->lock, flags);
+		iowrite32((u32)ring->bd_dma, p->mmio + txq_desa[q]);
 		iowrite32(0U, p->mmio + txq_desa[q] + 4U);
 		iowrite16((u16)(R8812F_TX_RING_SZ | BIT(12)), p->mmio + txq_num[q]);
 		iowrite16(0U, p->mmio + txq_idx[q]);
 		tx_hw = ioread16(p->mmio + txq_idx[q] + 2U) & 0xfffU;
-		p->txq[q].hw_idx = tx_hw < R8812F_TX_RING_SZ ? tx_hw : 0U;
-		p->txq[q].host_idx = p->txq[q].hw_idx;
-		iowrite16(p->txq[q].host_idx, p->mmio + txq_idx[q]);
+		ring->hw_idx = tx_hw < R8812F_TX_RING_SZ ? tx_hw : 0U;
+		ring->host_idx = ring->hw_idx;
+		ring->last_raw_hw_idx = tx_hw;
+		ring->last_hw_idx_invalid = false;
+		ring->last_progress_jiffies = jiffies;
+		iowrite16(ring->host_idx, p->mmio + txq_idx[q]);
+		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 }
 
@@ -1010,7 +1034,7 @@ static bool tx_hw_idx_valid(const struct r8812f_tx_ring *ring, u16 raw_hw,
 {
 	u16 hw_idx, pending, adv;
 
-	if (raw_hw == 0xffffU)
+	if (raw_hw == 0xffffU || raw_hw == R8812F_PWR_GATED16)
 		return false;
 	hw_idx = raw_hw & 0xfffU;
 	if (hw_idx >= R8812F_TX_RING_SZ)
@@ -1020,6 +1044,51 @@ static bool tx_hw_idx_valid(const struct r8812f_tx_ring *ring, u16 raw_hw,
 	if (adv > pending)
 		return false;
 	*out_idx = hw_idx;
+	return true;
+}
+
+static u16 txq_pending_slots(const struct r8812f_tx_ring *ring)
+{
+	return (u16)((ring->host_idx - ring->hw_idx) & (R8812F_TX_RING_SZ - 1U));
+}
+
+static bool tx_ring_stalled(u16 pending, unsigned long now,
+			    unsigned long last_progress,
+			    unsigned long timeout_jiffies)
+{
+	if (!pending)
+		return false;
+	/* Guard wraparound near ULONG_MAX and ignore minor clock skew. */
+	return time_after_eq(now, last_progress) &&
+	       (unsigned long)(now - last_progress) >= timeout_jiffies;
+}
+
+static bool tx_bar_accessible(const struct r8812f_priv *p)
+{
+	u16 func_en;
+	u32 cr;
+
+	if (pci_channel_offline(p->pdev))
+		return false;
+	func_en = ioread16(p->mmio + R_SYS_FUNC_EN);
+	if (func_en == 0xffffU || func_en == R8812F_PWR_GATED16)
+		return false;
+	cr = ioread32(p->mmio + R_CR);
+	return cr != 0xffffffffU && cr != R8812F_PWR_GATED32;
+}
+
+static bool tx_sample_hw_idx(struct r8812f_priv *p, struct r8812f_tx_ring *ring,
+			     u16 *out_idx)
+{
+	u16 raw_hw = ioread16(p->mmio + ring->reg_idx + 2U);
+
+	ring->last_raw_hw_idx = raw_hw;
+	if (!tx_hw_idx_valid(ring, raw_hw, out_idx)) {
+		ring->invalid_hw_idx_cnt++;
+		ring->last_hw_idx_invalid = true;
+		return false;
+	}
+	ring->last_hw_idx_invalid = false;
 	return true;
 }
 
@@ -1055,6 +1124,14 @@ struct r8812f_tx_done {
 	dma_addr_t dma;
 };
 
+static void tx_maybe_wake_queue_locked(struct r8812f_priv *p, u32 qid,
+				       const struct r8812f_tx_ring *ring)
+{
+	if (qid >= Q_VO && qid <= Q_BK &&
+	    txq_free_slots(ring) >= R8812F_TX_WAKE_THRESH)
+		ieee80211_wake_queue(p->hw, qid - Q_VO);
+}
+
 static int tx_detach_batch(struct r8812f_priv *p, u32 qid,
 			   struct r8812f_tx_done *batch, int max_batch)
 {
@@ -1064,8 +1141,7 @@ static int tx_detach_batch(struct r8812f_priv *p, u32 qid,
 	int count = 0;
 
 	spin_lock_irqsave(&ring->lock, flags);
-	if (!READ_ONCE(p->started) ||
-	    !tx_hw_idx_valid(ring, ioread16(p->mmio + ring->reg_idx + 2U), &hw_idx)) {
+	if (!READ_ONCE(p->started) || !tx_sample_hw_idx(p, ring, &hw_idx)) {
 		spin_unlock_irqrestore(&ring->lock, flags);
 		return -1;
 	}
@@ -1079,9 +1155,11 @@ static int tx_detach_batch(struct r8812f_priv *p, u32 qid,
 		ring->hw_idx = (idx + 1U) & (R8812F_TX_RING_SZ - 1U);
 		count++;
 	}
-	if (count && qid >= Q_VO && qid <= Q_BK &&
-	    txq_free_slots(ring) >= R8812F_TX_WAKE_THRESH)
-		ieee80211_wake_queue(p->hw, qid - Q_VO);
+	if (count) {
+		ring->last_progress_jiffies = jiffies;
+		WRITE_ONCE(p->tx_stall_consec, 0U);
+		tx_maybe_wake_queue_locked(p, qid, ring);
+	}
 	spin_unlock_irqrestore(&ring->lock, flags);
 	return count;
 }
@@ -1111,7 +1189,7 @@ static void reclaim_tx_ring(struct r8812f_priv *p, u32 qid)
 					       DMA_ATTR_SKIP_CPU_SYNC);
 			fill_tx_status_rate(skb, IEEE80211_SKB_CB(skb));
 			ieee80211_tx_status_ni(p->hw, skb);
-			p->tx_ok_cnt++;
+			atomic_long_inc(&p->tx_ok_cnt);
 		}
 		if (count < R8812F_TX_RECLAIM_BATCH)
 			break;
@@ -1633,6 +1711,12 @@ static void tx_stop_ac_queue(struct r8812f_priv *p, u8 qid)
 	}
 }
 
+static void tx_mark_submit_progress(struct r8812f_tx_ring *ring)
+{
+	if (ring->host_idx == ring->hw_idx)
+		ring->last_progress_jiffies = jiffies;
+}
+
 static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
 		      struct sk_buff *skb)
 {
@@ -1677,6 +1761,7 @@ static void r8812f_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl
 	wmb();
 	(void)READ_ONCE(desc->dw[0][0]);
 	(void)READ_ONCE(ring->bd[idx].slot[0].control[0]);
+	tx_mark_submit_progress(ring);
 	ring->host_idx = next_idx;
 	if (txq_free_slots(ring) < R8812F_TX_STOP_THRESH)
 		tx_stop_ac_queue(p, qid);
@@ -1933,10 +2018,238 @@ static u8 restore_ch_bw(struct r8812f_priv *p)
 	return pch;
 }
 
+struct r8812f_stall_info {
+	u32 qid;
+	u16 pending;
+	u16 hw_idx;
+	u16 host_idx;
+	u16 raw_hw;
+	bool invalid;
+	unsigned long invalid_cnt;
+};
+
+static void clear_bcn_state(struct r8812f_priv *p)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	WRITE_ONCE(p->bcn_enabled, false);
+	p->bcn_vif = NULL;
+	p->bcn_hw_init = false;
+	p->bcn_space_hw = 0;
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+}
+
+static void quiesce_for_tx_recovery(struct r8812f_priv *p, bool bar_ok)
+{
+	unsigned long flags;
+
+	ieee80211_stop_queues(p->hw);
+	spin_lock_irqsave(&p->himr_lock, flags);
+	WRITE_ONCE(p->started, false);
+	p->himr0 = 0;
+	if (bar_ok) {
+		iowrite32(0U, p->mmio + R_HIMR0);
+		iowrite32(0U, p->mmio + R_HIMR1);
+		(void)ioread32(p->mmio + R_HIMR0);
+	}
+	spin_unlock_irqrestore(&p->himr_lock, flags);
+
+	if (bar_ok) {
+		iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ,
+			  p->mmio + R_PCIE_CTRL);
+		iowrite8(0xffU, p->mmio + R_TXPAUSE);
+		iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
+	}
+	sync_tx_submitters(p);
+}
+
+static void reset_pcie_dma_ptrs(struct r8812f_priv *p)
+{
+	u32 pc = ioread32(p->mmio + R_PCIE_CTRL);
+
+	iowrite32(pc | B_PCIE_RST_PTR, p->mmio + R_PCIE_CTRL);
+	udelay(10);
+	pc &= ~((7U << B_PCIE_MAX_TXDMA_SH) | (7U << B_PCIE_MAX_RXDMA_SH) |
+		B_PCIE_RST_PTR);
+	pc |= B_RXTAG_MODE | (7U << B_PCIE_MAX_TXDMA_SH) |
+	      (7U << B_PCIE_MAX_RXDMA_SH) | B_STOP_BCNQ;
+	iowrite32(pc, p->mmio + R_PCIE_CTRL);
+	iowrite32(0xffffffffU, p->mmio + 0x0210U);
+	iowrite32(0xffffffffU, p->mmio + R_HISR0);
+	iowrite32(0xffffffffU, p->mmio + R_HISR1);
+}
+
+static bool tx_wd_check_ring(struct r8812f_priv *p, u32 qid,
+			     struct r8812f_stall_info *out)
+{
+	struct r8812f_tx_ring *ring = &p->txq[qid];
+	unsigned long timeout = msecs_to_jiffies(R8812F_TX_STALL_TIMEOUT_MS);
+	unsigned long flags;
+	u16 pending;
+	bool stalled;
+
+	spin_lock_irqsave(&ring->lock, flags);
+	pending = txq_pending_slots(ring);
+	stalled = tx_ring_stalled(pending, jiffies, ring->last_progress_jiffies,
+				  timeout);
+	spin_unlock_irqrestore(&ring->lock, flags);
+	if (!stalled)
+		return false;
+
+	reclaim_tx_ring(p, qid);
+	spin_lock_irqsave(&ring->lock, flags);
+	pending = txq_pending_slots(ring);
+	stalled = tx_ring_stalled(pending, jiffies, ring->last_progress_jiffies,
+				  timeout);
+	if (stalled) {
+		*out = (struct r8812f_stall_info){
+			.qid = qid,
+			.pending = pending,
+			.hw_idx = ring->hw_idx,
+			.host_idx = ring->host_idx,
+			.raw_hw = ring->last_raw_hw_idx,
+			.invalid = ring->last_hw_idx_invalid,
+			.invalid_cnt = ring->invalid_hw_idx_cnt,
+		};
+	}
+	spin_unlock_irqrestore(&ring->lock, flags);
+	return stalled;
+}
+
+static bool tx_wd_find_stall(struct r8812f_priv *p, struct r8812f_stall_info *out)
+{
+	u32 q;
+
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
+		if (tx_wd_check_ring(p, q, out))
+			return true;
+	}
+	return false;
+}
+
+static void restart_after_tx_unwind(struct r8812f_priv *p,
+				    const struct r8812f_stall_info *st)
+{
+	unsigned long flags;
+	bool bcn_on;
+
+	pci_set_master(p->pdev);
+	p->master_set = true;
+	reset_pcie_dma_ptrs(p);
+	program_rings_hw(p);
+
+	spin_lock_irqsave(&p->bcn_lock, flags);
+	p->bcn_hw_init = false;
+	p->bcn_space_hw = 0;
+	bcn_on = READ_ONCE(p->bcn_enabled) && p->bcn_vif;
+	spin_unlock_irqrestore(&p->bcn_lock, flags);
+
+	iowrite16(0x0000U, p->mmio + R_TXPAUSE);
+	napi_enable(&p->napi);
+	p->napi_enabled = true;
+	WRITE_ONCE(p->started, true);
+	refresh_himr0(p);
+	if (bcn_on)
+		queue_work(system_highpri_wq, &p->bcn_work);
+	ieee80211_wake_queues(p->hw);
+	dev_warn_ratelimited(&p->pdev->dev,
+			     "TX q%u stall recovered (pending=%u raw_hw=0x%04x recoveries=%lu)\n",
+			     st->qid, st->pending, st->raw_hw, p->tx_recovery_cnt);
+}
+
+/* Entered and exited with p->conf_lock held; briefly drops it for NAPI/work sync. */
+static bool r8812f_recover_tx_stall_locked(struct r8812f_priv *p,
+					   const struct r8812f_stall_info *st)
+{
+	bool bar_ok = tx_bar_accessible(p);
+	bool irq_reg = p->irq_registered;
+	bool napi_en = p->napi_enabled;
+
+	p->tx_stall_cnt++;
+	dev_warn_ratelimited(&p->pdev->dev,
+			     "TX q%u stall detected (pending=%u hw=%u host=%u raw_hw=0x%04x invalid=%u inv_cnt=%lu bar_ok=%u stalls=%lu)\n",
+			     st->qid, st->pending, st->hw_idx, st->host_idx,
+			     st->raw_hw, st->invalid ? 1U : 0U, st->invalid_cnt,
+			     bar_ok ? 1U : 0U, p->tx_stall_cnt);
+	quiesce_for_tx_recovery(p, bar_ok);
+	/* Claim NAPI teardown under conf_lock; stop() waits on tx_wd_work first. */
+	p->napi_enabled = false;
+	mutex_unlock(&p->conf_lock);
+
+	if (irq_reg)
+		synchronize_irq(p->pdev->irq);
+	if (napi_en)
+		napi_disable(&p->napi);
+	cancel_work_sync(&p->bcn_work);
+
+	mutex_lock(&p->conf_lock);
+	if (READ_ONCE(p->stopping))
+		return false;
+	if (!fence_dma_master(p)) {
+		p->dma_quarantined = true;
+		pci_err(p->pdev,
+			"TX q%u stall DMA fence failed; retaining mapped TX buffers\n",
+			st->qid);
+		return false;
+	}
+	free_tx_ring_skbs(p);
+	p->dma_quarantined = false;
+	if (!bar_ok) {
+		pci_err(p->pdev,
+			"TX q%u stall on inaccessible BAR; rings unwound, leaving queues stopped\n",
+			st->qid);
+		return false;
+	}
+	if (p->tx_stall_consec >= R8812F_TX_STALL_MAX_RECOVERIES) {
+		pci_err(p->pdev,
+			"TX q%u hit %u consecutive stalls; rings unwound, leaving queues stopped\n",
+			st->qid, R8812F_TX_STALL_MAX_RECOVERIES);
+		return false;
+	}
+	p->tx_stall_consec++;
+	p->tx_recovery_cnt++;
+	restart_after_tx_unwind(p, st);
+	return true;
+}
+
+static void r8812f_tx_wd_work_fn(struct work_struct *work)
+{
+	struct r8812f_priv *p = container_of(work, struct r8812f_priv,
+					     tx_wd_work.work);
+	struct r8812f_stall_info st = { 0 };
+	bool rearm;
+
+	mutex_lock(&p->conf_lock);
+	if (!READ_ONCE(p->started) || READ_ONCE(p->stopping))
+		goto out;
+	if (tx_wd_find_stall(p, &st))
+		rearm = r8812f_recover_tx_stall_locked(p, &st);
+	else
+		rearm = READ_ONCE(p->started) && !READ_ONCE(p->stopping);
+	if (rearm)
+		queue_delayed_work(system_wq, &p->tx_wd_work,
+				   msecs_to_jiffies(R8812F_TX_WD_PERIOD_MS));
+out:
+	mutex_unlock(&p->conf_lock);
+}
+
+static int r8812f_clear_quarantine(struct r8812f_priv *p)
+{
+	if (!p->dma_quarantined)
+		return 0;
+	if (!fence_dma_master(p)) {
+		pci_err(p->pdev, "DMA fence still failing; refusing start\n");
+		return -EIO;
+	}
+	free_tx_ring_skbs(p);
+	p->dma_quarantined = false;
+	return 0;
+}
+
 static int r8812f_start(struct ieee80211_hw *hw)
 {
 	struct r8812f_priv *p = hw->priv;
-	unsigned long flags;
 	u8 pch;
 	int rc;
 
@@ -1945,12 +2258,12 @@ static int r8812f_start(struct ieee80211_hw *hw)
 		rc = 0;
 		goto out;
 	}
-	spin_lock_irqsave(&p->bcn_lock, flags);
-	WRITE_ONCE(p->bcn_enabled, false);
-	p->bcn_vif = NULL;
-	p->bcn_hw_init = false;
-	p->bcn_space_hw = 0;
-	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	rc = r8812f_clear_quarantine(p);
+	if (rc)
+		goto out;
+	WRITE_ONCE(p->stopping, false);
+	p->tx_stall_consec = 0U;
+	clear_bcn_state(p);
 	if (!p->master_set) {
 		pci_set_master(p->pdev);
 		p->master_set = true;
@@ -1966,17 +2279,24 @@ static int r8812f_start(struct ieee80211_hw *hw)
 
 	iowrite32(0U, p->mmio + R_HIMR0);
 	iowrite32(0U, p->mmio + R_HIMR1);
-	napi_enable(&p->napi);
+	if (!p->napi_enabled) {
+		napi_enable(&p->napi);
+		p->napi_enabled = true;
+	}
 	if (!p->irq_registered) {
 		rc = request_irq(p->pdev->irq, r8812f_isr, IRQF_SHARED, DRV_NAME, p);
 		if (rc) {
 			napi_disable(&p->napi);
+			p->napi_enabled = false;
 			goto err_master;
 		}
 		p->irq_registered = true;
 	}
 	WRITE_ONCE(p->started, true);
 	refresh_himr0(p);
+	ieee80211_wake_queues(p->hw);
+	queue_delayed_work(system_wq, &p->tx_wd_work,
+			   msecs_to_jiffies(R8812F_TX_WD_PERIOD_MS));
 	pci_info(p->pdev, "started 5GHz CH%u (cch=%u bw=%u pri=%u/%u cal=%u irq=%d)\n",
 		 pch, p->cur_ch, p->cur_bw, p->cur_pri, p->cur_pri40,
 		 p->cal_loaded, p->pdev->irq);
@@ -1992,33 +2312,15 @@ out:
 static void r8812f_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct r8812f_priv *p = hw->priv;
-	unsigned long flags;
+	bool was_started;
 
 	(void)suspend;
 	mutex_lock(&p->conf_lock);
-	if (!READ_ONCE(p->started)) {
-		mutex_unlock(&p->conf_lock);
-		return;
-	}
-	spin_lock_irqsave(&p->himr_lock, flags);
-	WRITE_ONCE(p->started, false);
-	p->himr0 = 0;
-	iowrite32(0U, p->mmio + R_HIMR0);
-	iowrite32(0U, p->mmio + R_HIMR1);
-	(void)ioread32(p->mmio + R_HIMR0);
-	spin_unlock_irqrestore(&p->himr_lock, flags);
-
-	spin_lock_irqsave(&p->bcn_lock, flags);
-	WRITE_ONCE(p->bcn_enabled, false);
-	p->bcn_vif = NULL;
-	p->bcn_hw_init = false;
-	p->bcn_space_hw = 0;
-	spin_unlock_irqrestore(&p->bcn_lock, flags);
-
-	iowrite32(ioread32(p->mmio + R_PCIE_CTRL) | B_STOP_BCNQ, p->mmio + R_PCIE_CTRL);
-	iowrite8(0xffU, p->mmio + R_TXPAUSE);
-	iowrite8(B_DIS_TSF_UDT, p->mmio + R_BCN_CTRL);
-	sync_tx_submitters(p);
+	WRITE_ONCE(p->stopping, true);
+	was_started = READ_ONCE(p->started);
+	if (was_started)
+		quiesce_for_tx_recovery(p, tx_bar_accessible(p));
+	clear_bcn_state(p);
 	if (p->irq_registered) {
 		free_irq(p->pdev->irq, p);
 		p->irq_registered = false;
@@ -2026,17 +2328,29 @@ static void r8812f_stop(struct ieee80211_hw *hw, bool suspend)
 	mutex_unlock(&p->conf_lock);
 
 	/* Cancel after free_irq() and outside conf_lock to avoid work deadlocks. */
-	napi_disable(&p->napi);
+	cancel_delayed_work_sync(&p->tx_wd_work);
 	cancel_work_sync(&p->bcn_work);
 	cancel_delayed_work_sync(&p->rssi_work);
 
 	mutex_lock(&p->conf_lock);
-	if (fence_dma_master(p))
+	if (p->napi_enabled) {
+		napi_disable(&p->napi);
+		p->napi_enabled = false;
+	}
+	if (fence_dma_master(p)) {
 		free_tx_ring_skbs(p);
-	else
+		p->dma_quarantined = false;
+	} else {
+		p->dma_quarantined = true;
 		pci_err(p->pdev, "DMA fence failed during stop; retaining TX SKBs\n");
-	pci_info(p->pdev, "stopped (rx_ok=%lu rx_err=%lu tx_ok=%lu bcn_ok=%lu bcn_err=%lu)\n",
-		 p->rx_ok_cnt, p->rx_err_cnt, p->tx_ok_cnt, p->bcn_ok_cnt, p->bcn_err_cnt);
+	}
+	if (was_started)
+		pci_info(p->pdev,
+			 "stopped (rx_ok=%lu rx_err=%lu tx_ok=%ld tx_stall=%lu tx_recov=%lu bcn_ok=%lu bcn_err=%lu)\n",
+			 p->rx_ok_cnt, p->rx_err_cnt,
+			 atomic_long_read(&p->tx_ok_cnt),
+			 p->tx_stall_cnt, p->tx_recovery_cnt,
+			 p->bcn_ok_cnt, p->bcn_err_cnt);
 	mutex_unlock(&p->conf_lock);
 }
 
@@ -2796,6 +3110,8 @@ static void free_tx_ring_skbs(struct r8812f_priv *p)
 		}
 		ring->host_idx = 0;
 		ring->hw_idx = 0;
+		ring->last_hw_idx_invalid = false;
+		ring->last_progress_jiffies = jiffies;
 		spin_unlock_irqrestore(&ring->lock, flags);
 	}
 }
@@ -2924,7 +3240,7 @@ static void r8812f_dbg_snapshot(void *ctx, struct rtl8812fe_dbg_snapshot *snap)
 	snap->rx_err = READ_ONCE(p->rx_err_cnt);
 	snap->rx_rdu = READ_ONCE(p->rx_rdu_cnt);
 	snap->rx_ring_sz = RTL8812FE_RX_RING_SIZE;
-	snap->tx_ok = READ_ONCE(p->tx_ok_cnt);
+	snap->tx_ok = (unsigned long)atomic_long_read(&p->tx_ok_cnt);
 	snap->tx_drop_full = READ_ONCE(p->tx_drop_full_cnt);
 	snap->tx_q_stop = READ_ONCE(p->tx_q_stop_cnt);
 	snap->napi_polls = READ_ONCE(p->napi_polls_cnt);
@@ -3043,12 +3359,15 @@ static int r8812f_init_hal_and_txpage(struct r8812f_priv *p)
 	spin_lock_init(&p->bcn_lock);
 	spin_lock_init(&p->h2c_lock);
 	set_bit(0, p->macid_map);
-	for (q = 0; q < R8812F_NUM_TXQ; q++)
+	for (q = 0; q < R8812F_NUM_TXQ; q++) {
 		spin_lock_init(&p->txq[q].lock);
+		p->txq[q].last_progress_jiffies = jiffies;
+	}
 	if (r8812f_napi_init(p))
 		return -ENOMEM;
 	INIT_WORK(&p->bcn_work, r8812f_bcn_work_fn);
 	INIT_DELAYED_WORK(&p->rssi_work, r8812f_rssi_work_fn);
+	INIT_DELAYED_WORK(&p->tx_wd_work, r8812f_tx_wd_work_fn);
 	pci_set_master(p->pdev);
 	p->master_set = true;
 	if (alloc_dma_rings(p))
@@ -3128,25 +3447,27 @@ static void r8812f_remove(struct pci_dev *pdev)
 	rtl8812fe_debugfs_remove(&p->dbg);
 	ieee80211_unregister_hw(hw);
 	spin_lock_irqsave(&p->himr_lock, flags);
+	WRITE_ONCE(p->stopping, true);
 	WRITE_ONCE(p->started, false);
 	p->himr0 = 0;
 	spin_unlock_irqrestore(&p->himr_lock, flags);
-	spin_lock_irqsave(&p->bcn_lock, flags);
-	WRITE_ONCE(p->bcn_enabled, false);
-	p->bcn_vif = NULL;
-	p->bcn_hw_init = false;
-	spin_unlock_irqrestore(&p->bcn_lock, flags);
+	clear_bcn_state(p);
+	cancel_delayed_work_sync(&p->tx_wd_work);
+	cancel_work_sync(&p->bcn_work);
+	cancel_delayed_work_sync(&p->rssi_work);
 	if (p->irq_registered) {
 		free_irq(pdev->irq, p);
 		p->irq_registered = false;
+	}
+	if (p->napi_enabled) {
+		napi_disable(&p->napi);
+		p->napi_enabled = false;
 	}
 	if (p->napi_dev) {
 		netif_napi_del(&p->napi);
 		free_netdev(p->napi_dev);
 		p->napi_dev = NULL;
 	}
-	cancel_work_sync(&p->bcn_work);
-	cancel_delayed_work_sync(&p->rssi_work);
 	if (fence_dma_master(p))
 		free_dma_rings(p);
 	else

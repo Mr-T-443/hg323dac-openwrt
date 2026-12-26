@@ -1,10 +1,8 @@
 # SIP / VoIP & QoS Readiness Guide — Netlink / V-SOL HG323DAC (HW V4.1)
 
-> **Scope & Safety:** This guide prepares `HG323DAC` router editions (`dualband-router`, `wifi24-router`, and `wired-router`) for **external SIP/VoIP clients** (softphones and hardware IP phones) using `firewall4`/`nftables` and `SQM/CAKE` `diffserv4` **without** enabling onboard FXS hardware (`IC12` `SLLU4` / `DUSLIC XS`).
->
-> All examples use **generic placeholders only** (`<sip-domain>`, `<voip-vlan-id>`, `<sip-user>`, `<sip-password>`). Never commit real ISP VoIP IPs, SIP domains, auth IDs, passwords, LOIDs, Wi-Fi PSKs, or MAC addresses to git.
+This guide covers external SIP clients on the three router editions. Keep all provisioning values private. Replace every placeholder locally with an authorized value before applying any example.
 
-Related docs: [`INSTALLATION.md`](INSTALLATION.md#1-release-editions) · [`LIVE_FTTH_CHECKLIST.md`](LIVE_FTTH_CHECKLIST.md#4-check-services-and-load) · [`WIFI24_SETUP.md`](WIFI24_SETUP.md#1-what-hg323dac-wifi24-routerconfig-includes) · [`WIFI5_SETUP.md`](WIFI5_SETUP.md#1-profile-dts-staging-hg323dac-dualband-routerconfig) · [`OPTIMIZATION_BACKLOG.md`](OPTIMIZATION_BACKLOG.md#cpu-03-flow-offload-interaction-with-sqmcake) · [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred-execute-only-after-live-pppoe) · [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)
+Related docs: [`INSTALLATION.md`](INSTALLATION.md#1-release-editions) · [`LIVE_FTTH_CHECKLIST.md`](LIVE_FTTH_CHECKLIST.md#4-check-services-and-load) · [`WIFI24_SETUP.md`](WIFI24_SETUP.md#1-what-hg323dac-wifi24-routerconfig-includes) · [`WIFI5_SETUP.md`](WIFI5_SETUP.md#1-profile-dts-staging-hg323dac-dualband-routerconfig) · [`OPTIMIZATION_BACKLOG.md`](OPTIMIZATION_BACKLOG.md#cpu-03-flow-offload-interaction-with-sqmcake)
 
 ---
 
@@ -25,14 +23,13 @@ Audited against `openwrt-port/config/hg323dac-*.config`, `openwrt-port/target/li
 | `kmod-rtl8812fe` (5 GHz `phy1`) | No | No | Yes (staging) | No | `hw->queues = 4`; **`r8812f_conf_tx()` is currently a no-op stub returning `0`** (hardware EDCA tuning pending) |
 | `chrony` (non-NTS, IPv4 LAN NTP) | Yes | Yes | Yes | No | Sets `dscp 46` (`EF`) in `/etc/chrony/chrony.conf` |
 | `https-dns-proxy` (dual-stack DoH) | Yes | Yes | Yes | No | Sets `dscp_codepoint='34'` (`AF41`) on `dns1`/`dns2` |
-| `libopenssl` / `openssl-util` / `python3` | Banned | Banned | Banned | Banned | Enforced by `scripts/apply-port.sh` and `.github/workflows/weekly-release.yml` |
-| `siproxd` / `baresip` / `baresip-mod-rtkfxs` / `rtkfxs` | Banned | Banned | Banned | Banned | Kept out of all default/release editions until Phase 8 |
+| `libopenssl` / `openssl-util` / `python3` | Banned | Banned | Banned | Banned | Check the generated configuration with `tools/check_release_configs.sh --resolved` |
 
 > **DSCP coexistence note:** Existing defaults mark `chrony` NTP packets with `EF` (`46`) and `https-dns-proxy` DoH flows with `AF41` (`34`). Both are low-rate control flows that coexist smoothly with VoIP under `diffserv4`; if you want `EF` reserved strictly for RTP media, lower `dscp` in `/etc/chrony/chrony.conf` (e.g., to `cs3` / `24` or `cs0`) manually after testing.
 
 ### 1.2 Optional Lightweight Packages (User Opt-In Later)
 
-Keep default images lean (zero `libopenssl`, zero `python3`, zero FXS/VoIP daemons). Add these only if a specific deployment needs them:
+Keep default images lean (zero `libopenssl`, zero `python3`, zero local SIP daemons). Add these only if a specific deployment needs them:
 
 | Package | Purpose | Size / Dependency Fit |
 |---|---|---|
@@ -40,7 +37,6 @@ Keep default images lean (zero `libopenssl`, zero `python3`, zero FXS/VoIP daemo
 | `kmod-sched-act-ctinfo` + `kmod-nft-ct` | Restore `ct mark`-stored DSCP on `ifb4<wan>` **before** CAKE ingress sees packets | Small kernel modules; optional if ISP strips inbound DSCP |
 | `tcpdump-mini` | Temporary SIP/RTP capture during troubleshooting | Small C utility; remove after debugging if flash/RAM constrained |
 | `kmod-nf-nathelper-extra` | Pulls in `nf_conntrack_sip` / SIP ALG | **Generally avoid** (see [Section 4](#4-nat-firewall-and-sip-alg-best-practices)); only install if an ISP/PBX strictly requires it |
-| `baresip` + `baresip-mod-rtkfxs` | Phase 8 onboard FXS SIP UA (`libmbedtls21`, `~1.9 MiB` RSS) | **Opt-in Phase 8 profile only** — never add to default router editions |
 
 *(Note: `kmod-ifb` and `tc` support are pulled automatically with `sqm-scripts`. Use `iw` and `tc` rather than full Python/OpenSSL toolkits.)*
 
@@ -50,7 +46,7 @@ Keep default images lean (zero `libopenssl`, zero `python3`, zero FXS/VoIP daemo
 
 ### 2.1 Wired LAN vs. Wi-Fi Preference
 
-- **Best jitter/reliability:** Connect desk IP phones over wired Ethernet (`eth0.2` / `eth0.3` in `br-lan`, default gateway `192.168.5.1`).
+- **Best jitter/reliability:** Connect desk IP phones over wired Ethernet (`lan1` / `lan2` in `br-lan`, default gateway `<lan-gateway>`).
 - **Wireless preference:** When using dual-band softphones on `dualband-router`, prefer **5 GHz (`phy1`, `RTL8812FR`)** over **2.4 GHz (`phy0`, `RTL8192FR`)** for lower interference and tighter airtime latency once your 5 GHz AP profile is enabled ([`WIFI5_SETUP.md`](WIFI5_SETUP.md#5-sample-dual-band-etcconfigwireless)).
 - **WMM / `AC_VO` mapping:**
   - Keep `wmm='1'` on both AP sections in `/etc/config/wireless` (OpenWrt `hostapd` enables WMM by default for HT/VHT APs).
@@ -77,7 +73,7 @@ Keep default images lean (zero `libopenssl`, zero `python3`, zero FXS/VoIP daemo
 
 ## 3. Topology: Separate ISP VoIP VLAN vs. Internet PPPoE (`VLAN 202`)
 
-Many FTTH providers deliver Internet on **PPPoE over VLAN `202`** (`pon0.202` -> `pppoe-wan`) and carrier Voice on a **separate tagged VLAN** (`pon0.<voip-vlan-id>`, typically DHCP/IPoE or static private addressing with no Internet routing).
+This example uses **PPPoE over VLAN `202`** (`pon0.202` -> `pppoe-wan`) and carrier voice on a **separate tagged VLAN** (`pon0.<voip-vlan-id>`, typically DHCP/IPoE or static private addressing with no Internet routing).
 
 ```text
 Fiber OLT ── pon0 (isolated L2, never in br-lan)
@@ -87,15 +83,39 @@ Fiber OLT ── pon0 (isolated L2, never in br-lan)
 
 ### 3.1 When VoIP Uses Internet (`pppoe-wan`)
 
-- SIP clients on `br-lan` (`192.168.5.0/24`) register to an external VoIP provider or cloud PBX over `pppoe-wan`.
+- SIP clients on `br-lan` (`<lan-subnet>/<prefix>`) register to an external VoIP provider or cloud PBX over `pppoe-wan`.
 - Apply `SQM/CAKE` `diffserv4` + `hg323dac_voip_qos` DSCP marking on `pppoe-wan` (see [Section 5](#5-sqmcake-diffserv4-and-nftables-dscp-marking)).
 
 ### 3.2 When ISP Delivers a Dedicated VoIP VLAN (`pon0.<voip-vlan-id>`)
+
+**Require three distinct unicast MAC addresses.** Use the assigned sequence if the provider specifies one. The suffixes below illustrate the roles. Never derive a new identity without authorization.
+
+| Role | Saved setting | Placeholder |
+|---|---|---|
+| EPON registration | `hg323dac.pon.epon_mac` | `02:xx:xx:xx:xx:ea` |
+| WAN VLAN | `hg323dac.pon.wan_mac` and WAN VLAN device `macaddr` | `02:xx:xx:xx:xx:eb` |
+| VoIP VLAN | VoIP VLAN device `macaddr` | `02:xx:xx:xx:xx:ec` |
+
+The boot script can assign the WAN MAC to `pon0`. A voice VLAN without an override can silently inherit it, even when the VLAN IDs differ. Set `macaddr` on each 802.1Q device. Keep the existing EPON and WAN settings consistent with this table. Edit existing device sections in place if present. The example uses new named sections and assumes `network.wan.device` already points to `pon0.202`.
 
 1. **Keep `pon0` isolated:** Never add `pon0`, `pon0.202`, or `pon0.<voip-vlan-id>` to `br-lan`.
 2. **Add a separate L3 interface and firewall zone (placeholders only):**
 
    ```sh
+   uci set network.wan_vlan=device
+   uci set network.wan_vlan.name='pon0.202'
+   uci set network.wan_vlan.type='8021q'
+   uci set network.wan_vlan.ifname='pon0'
+   uci set network.wan_vlan.vid='202'
+   uci set network.wan_vlan.macaddr='02:xx:xx:xx:xx:eb'
+
+   uci set network.voip_vlan=device
+   uci set network.voip_vlan.name='pon0.<voip-vlan-id>'
+   uci set network.voip_vlan.type='8021q'
+   uci set network.voip_vlan.ifname='pon0'
+   uci set network.voip_vlan.vid='<voip-vlan-id>'
+   uci set network.voip_vlan.macaddr='02:xx:xx:xx:xx:ec'
+
    uci set network.voip=interface
    uci set network.voip.device='pon0.<voip-vlan-id>'
    uci set network.voip.proto='dhcp'        # or 'static' if ISP specifies static addressing
@@ -120,9 +140,21 @@ Fiber OLT ── pon0 (isolated L2, never in br-lan)
    uci commit firewall
    ```
 
+   From a local console, validate `fw4 check`, reload the firewall and network during a maintenance window, then verify both VLANs privately. Repeat after a cold boot and after sysupgrade. Compare each `link/ether` with its saved device setting and compare both with `epon_mac`. Stop on a missing value, mismatch or duplicate.
+
+   ```sh
+   uci -q get hg323dac.pon.epon_mac
+   uci -q get network.wan_vlan.macaddr
+   uci -q get network.voip_vlan.macaddr
+   ip link show dev pon0.202
+   ip link show dev 'pon0.<voip-vlan-id>'
+   ```
+
 3. **Explicit static route (if carrier SIP/SBC is reachable only via `<voip-vlan-id>`):** Add a narrow `network` route for `<sip-subnet>/<prefix>` via `<voip-gateway>` on interface `voip` instead of `defaultroute='1'`.
+   For private SIP DNS, route the carrier resolver through `voip` too. Scope dnsmasq `server` forwarding to `/<sip-domain>/<voip-resolver>`. If legitimate private answers are blocked, add only `/<sip-domain>/` to `rebind_domain`. Keep global rebind protection on. After DHCP renewal and a DoH restart, verify the registrar resolves over the voice path and public DNS still works.
+
 4. **Do NOT bridge `pon0.<voip-vlan-id>` to LAN** unless you intentionally isolate a dedicated hardware IP phone/ATA port on a separate VLAN — otherwise carrier DHCP leases or broadcast traffic can leak across your LAN.
-5. **QoS note for separate VoIP VLAN:** If the ISP gives VoIP its own dedicated OLT queue/GEM/VLAN bandwidth outside PPPoE, `pppoe-wan` SQM does not throttle it; you can still run `gen_voip_qos.sh --wan-if pon0.<voip-vlan-id> --format nft` so egress packets carry `EF`/`AF41` (`CS3`) DSCP (and optionally IEEE 802.1p egress PCP mapping on `pon0.<voip-vlan-id>` if your ISP requires VLAN CoS priority).
+5. **QoS note for separate VoIP VLAN:** If the ISP gives VoIP its own dedicated OLT queue/GEM/VLAN bandwidth outside PPPoE, `pppoe-wan` SQM does not throttle it; you can still run `gen_voip_qos.sh --wan-if 'pon0.<voip-vlan-id>' --format nft` so egress packets carry `EF`/`AF41` (`CS3`) DSCP (and optionally IEEE 802.1p egress PCP mapping on `pon0.<voip-vlan-id>` if your ISP requires VLAN CoS priority).
 
 ---
 
@@ -213,18 +245,17 @@ Use `--dscp-sip cs3` if your PBX/ISP expects `CS3` (`24`) instead of `AF41` (`34
    /etc/init.d/firewall restart
    ```
 
-*(Optional: add `/etc/voip-qos.nft` to `/etc/sysupgrade.conf` if you want it preserved across `sysupgrade`.)*
+If you keep the fw4 include, list `/etc/voip-qos.nft` and any local voice routing hooks in `/etc/sysupgrade.conf`. Check `sysupgrade -l` privately before upgrading. After restoring, run `fw4 check` and verify the live table and CAKE counters again.
 
 ---
 
-## 6. Future Phase 8 FXS Coexistence (`IC12` `SLLU4` + `baresip`)
+## 6. Distinguish a voice outage from an upstream stall
 
-When Phase 8 FXS bring-up is eventually authorized (see [`PHASE8_FXS_PLAN.md`](PHASE8_FXS_PLAN.md#4-proposed-staged-port-plan-deferred-execute-only-after-live-pppoe) and [`PHASE8_HG323_DXS_PORT_PLAN.md`](PHASE8_HG323_DXS_PORT_PLAN.md#4-minimal-step-by-step-bring-up-order-when-authorized)), an onboard `baresip` + `baresip-mod-rtkfxs` process (`libmbedtls21`, `~1.9 MiB` RSS) slots cleanly into the exact same model without reworking QoS, VLANs, or firewall zones:
+If only SIP fails, check the three MACs, DHCP lease, routes, split DNS and zone counters first. A separate voice VLAN bypasses the PPPoE shaper.
 
-- **Packet path:** Locally originated `baresip` SIP/RTP traverses `output` -> **`postrouting_mangle`** -> `pppoe-wan` (or `pon0.<voip-vlan-id>`), so the existing `hg323dac_voip_qos` `postrouting_mangle` rules mark onboard FXS egress automatically (just match `baresip`'s configured RTP range and SIP port).
-- **Return traffic:** Replies arrive on `pppoe-wan` (or `pon0.<voip-vlan-id>`) -> `prerouting_mangle` -> `input` (accepted by `conntrack` established/related without opening any unsolicited WAN port `5060`).
-- **VLAN & firewall reuse:** Point `baresip`'s account proxy at the ISP VoIP subnet via `pon0.<voip-vlan-id>` (or external proxy via `pppoe-wan`); keep `voip` zone `input=REJECT` / `forward=REJECT` and `output=ACCEPT`.
-- **Single-source QoS:** Both external LAN/Wi-Fi SIP phones and future onboard FXS calls share CAKE `diffserv4`'s Voice/Video tins without extra bridges, `siproxd`, or legacy `fw3` rules.
+If WAN and voice fail together despite receive lock, compare repeated `oam_dump`, `epon_status` and `oamd -s` samples under traffic. The **PBO_US wedge** freezes `us_tx_sid` and `rpt0` while `us_rx_err` rises and `us_pool` SRAM usage climbs. With `oam_up=0`, `register_tries` keeps rising in a registration loop. Idle counters or a single retry alone do not justify resetting PBO.
+
+Follow the [one-shot recovery check](LIVE_FTTH_CHECKLIST.md#upstream-stall-and-recovery) only in an authorized outage window with healthy optical telemetry. After `pbo_diag sdk`, require fresh TX and REPORT progress, stable errors and pool usage, `oam_up=1`, PPPoE and a successful SIP call with two-way audio. Abort on timeout or a safety trip.
 
 ---
 
@@ -261,7 +292,7 @@ What to expect during an active call under load:
 
 ## 8. Rollback
 
-To remove all VoIP QoS / VLAN additions cleanly and return to `99-hg323dac` defaults:
+Remove only the voice settings you added. Restore any previous split DNS, routes and upgrade file list from your backup. Keep the explicit WAN MAC in place.
 
 ```sh
 # 1. Remove nftables include and delete live table
@@ -280,6 +311,7 @@ uci -q delete firewall.lan_voip
 uci -q delete firewall.voip
 uci commit firewall
 uci -q delete network.voip
+uci -q delete network.voip_vlan
 uci commit network
 
 # 4. Reload services

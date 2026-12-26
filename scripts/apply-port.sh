@@ -111,7 +111,9 @@ if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
         "${OW_DIR}/luci-app-onu-src/root" "${OW_DIR}/luci-app-onu-src/htdocs" \
         "${OW_DIR}/package/luci-app-onu/"
   # Avoid OpenWrt metadata.pm $srcpackage{"openwrt"} collision between multiple */openwrt/Makefile packages.
+  test -s "${OW_DIR}/package/luci-app-onu/openwrt/Makefile" || { echo "ERROR: missing luci-app-onu/openwrt/Makefile" >&2; exit 1; }
   sed 's|$(CURDIR)/../|$(CURDIR)/|g' "${OW_DIR}/package/luci-app-onu/openwrt/Makefile" > "${OW_DIR}/package/luci-app-onu/Makefile"
+  test -s "${OW_DIR}/package/luci-app-onu/Makefile" || { echo "ERROR: empty flattened luci-app-onu/Makefile" >&2; exit 1; }
   rm -rf "${OW_DIR}/package/luci-app-onu/openwrt"
 fi
 
@@ -122,7 +124,9 @@ if grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
   cp -a "${OW_DIR}/luci-app-temp-src/openwrt" "${OW_DIR}/luci-app-temp-src/src" \
         "${OW_DIR}/luci-app-temp-src/root" "${OW_DIR}/luci-app-temp-src/htdocs" \
         "${OW_DIR}/package/luci-app-temp/"
+  test -s "${OW_DIR}/package/luci-app-temp/openwrt/Makefile" || { echo "ERROR: missing luci-app-temp/openwrt/Makefile" >&2; exit 1; }
   sed 's|$(CURDIR)/../|$(CURDIR)/|g' "${OW_DIR}/package/luci-app-temp/openwrt/Makefile" > "${OW_DIR}/package/luci-app-temp/Makefile"
+  test -s "${OW_DIR}/package/luci-app-temp/Makefile" || { echo "ERROR: empty flattened luci-app-temp/Makefile" >&2; exit 1; }
   rm -rf "${OW_DIR}/package/luci-app-temp/openwrt"
 fi
 
@@ -139,9 +143,9 @@ printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> "${OW_DIR}/.config"
 make -C "${OW_DIR}" defconfig
 
 # Enforce safety & hygiene invariants
-for req_pkg in luci-app-onu luci-app-temp; do
-  if grep -q "^CONFIG_PACKAGE_${req_pkg}=y" "${CFG_SRC}"; then
-    grep -q "^CONFIG_PACKAGE_${req_pkg}=y" "${OW_DIR}/.config" || {
+for req_pkg in luci-app-onu onud luci-app-temp tempd ucode-mod-socket oamd pon-track kmod-rtl8192fe kmod-rtl8812fe; do
+  if grep -qE "^CONFIG_PACKAGE_${req_pkg}=[ym]" "${CFG_SRC}"; then
+    grep -qE "^CONFIG_PACKAGE_${req_pkg}=[ym]" "${OW_DIR}/.config" || {
       echo "ERROR: requested package ${req_pkg} dropped during defconfig!" >&2
       exit 1
     }
@@ -151,8 +155,8 @@ grep -q '^CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y' "${OW_DIR
   echo "ERROR: target device netlink_hg323dac-v41 not selected after defconfig!" >&2
   exit 1
 }
-for banned in libopenssl firewall siproxd baresip baresip-mod-rtkfxs; do
-  if grep -q "^CONFIG_PACKAGE_${banned}=y" "${OW_DIR}/.config"; then
+for banned in libopenssl python3 python3-light firewall siproxd baresip baresip-mod-rtkfxs; do
+  if grep -qE "^CONFIG_PACKAGE_${banned}=[ym]" "${CFG_SRC}" || grep -qE "^CONFIG_PACKAGE_${banned}=[ym]" "${OW_DIR}/.config"; then
     echo "ERROR: banned package ${banned} unexpectedly enabled!" >&2
     exit 1
   fi

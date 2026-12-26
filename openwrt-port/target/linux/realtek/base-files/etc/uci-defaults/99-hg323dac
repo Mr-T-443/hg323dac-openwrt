@@ -117,6 +117,8 @@ if [ -x /usr/sbin/https-dns-proxy ]; then
 	fi
 	if uci -q get network.wan >/dev/null 2>&1; then
 		uci -q set network.wan.peerdns='0'
+		# Explicit ipv6=1 avoids OpenWrt autoipv6 wan_6 crash-loop (~3x/s reload spam).
+		uci -q set network.wan.ipv6='1'
 		uci -q commit network
 	fi
 	[ -x /etc/init.d/https-dns-proxy ] && /etc/init.d/https-dns-proxy enable
@@ -288,7 +290,8 @@ EOF_MOSQ
 	[ -x /etc/init.d/mosquitto ] && /etc/init.d/mosquitto disable 2>/dev/null || true
 fi
 
-# Create /etc/config/hg323dac with laser strictly OFF and epon_mac empty (oamd stays inert until set).
+# Create /etc/config/hg323dac with laser strictly OFF and MACs empty (oamd stays inert until set).
+# epon_mac, wan_mac, and voip_mac MUST all be distinct when configured.
 if [ ! -f /etc/config/hg323dac ]; then
 	touch /etc/config/hg323dac
 	uci -q batch <<-EOF_HG
@@ -296,6 +299,7 @@ if [ ! -f /etc/config/hg323dac ]; then
 		set hg323dac.pon.mode='epon'
 		set hg323dac.pon.epon_mac=''
 		set hg323dac.pon.wan_mac=''
+		set hg323dac.pon.voip_mac=''
 		set hg323dac.pon.laser='0'
 		commit hg323dac
 	EOF_HG

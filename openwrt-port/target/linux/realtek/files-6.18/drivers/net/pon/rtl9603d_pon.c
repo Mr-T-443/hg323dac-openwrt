@@ -3299,6 +3299,44 @@ static void rtl9603d_oam_dump_entry(struct seq_file *s,
 	seq_printf(s, "  32: %32ph\n", d + 32);
 }
 
+static void rtl9603d_oam_dump_audit(struct seq_file *s, struct rtl9603d_pon *p)
+{
+	u32 opt = 0, qset = 0, w2 = 0, group;
+
+	if (p->switch_regmap &&
+	    !regmap_read(p->switch_regmap, 0x036188U, &opt) &&
+	    !regmap_read(p->switch_regmap, 0x036114U, &qset))
+		seq_printf(s, "audit: dis_rpt=%u qset_mac=%u qset_pbo=%u report_mode=%08x\n",
+			   !!(opt & BIT(18)), qset & 7U,
+			   readl(p->pbo + 0x01c4U) & 7U,
+			   readl(p->pbo + 0x09e4U));
+	if (p->switch_regmap &&
+	    !regmap_read(p->switch_regmap,
+			 RTL9603D_EPON_LLID_ENTRY(0) + 8U, &w2))
+		seq_printf(s, "audit: valid=%u timer=%u timeout=%u\n",
+			   !!(w2 & RTL9603D_EPON_LLID_W2_VALID),
+			   (u32)((w2 & RTL9603D_EPON_LLID_W2_RPT_TIMER) >> 16),
+			   !!(w2 & RTL9603D_EPON_LLID_W2_RPT_TIMEOUT));
+	else
+		seq_puts(s, "audit: llid_read_failed\n");
+	for (group = 0; group < 3; group++) {
+		void __iomem *m = p->pbo + RTL9603D_PBO_US_CNT_MASK(group);
+
+		seq_printf(s, "audit: mask%u=%08x %08x %08x %08x\n",
+			   group, readl(m), readl(m + 4),
+			   readl(m + 8), readl(m + 12));
+	}
+	seq_printf(s, "audit: g4_good=%u g4_bad=%u g4_tx=%u g4_rx=%u\n",
+		   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT + 16),
+		   readl(p->pbo + RTL9603D_PBO_US_RX_BAD_CNT + 16),
+		   readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT + 16),
+		   readl(p->pbo + RTL9603D_PBO_US_RX_SID_CNT + 16));
+	seq_printf(s, "audit: sid2qid64_75=%08x %08x %08x\n",
+		   readl(p->pbo + RTL9603D_PBO_US_SID2QID + 64),
+		   readl(p->pbo + RTL9603D_PBO_US_SID2QID + 68),
+		   readl(p->pbo + RTL9603D_PBO_US_SID2QID + 72));
+}
+
 static void rtl9603d_oam_dump_cf_dbg(struct seq_file *s, struct rtl9603d_pon *p)
 {
 	u32 cf_cfg = 0, cf_en = 0, sidmap = 0;
@@ -3397,6 +3435,8 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 	if (p->pbo_ready && p->pbo) {
 		u32 us_pool = readl(p->pbo + RTL9603D_PBO_US_POOL_USED);
 		u32 ds_pool = readl(p->pbo + RTL9603D_PBO_DS_POOL_USED);
+
+		rtl9603d_oam_dump_audit(s, p);
 
 		seq_printf(s, "pbo: us_ctl=0x%08x ds_ctl=0x%08x sidvalid0=0x%08x sch_ctl=0x%08x tcont_en=0x%08x\n",
 			   readl(p->pbo + RTL9603D_PBO_US_CTRL),

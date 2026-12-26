@@ -1650,6 +1650,28 @@ static int gn25l95_check_t2_rb(struct gn25l95 *gn, const u8 *buf,
 	return ret;
 }
 
+static void gn25l95_check_rx_coeff(struct gn25l95 *gn, const u8 *buf)
+{
+	u8 page = 0, value = 0;
+	unsigned int reg;
+	bool same = true, all_zero = true, all_ones = true;
+	int rc = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &page);
+
+	if (!rc && page != 2)
+		rc = -EIO;
+	for (reg = 0xe2; !rc && reg <= 0xe7; reg++) {
+		rc = gn25l95_read(gn, GN25L95_A2 + reg, &value);
+		if (rc)
+			break;
+		same &= value == buf[GN25L95_BIN_TBL2 + reg - 0x80];
+		all_zero &= value == 0;
+		all_ones &= value == 0xff;
+	}
+	dev_info(&gn->client->dev, "RX coefficient check: %s\n",
+		 rc || all_zero || all_ones ? "inconclusive" :
+		 same ? "match" : "mismatch");
+}
+
 static int gn25l95_apply_init_bin(struct gn25l95 *gn, const u8 *buf,
 				  struct gn25l95_t2_rb *rb, bool *non_default)
 {
@@ -1670,6 +1692,8 @@ static int gn25l95_apply_init_bin(struct gn25l95 *gn, const u8 *buf,
 		err = gn25l95_read_t2_rb(gn, rb);
 	if (!err)
 		err = gn25l95_check_t2_rb(gn, buf, rb);
+	if (!err)
+		gn25l95_check_rx_coeff(gn, buf);
 	return err;
 }
 

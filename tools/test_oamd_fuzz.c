@@ -779,6 +779,81 @@ static void run_status_cfg_fuzz(uint32_t iters)
 	}
 }
 
+static void build_info_frame(uint8_t *f, uint32_t *len, uint16_t flags)
+{
+	struct oam_info peer;
+
+	memset(&peer, 0, sizeof(peer));
+	peer.version = 1u;
+	peer.pdu_size = OAM_MAX_PDU_SIZE;
+	peer.config = OAM_CFG_ACTIVE | OAM_CFG_VARS | OAM_CFG_LOOPBACK;
+	peer.oui[0] = 0x00u;
+	peer.oui[1] = 0x11u;
+	peer.oui[2] = 0x22u;
+	write_oam_hdr(f, flags, OAM_CODE_INFO);
+	oam_put_info(f + OAM_HDR_LEN, OAM_TLV_LOCAL, &peer);
+	f[OAM_HDR_LEN + OAM_INFO_TLV_LEN] = OAM_TLV_END;
+	*len = oam_pad(f, OAM_HDR_LEN + OAM_INFO_TLV_LEN + 1u, OAM_MIN_FRAME);
+}
+
+/* Regression: OLT flips flags 0x0050 -> 0x0008 while keeping RX alive.
+ * Verify bounded recovery drops LLID after OAM_DISC_STALL_MS and re-syncs
+ * cleanly across 32-bit timestamp wraparound. */
+static void run_flag_stall_recovery_check(void)
+{
+	static const uint8_t mac[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x07 };
+	struct fsm_ctx x;
+	uint8_t f[OAM_MIN_FRAME];
+	uint32_t flen = 0, t = 0xffffffffu - 2000u;
+	uint32_t downs_before, regs_before, k;
+
+	fsm_setup(&x, mac);
+	x.env.fail_mask = 0;
+	oam_link_los(&x.l, 0, t);
+	build_info_frame(f, &flen, OAM_F_LOCAL_STABLE | OAM_F_REMOTE_STABLE);
+	oam_link_rx(&x.l, f, flen, t);
+	oam_link_tick(&x.l, t);
+	assert(oam_disc_done(&x.l.disc) && x.l.up == 1u);
+
+	/* Flip 0x0050 -> 0x0008 (OAM_F_LOCAL_EVAL) with continuous 1s RX. */
+	build_info_frame(f, &flen, OAM_F_LOCAL_EVAL);
+	downs_before = x.env.hw_down_calls;
+	regs_before = x.env.reg_calls;
+	oam_link_rx(&x.l, f, flen, t + 100u);
+	oam_link_tick(&x.l, t + 100u);
+	assert(!oam_disc_done(&x.l.disc) && x.l.up == 0u);
+	assert(x.env.hw_down_calls == downs_before + 1u);
+	assert(x.l.disc.state == OAM_DISC_SEND_LOCAL_REMOTE_OK);
+	assert(x.l.cnt.disc_stalls == 0u);
+
+	for (k = 1u; k <= 9u; k++) {
+		uint32_t now = t + 100u + k * 1000u;
+
+		oam_link_rx(&x.l, f, flen, now);
+		oam_link_tick(&x.l, now);
+		assert(x.l.cnt.disc_stalls == 0u);
+		assert(x.env.reg_calls == regs_before);
+	}
+
+	/* At +10s stall threshold, bounded restart must drop LLID and reset. */
+	oam_link_rx(&x.l, f, flen, t + 100u + OAM_DISC_STALL_MS);
+	oam_link_tick(&x.l, t + 100u + OAM_DISC_STALL_MS);
+	assert(x.l.cnt.disc_stalls == 1u);
+	assert(x.l.disc.state == OAM_DISC_PASSIVE_WAIT);
+	assert(x.l.reg_fail_streak == 1u);
+
+	/* After OAM_REG_FIRST_MS, registration retries. */
+	oam_link_tick(&x.l, t + 100u + OAM_DISC_STALL_MS + OAM_REG_FIRST_MS);
+	assert(x.env.reg_calls == regs_before + 1u);
+
+	/* When OLT resumes 0x0050, link completes and clears fail streak. */
+	build_info_frame(f, &flen, OAM_F_LOCAL_STABLE | OAM_F_REMOTE_STABLE);
+	oam_link_rx(&x.l, f, flen, t + 100u + OAM_DISC_STALL_MS + OAM_REG_FIRST_MS + 50u);
+	oam_link_tick(&x.l, t + 100u + OAM_DISC_STALL_MS + OAM_REG_FIRST_MS + 50u);
+	assert(oam_disc_done(&x.l.disc) && x.l.up == 1u);
+	assert(x.l.reg_fail_streak == 0u);
+}
+
 static void run_deterministic_edge_checks(void)
 {
 	uint32_t pid = 0;
@@ -810,6 +885,7 @@ int main(int argc, char **argv)
 		scale = (v > 0ul && v <= 10ul) ? (uint32_t)v : 1u;
 	}
 	run_deterministic_edge_checks();
+	run_flag_stall_recovery_check();
 	run_pdu_fuzz(DEFAULT_PDU_ITERS * scale);
 	run_ctc_fuzz(DEFAULT_CTC_ITERS * scale);
 	run_fsm_fuzz(DEFAULT_FSM_ITERS * scale);

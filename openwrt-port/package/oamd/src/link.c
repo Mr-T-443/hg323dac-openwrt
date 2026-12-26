@@ -173,6 +173,7 @@ static void l_start_over(struct oam_link *l, uint32_t now_ms)
 	l->tried = 0;
 	l->up_retries = 0;
 	l->up_try_ms = now_ms;
+	l->disc_pending = 0;
 }
 
 void oam_link_restart(struct oam_link *l, uint32_t now_ms)
@@ -493,6 +494,34 @@ int oam_link_send_org(struct oam_link *l, const uint8_t *data, uint32_t len,
 	return l_send(l, OAM_CODE_ORG, len, now_ms);
 }
 
+/* Bounded recovery when peer keeps sending OAMPDUs with non-stable flags
+ * (e.g. OAM_F_LOCAL_EVAL = 0x0008): lost-link timer never expires because
+ * rx_ms keeps advancing, so restart registration after OAM_DISC_STALL_MS.
+ * Repeated stalls reuse l_bump_fail_streak() backoff. */
+static void l_disc_stall_tick(struct oam_link *l, uint32_t now_ms)
+{
+	enum oam_disc_state st = l->disc.state;
+	int pending = !l->los &&
+		(st == OAM_DISC_SEND_LOCAL_REMOTE ||
+		 st == OAM_DISC_SEND_LOCAL_REMOTE_OK);
+
+	if (!pending) {
+		l->disc_pending = 0;
+		return;
+	}
+	if (!l->disc_pending) {
+		l->disc_pending = 1;
+		l->disc_pending_ms = now_ms;
+		return;
+	}
+	if ((uint32_t)(now_ms - l->disc_pending_ms) < OAM_DISC_STALL_MS)
+		return;
+	l->disc_pending = 0;
+	l->cnt.disc_stalls++;
+	l_bump_fail_streak(l);
+	oam_link_restart(l, now_ms);
+}
+
 void oam_link_tick(struct oam_link *l, uint32_t now_ms)
 {
 	uint32_t lost = l->disc.lost_links;
@@ -508,6 +537,7 @@ void oam_link_tick(struct oam_link *l, uint32_t now_ms)
 		l_hw(l, l->hw->reg_drop(l->hw->ctx, l->idx));
 		l_start_over(l, now_ms);
 	}
+	l_disc_stall_tick(l, now_ms);
 
 	if (l->silent && now_ms - l->silent_ms >= OAM_REG_SILENT_MS)
 		l->silent = 0;

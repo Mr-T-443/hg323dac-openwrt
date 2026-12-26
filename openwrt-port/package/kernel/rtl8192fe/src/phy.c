@@ -314,7 +314,10 @@ static void rtl92fe_spur_csi_mask(struct rtl92fe_priv *priv, u8 ch, u8 bw)
 
 static bool rtl92fe_bar_ready(struct rtl92fe_priv *priv)
 {
-	return rtl_r32(priv, 0x05f8) != 0xffffffffu && !pci_channel_offline(priv->pdev);
+	u32 val = rtl_r32(priv, 0x05f8);
+
+	return val != 0xffffffffu && val != RTL92FE_PWR_GATED32 &&
+	       !pci_channel_offline(priv->pdev);
 }
 
 static void rtl92fe_restore_txpause(struct rtl92fe_priv *priv, u8 txpause)
@@ -333,14 +336,15 @@ static int rtl92fe_pause_and_drain_tx(struct rtl92fe_priv *priv, u8 ch,
 	u32 pend = 0;
 	int i;
 
-	if (txpause == 0xffu && rtl_r32(priv, 0x05f8) == 0xffffffffu)
+	if (!rtl92fe_bar_ready(priv))
 		return -EIO;
 	rtl_w8(priv, REG_TXPAUSE, txpause | 0x5fu);
 	for (i = 0; i < 100; i++) {
 		pend = rtl_r32(priv, 0x05f8);
 		if (!pend)
 			break;
-		if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
+		if (pend == 0xffffffffu || pend == RTL92FE_PWR_GATED32 ||
+		    pci_channel_offline(priv->pdev))
 			return -EIO;
 		udelay(20);
 	}

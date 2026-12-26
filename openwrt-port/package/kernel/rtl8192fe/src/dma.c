@@ -129,9 +129,12 @@ static void rtl92fe_refresh_himr0(struct rtl92fe_priv *priv)
 static void rtl92fe_c2h_txrpt_apply(struct rtl92fe_priv *priv, bool enable)
 {
 	unsigned long flags;
+	u32 txq_ctrl;
 
-	if (pci_channel_offline(priv->pdev) ||
-	    rtl_r32(priv, REG_FWHW_TXQ_CTRL) == 0xffffffffu)
+	if (pci_channel_offline(priv->pdev))
+		return;
+	txq_ctrl = rtl_r32(priv, REG_FWHW_TXQ_CTRL);
+	if (txq_ctrl == 0xffffffffu || txq_ctrl == RTL92FE_PWR_GATED32)
 		return;
 	spin_lock_irqsave(&priv->bcn_lock, flags);
 	rtl_rmw8(priv, REG_FWHW_TXQ_CTRL + 1, FWHW_TXQ_CTRL_TXQ_RPT_EN,
@@ -333,6 +336,20 @@ void rtl92fe_dma_free_tx_skbs(struct rtl92fe_priv *priv)
 	}
 }
 
+static void rtl92fe_rx_reset_frag_state(struct rtl92fe_rx_ring *rxq)
+{
+	if (rxq->frag_skb) {
+		dev_kfree_skb_any(rxq->frag_skb);
+		rxq->frag_skb = NULL;
+	}
+	rxq->frag_target_len = 0;
+	rxq->frag_phy_len = 0;
+	rxq->frag_rx_rate = 0;
+	rxq->frag_ch = 0;
+	rxq->frag_crc32 = false;
+	rxq->frag_c2h = false;
+}
+
 static void rtl92fe_dma_free_rx_ring(struct rtl92fe_priv *priv)
 {
 	struct device *dev = &priv->pdev->dev;
@@ -344,12 +361,10 @@ static void rtl92fe_dma_free_rx_ring(struct rtl92fe_priv *priv)
 					 RTL92FE_RX_BUF_SIZE, DMA_FROM_DEVICE);
 			dev_kfree_skb_any(priv->rxq.skb[i]);
 			priv->rxq.skb[i] = NULL;
+			priv->rxq.skb_dma[i] = 0;
 		}
 	}
-	if (priv->rxq.frag_skb) {
-		dev_kfree_skb_any(priv->rxq.frag_skb);
-		priv->rxq.frag_skb = NULL;
-	}
+	rtl92fe_rx_reset_frag_state(&priv->rxq);
 	if (priv->rxq.bd) {
 		dma_free_coherent(dev, RTL92FE_RX_RING_SIZE * sizeof(*priv->rxq.bd),
 				  priv->rxq.bd, priv->rxq.bd_dma);
@@ -477,6 +492,7 @@ static void rtl92fe_init_tx_ring(struct rtl92fe_priv *priv, int q)
 				 ring->skb[i]->len, DMA_TO_DEVICE);
 		ieee80211_free_txskb(priv->hw, ring->skb[i]);
 		ring->skb[i] = NULL;
+		ring->skb_dma[i] = 0;
 	}
 	memset(ring->bd, 0, RTL92FE_TX_RING_SIZE * sizeof(*ring->bd));
 	rtl_w32(priv, txq_desa_regs[q], (u32)ring->bd_dma);
@@ -498,10 +514,7 @@ static void rtl92fe_init_rx_ring(struct rtl92fe_priv *priv)
 {
 	int i;
 
-	if (priv->rxq.frag_skb) {
-		dev_kfree_skb_any(priv->rxq.frag_skb);
-		priv->rxq.frag_skb = NULL;
-	}
+	rtl92fe_rx_reset_frag_state(&priv->rxq);
 	for (i = 0; i < RTL92FE_RX_RING_SIZE; i++) {
 		/* 0xffff cannot be a completed 13-bit RXTAG. */
 		priv->rxq.bd[i].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
@@ -1001,13 +1014,13 @@ static void rtl92fe_tx_fill_sta(const struct ieee80211_tx_info *info,
 	if (!sta)
 		return;
 	rsta = (const struct rtl92fe_sta *)sta->drv_priv;
-	if (rsta->valid)
-		p->macid = rsta->macid;
+	if (READ_ONCE(rsta->valid))
+		p->macid = READ_ONCE(rsta->macid);
 	p->ampdu_density = sta->deflink.ht_cap.ampdu_density & 0x07u;
 	if ((info->flags & IEEE80211_TX_CTL_AMPDU) && !p->is_mcast &&
 	    (smp_load_acquire(&rsta->ampdu_tid_mask) & BIT(tid))) {
 		p->agg = true;
-		p->max_agg = clamp_t(u8, rsta->ampdu_max_agg[tid], 1, 31);
+		p->max_agg = clamp_t(u8, READ_ONCE(rsta->ampdu_max_agg[tid]), 1, 31);
 	}
 }
 
@@ -1552,7 +1565,7 @@ static void rtl92fe_deliver_rx_skb(struct rtl92fe_priv *priv, struct sk_buff *sk
 				   u8 rx_rate, u8 crc32, u8 phy_len,
 				   const u8 *phy_info, u8 rx_ch)
 {
-	if ((priv->rcr & BIT_APP_FCS) && skb->len > 4)
+	if ((READ_ONCE(priv->rcr) & BIT_APP_FCS) && skb->len > 4)
 		skb_trim(skb, skb->len - 4);
 	rtl92fe_fill_rx_status(priv, IEEE80211_SKB_RXCB(skb),
 			       rx_rate, crc32, phy_len, phy_info, rx_ch);
@@ -1920,11 +1933,7 @@ static void rtl92fe_rx_drop_bad_slot(struct rtl92fe_priv *priv,
 				     struct rtl92fe_rx_ring *rxq, u16 cur,
 				     const struct sk_buff *skb)
 {
-	if (rxq->frag_skb) {
-		dev_kfree_skb_any(rxq->frag_skb);
-		rxq->frag_skb = NULL;
-	}
-	rxq->frag_c2h = false;
+	rtl92fe_rx_reset_frag_state(rxq);
 	priv->rx_drop_cnt++;
 	if (skb && (unsigned long)skb->data >= PAGE_OFFSET)
 		dma_sync_single_for_device(&priv->pdev->dev, rxq->skb_dma[cur],
@@ -1977,10 +1986,9 @@ static void rtl92fe_rx_flush_doorbell(struct rtl92fe_priv *priv,
 static void rtl92fe_rx_prefetch_next(const struct rtl92fe_rx_ring *rxq,
 				     u16 next, u16 hw_idx)
 {
-	if (next != hw_idx && rxq->skb[next]) {
+	/* Never prefetch rxq->skb[next]->data before dma_sync_single_for_cpu(). */
+	if (next != hw_idx && rxq->skb[next])
 		prefetch(&rxq->bd[next]);
-		prefetch(rxq->skb[next]->data);
-	}
 }
 
 static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
@@ -2003,8 +2011,9 @@ static int rtl92fe_rx_process(struct rtl92fe_priv *priv, int budget,
 			break;
 		rtl92fe_rx_prefetch_next(rxq, next, hw_idx);
 		rtl92fe_rx_handle_slot(priv, rxq, cur, dw0, discard);
+		/* Reset tag to invalid so HW-owned slots never retain stale valid 13-bit tags. */
 		rxq->bd[cur].dword0 = cpu_to_le32((RTL92FE_RX_BUF_SIZE & 0x3fffu) |
-						  (dw0 & 0xffff0000u));
+						  (RTL92FE_RXTAG_INVALID << 16));
 		rxq->host_idx = next;
 		done++;
 		pending++;
@@ -2042,12 +2051,13 @@ int rtl92fe_tx_flush_rings(struct rtl92fe_priv *priv)
 
 	for (t = 0; t < 200; t++) {
 		pend = rtl_r32(priv, 0x05f8);
+		if (pend == 0xffffffffu || pend == RTL92FE_PWR_GATED32 ||
+		    pci_channel_offline(priv->pdev))
+			return -EIO;
 
 		for (q = 0; q < RTL92FE_NUM_TXQ; q++)
 			rtl92fe_tx_reclaim_ring(priv, q);
 
-		if (pend == 0xffffffffu || pci_channel_offline(priv->pdev))
-			return -EIO;
 		if (!READ_ONCE(priv->running))
 			return -ENODEV;
 		if (pend == 0)
@@ -2089,7 +2099,7 @@ void rtl92fe_check_tx_stalls(struct rtl92fe_priv *priv)
 	for (q = 0; q < RTL92FE_NUM_TXQ; q++) {
 		struct rtl92fe_tx_ring *ring = &priv->txq[q];
 		unsigned long flags;
-		u16 pending;
+		u16 pending, hw_snap, host_snap;
 		bool stalled;
 
 		spin_lock_irqsave(&ring->lock, flags);
@@ -2103,7 +2113,9 @@ void rtl92fe_check_tx_stalls(struct rtl92fe_priv *priv)
 
 		rtl92fe_tx_reclaim_ring(priv, q);
 		spin_lock_irqsave(&ring->lock, flags);
-		pending = (ring->host_idx - ring->hw_idx) & (RTL92FE_TX_RING_SIZE - 1u);
+		hw_snap = ring->hw_idx;
+		host_snap = ring->host_idx;
+		pending = (host_snap - hw_snap) & (RTL92FE_TX_RING_SIZE - 1u);
 		stalled = pending > 0 &&
 			  time_after(jiffies, ring->last_progress_jiffies + msecs_to_jiffies(2000));
 		spin_unlock_irqrestore(&ring->lock, flags);
@@ -2112,7 +2124,7 @@ void rtl92fe_check_tx_stalls(struct rtl92fe_priv *priv)
 			priv->tx_stall_cnt++;
 			dev_warn_ratelimited(&priv->pdev->dev,
 					     "TX q%d stall detected (pending=%u hw=%u host=%u)\n",
-					     q, pending, ring->hw_idx, ring->host_idx);
+					     q, pending, hw_snap, host_snap);
 			rtl92fe_request_rx_recovery(priv);
 			return;
 		}

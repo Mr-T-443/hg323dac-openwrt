@@ -7,10 +7,6 @@
 
 #include "rtl8192fe.h"
 
-/* Realtek power-gated/clock-gated bus sentinel (distinct from link-down 0xff..). */
-#define RTL92FE_PWR_GATED16		0xeaeau
-#define RTL92FE_PWR_GATED32		0xeaeaeaeau
-
 struct rtl92fe_fw_hdr {
 	__le16 signature;
 	u8 category;
@@ -97,6 +93,12 @@ int rtl92fe_power_off(struct rtl92fe_priv *priv)
 		pci_err(priv->pdev, "BAR inaccessible during power_off (func_en=0x%04x)\n",
 			func_en);
 		return -EIO;
+	}
+	if (func_en == RTL92FE_PWR_GATED16 && pcie_ctrl == RTL92FE_PWR_GATED32) {
+		pci_info(priv->pdev,
+			 "MAC already power-gated during power_off (func_en=0x%04x), skipping\n",
+			 func_en);
+		return 0;
 	}
 
 	/* Mirror OEM StopHW88XX + 8192F enter_lps_flow + card_disable_flow. */

@@ -527,6 +527,58 @@ static TEST_NOINLINE void fuzz_rx_and_meta(void)
 	printf("Fuzz completions: %u accepted, %u rejected\n", accepted, FUZZ_ITERS - accepted);
 }
 
+static TEST_NOINLINE void test_warm_restart_and_rdu_batch(void)
+{
+	struct rtl8812fe_rxbd ring[RTL8812FE_RX_RING_SIZE];
+	struct rtl8812fe_rx_completion rx = { 0 };
+	u8 frame[DESC_SIZE + 16U];
+	u16 raw_cases[] = { 0U, 1U, 255U, 256U, 0x0fffU, 0xffffU };
+
+	memset(frame, 0, sizeof(frame));
+	rtl8812fe_put32(frame, 16U);
+	for (u32 i = 0U; i < RTL8812FE_RX_RING_SIZE; i++) {
+		/* Seed stale FS|LS, length, and tag before warm restart re-init. */
+		rtl8812fe_put32(ring[i].buffer.control, 0x1234c040U);
+		rtl8812fe_put32(ring[i].buffer.address, 0xdead0000U);
+		CHECK(rtl8812fe_rxbd_init(&ring[i], 0x81000000U + i * 3072U, 3072U));
+		CHECK(rtl8812fe_get32(ring[i].buffer.control) == 3072U);
+		CHECK(rtl8812fe_rx_tag(&ring[i]) == 0U);
+		CHECK(!rtl8812fe_rx_parse((const u8 *)&ring[i], sizeof(ring[i]),
+					  frame, sizeof(frame), &rx));
+	}
+	for (size_t i = 0U; i < sizeof(raw_cases) / sizeof(raw_cases[0]); i++) {
+		u16 hw = raw_cases[i] & 0xfffU;
+		u16 aligned = hw < RTL8812FE_RX_RING_SIZE ? hw : 0U;
+
+		CHECK(aligned < RTL8812FE_RX_RING_SIZE);
+		CHECK(rtl8812fe_rx_pending(aligned, aligned, RTL8812FE_RX_RING_SIZE) == 0);
+	}
+	/* Full 255-pending RDU drain in NAPI budget=64 / replenish batch=8 chunks. */
+	for (u16 start = 0U; start < RTL8812FE_RX_RING_SIZE; start++) {
+		u16 host = start;
+		u16 hw = (u16)((start + RTL8812FE_RX_RING_SIZE - 1U) &
+			       (RTL8812FE_RX_RING_SIZE - 1U));
+		u32 flushes = 0U;
+		int pending = rtl8812fe_rx_pending(host, hw, RTL8812FE_RX_RING_SIZE);
+		u16 batch = 0U;
+
+		CHECK(pending == 255);
+		while (host != hw) {
+			int next = rtl8812fe_rx_next(host, RTL8812FE_RX_RING_SIZE);
+
+			CHECK(next >= 0);
+			host = (u16)next;
+			batch++;
+			if (batch == 8U || host == hw) {
+				flushes++;
+				batch = 0U;
+			}
+		}
+		CHECK(flushes == 32U);
+		CHECK(rtl8812fe_rx_pending(host, hw, RTL8812FE_RX_RING_SIZE) == 0);
+	}
+}
+
 int main(void)
 {
 	test_lengths();
@@ -538,6 +590,7 @@ int main(void)
 	test_meta_physts_disabled();
 	test_meta_physts_corrupt_pages();
 	test_meta_bounds_and_truncation();
+	test_warm_restart_and_rdu_batch();
 	fuzz_rx_and_meta();
 	printf("rtl8812fe RX passed (%u fuzz iterations)\n", FUZZ_ITERS);
 	return 0;

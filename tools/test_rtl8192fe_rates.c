@@ -80,6 +80,13 @@
 #define RX_DW2_C2HPKT			(1U << 28)
 #define RTL92FE_C2H_MAX_LEN		256U
 #define RTL92FE_MAX_MACIDS		32U
+#define RTL92FE_RX_RING_SIZE		256U
+#define RTL92FE_RX_BUF_SIZE		3072U
+#define RTL92FE_RXTAG_MASK		0x1fffU
+#define RTL92FE_RXTAG_INVALID		0xffffU
+#define RTL92FE_TX_RING_SIZE		64U
+#define RTL92FE_PWR_GATED16		0xeaeaU
+#define RTL92FE_PWR_GATED32		0xeaeaeaeaU
 #define C2H_88XX_TX_REPORT		0x03U
 #define C2H_88XX_TX_RATE		0x04U
 #define C2H_88XX_TX_RETRY		0x0dU
@@ -1215,6 +1222,127 @@ static TEST_NOINLINE void test_c2h_txrpt_bounds(void)
 	CHECK(st.ccx_fail_cnt == 1U && st.ccx_last_macid == 31U && st.ccx_last_state == 3U);
 }
 
+struct rx_frag_model {
+	uint16_t target_len;
+	uint8_t phy_len;
+	uint8_t rx_rate;
+	uint8_t ch;
+	bool crc32;
+	bool c2h;
+};
+
+static void rx_frag_reset_model(struct rx_frag_model *f)
+{
+	f->target_len = 0U;
+	f->phy_len = 0U;
+	f->rx_rate = 0U;
+	f->ch = 0U;
+	f->crc32 = false;
+	f->c2h = false;
+}
+
+static TEST_NOINLINE void test_rxtag_recycle_and_frag_reset(void)
+{
+	uint32_t bd_stale[RTL92FE_RX_RING_SIZE];
+	uint32_t bd_fixed[RTL92FE_RX_RING_SIZE];
+	struct rx_frag_model frag = {
+		.target_len = 2400U, .phy_len = 16U, .rx_rate = HW_RATE_MCS7,
+		.ch = 6U, .crc32 = true, .c2h = true
+	};
+	uint16_t rx_tag = 0U;
+
+	for (uint32_t i = 0U; i < RTL92FE_RX_RING_SIZE; i++) {
+		bd_stale[i] = RTL92FE_RX_BUF_SIZE | (RTL92FE_RXTAG_INVALID << 16U);
+		bd_fixed[i] = RTL92FE_RX_BUF_SIZE | (RTL92FE_RXTAG_INVALID << 16U);
+	}
+	for (uint32_t frame = 0U; frame < 16384U; frame++) {
+		uint32_t slot = frame % RTL92FE_RX_RING_SIZE;
+
+		/* Recycled stale slot retains a valid 13-bit tag (rx_tag - 256). */
+		if (frame >= RTL92FE_RX_RING_SIZE) {
+			uint16_t prev_tag = (uint16_t)((rx_tag + RTL92FE_RXTAG_MASK + 1U -
+							RTL92FE_RX_RING_SIZE) &
+						       RTL92FE_RXTAG_MASK);
+
+			CHECK((bd_stale[slot] >> 16U) == prev_tag);
+			CHECK((bd_stale[slot] >> 16U) <= RTL92FE_RXTAG_MASK);
+		}
+		CHECK((bd_fixed[slot] >> 16U) == RTL92FE_RXTAG_INVALID);
+		CHECK((bd_fixed[slot] >> 16U) != rx_tag);
+		bd_stale[slot] = RTL92FE_RX_BUF_SIZE | ((uint32_t)rx_tag << 16U);
+		bd_fixed[slot] = RTL92FE_RX_BUF_SIZE | (RTL92FE_RXTAG_INVALID << 16U);
+		rx_tag = (uint16_t)((rx_tag + 1U) & RTL92FE_RXTAG_MASK);
+	}
+	CHECK(rx_tag == 0U);
+	for (uint32_t i = 0U; i < RTL92FE_RX_RING_SIZE; i++)
+		CHECK((bd_fixed[i] >> 16U) == RTL92FE_RXTAG_INVALID);
+
+	rx_frag_reset_model(&frag);
+	CHECK(!frag.target_len && !frag.phy_len && !frag.rx_rate &&
+	      !frag.ch && !frag.crc32 && !frag.c2h);
+}
+
+static bool pwr_gated_power_off_skip(uint16_t func_en, uint32_t pcie_ctrl)
+{
+	return func_en == RTL92FE_PWR_GATED16 && pcie_ctrl == RTL92FE_PWR_GATED32;
+}
+
+static bool pwr_bar_ready(uint32_t reg_05f8, bool offline)
+{
+	return !offline && reg_05f8 != 0xffffffffU && reg_05f8 != RTL92FE_PWR_GATED32;
+}
+
+static bool pwr_arm_ok(uint16_t func_en, uint32_t himr_rb, bool offline)
+{
+	if (offline || func_en == 0xffffU || func_en == RTL92FE_PWR_GATED16)
+		return false;
+	return himr_rb != 0xffffffffU && himr_rb != RTL92FE_PWR_GATED32;
+}
+
+static uint16_t txq_free_slots_92f(uint16_t host, uint16_t hw)
+{
+	return (uint16_t)((hw + RTL92FE_TX_RING_SIZE - host - 1U) %
+			  RTL92FE_TX_RING_SIZE);
+}
+
+static TEST_NOINLINE void test_pwr_gated_and_tx_balance(void)
+{
+	bool stopped = false;
+
+	CHECK(pwr_gated_power_off_skip(RTL92FE_PWR_GATED16, RTL92FE_PWR_GATED32));
+	CHECK(!pwr_gated_power_off_skip(RTL92FE_PWR_GATED16, 0x00000000U));
+	CHECK(!pwr_bar_ready(0xffffffffU, false));
+	CHECK(!pwr_bar_ready(RTL92FE_PWR_GATED32, false));
+	CHECK(!pwr_bar_ready(0U, true));
+	CHECK(pwr_bar_ready(0U, false));
+	CHECK(!pwr_arm_ok(RTL92FE_PWR_GATED16, 0x00000001U, false));
+	CHECK(!pwr_arm_ok(0xffffU, 0x00000001U, false));
+	CHECK(!pwr_arm_ok(0x0c01U, RTL92FE_PWR_GATED32, false));
+	CHECK(!pwr_arm_ok(0x0c01U, 0xffffffffU, false));
+	CHECK(pwr_arm_ok(0x0c01U, 0x000000ffU, false));
+
+	CHECK(txq_free_slots_92f(0U, 0U) == RTL92FE_TX_RING_SIZE - 1U);
+	CHECK(txq_free_slots_92f(63U, 0U) == 0U);
+	CHECK(txq_free_slots_92f(0U, 1U) == 0U);
+	for (uint16_t fill = 0U; fill < RTL92FE_TX_RING_SIZE; fill++) {
+		uint16_t host = (uint16_t)((50U + fill) % RTL92FE_TX_RING_SIZE);
+		uint16_t free_s = txq_free_slots_92f(host, 50U);
+
+		CHECK(free_s == (uint16_t)(RTL92FE_TX_RING_SIZE - 1U - fill));
+		if (free_s <= 2U)
+			stopped = true;
+	}
+	CHECK(stopped);
+	for (uint16_t adv = 1U; adv <= 16U; adv++) {
+		uint16_t hw = (uint16_t)((50U + adv) % RTL92FE_TX_RING_SIZE);
+		uint16_t free_s = txq_free_slots_92f(49U, hw);
+
+		if (free_s >= 8U)
+			stopped = false;
+	}
+	CHECK(!stopped);
+}
+
 int main(void)
 {
 	test_bitfield_invariants();
@@ -1227,7 +1355,10 @@ int main(void)
 	test_c2h_parsers_valid_and_errors();
 	test_c2h_txrpt_bounds();
 	test_c2h_bit_flips();
+	test_rxtag_recycle_and_frag_reset();
+	test_pwr_gated_and_tx_balance();
 	fuzz_tx_and_c2h();
-	printf("rtl8192fe TX rates + HT40 + C2H passed (%u fuzz iterations)\n", FUZZ_ITERS);
+	printf("rtl8192fe TX rates + HT40 + C2H + stability passed (%u fuzz iterations)\n",
+	       FUZZ_ITERS);
 	return 0;
 }

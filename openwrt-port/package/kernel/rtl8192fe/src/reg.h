@@ -6,6 +6,10 @@
 #include <linux/bits.h>
 #include <linux/types.h>
 
+/* Realtek power-gated/clock-gated bus sentinel (distinct from link-down 0xff..). */
+#define RTL92FE_PWR_GATED16		0xeaeau
+#define RTL92FE_PWR_GATED32		0xeaeaeaeau
+
 /* Core SYS / Power / Firmware */
 #define REG_SYS_ISO_CTRL		0x0000
 #define REG_SYS_FUNC_EN			0x0002

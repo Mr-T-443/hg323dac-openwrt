@@ -755,6 +755,142 @@ static TEST_NOINLINE void test_fuzz(void)
 	}
 }
 
+#define TX_RING_SZ	128U
+#define TX_STOP_THRESH	4U
+#define TX_WAKE_THRESH	16U
+
+struct tx_q_model {
+	bool started;
+	bool q_stopped;
+	u16 host_idx;
+	u16 hw_idx;
+	u32 tx_drop_full;
+	u32 tx_q_stop;
+};
+
+static u16 tx_free_128(u16 host, u16 hw)
+{
+	return (u16)((hw + TX_RING_SZ - host - 1U) & (TX_RING_SZ - 1U));
+}
+
+static bool tx_submit_model(struct tx_q_model *q)
+{
+	u16 next = (u16)((q->host_idx + 1U) & (TX_RING_SZ - 1U));
+
+	if (!q->started)
+		return false;
+	if (next == q->hw_idx) {
+		q->tx_drop_full++;
+		q->q_stopped = true;
+		q->tx_q_stop++;
+		return false;
+	}
+	q->host_idx = next;
+	if (tx_free_128(q->host_idx, q->hw_idx) < TX_STOP_THRESH) {
+		q->q_stopped = true;
+		q->tx_q_stop++;
+	}
+	return true;
+}
+
+static void tx_reclaim_model(struct tx_q_model *q, u16 count)
+{
+	q->hw_idx = (u16)((q->hw_idx + count) & (TX_RING_SZ - 1U));
+	if (count && tx_free_128(q->host_idx, q->hw_idx) >= TX_WAKE_THRESH)
+		q->q_stopped = false;
+}
+
+struct ampdu_sta_model {
+	bool valid;
+	u16 tid_mask;
+};
+
+static u32 hweight16_local(u16 v)
+{
+	u32 n = 0U;
+
+	while (v) {
+		n += v & 1U;
+		v >>= 1U;
+	}
+	return n;
+}
+
+static bool ampdu_start_ok(bool started, const struct ampdu_sta_model *sta, u16 tid)
+{
+	return started && sta && sta->valid && tid < 8U;
+}
+
+static bool ampdu_op_model(struct ampdu_sta_model *sta, u16 tid, u32 *active)
+{
+	if (!sta || !sta->valid || tid >= 8U)
+		return false;
+	if (!(sta->tid_mask & (u16)(1U << tid))) {
+		(*active)++;
+		sta->tid_mask |= (u16)(1U << tid);
+	}
+	return true;
+}
+
+static void ampdu_stop_model(struct ampdu_sta_model *sta, u16 tid, u32 *active)
+{
+	if (!sta || tid >= 8U)
+		return;
+	if (sta->tid_mask & (u16)(1U << tid)) {
+		sta->tid_mask &= (u16)~(1U << tid);
+		if (*active)
+			(*active)--;
+	}
+}
+
+static void ampdu_sta_remove_model(struct ampdu_sta_model *sta, u32 *active)
+{
+	u32 n = hweight16_local(sta->tid_mask);
+
+	*active = *active > n ? *active - n : 0U;
+	sta->tid_mask = 0U;
+	sta->valid = false;
+}
+
+static TEST_NOINLINE void test_tx_queue_balance_and_ampdu_state(void)
+{
+	struct tx_q_model q = { .started = false, .host_idx = 120U, .hw_idx = 120U };
+	struct ampdu_sta_model s1 = { .valid = true };
+	struct ampdu_sta_model s2 = { .valid = true };
+	u32 active = 0U;
+
+	/* !started drops cleanly without counting full-ring drops or queue stops. */
+	CHECK(!tx_submit_model(&q));
+	CHECK(q.tx_drop_full == 0U && q.tx_q_stop == 0U && !q.q_stopped);
+	CHECK(tx_free_128(127U, 0U) == 0U && tx_free_128(0U, 1U) == 0U);
+	q.started = true;
+	for (u32 i = 0U; i < TX_RING_SZ - 1U; i++)
+		CHECK(tx_submit_model(&q));
+	CHECK(q.q_stopped && q.tx_drop_full == 0U);
+	CHECK(!tx_submit_model(&q));
+	CHECK(q.tx_drop_full == 1U && q.tx_q_stop > 0U);
+	tx_reclaim_model(&q, 15U);
+	CHECK(q.q_stopped);
+	tx_reclaim_model(&q, 1U);
+	CHECK(!q.q_stopped);
+
+	/* AMPDU start/op/stop/sta_remove accounting stays exact. */
+	CHECK(!ampdu_start_ok(false, &s1, 0U));
+	CHECK(!ampdu_start_ok(true, &s1, 8U));
+	CHECK(ampdu_start_ok(true, &s1, 0U));
+	CHECK(ampdu_op_model(&s1, 0U, &active) && ampdu_op_model(&s1, 0U, &active));
+	CHECK(ampdu_op_model(&s1, 3U, &active) && ampdu_op_model(&s2, 0U, &active));
+	CHECK(!ampdu_op_model(&s2, 8U, &active) && active == 3U);
+	ampdu_stop_model(&s1, 0U, &active);
+	ampdu_stop_model(&s1, 0U, &active);
+	CHECK(active == 2U);
+	ampdu_sta_remove_model(&s1, &active);
+	CHECK(active == 1U && !s1.valid && s1.tid_mask == 0U);
+	CHECK(!ampdu_op_model(&s1, 1U, &active) && active == 1U);
+	ampdu_sta_remove_model(&s2, &active);
+	CHECK(active == 0U && !s2.valid);
+}
+
 int main(void)
 {
 	test_channels_20();
@@ -770,7 +906,9 @@ int main(void)
 	test_h2c_rssi_packets();
 	test_h2c_ra_helpers();
 	test_c2h_decode();
+	test_tx_queue_balance_and_ampdu_state();
 	test_fuzz();
-	printf("rtl8812fe_tx: all tests + H2C/C2H/RA/RSSI + %u fuzz iterations passed\n", FUZZ_ITERS);
+	printf("rtl8812fe_tx: all tests + H2C/C2H/RA/RSSI + balance/AMPDU + %u fuzz iterations passed\n",
+	       FUZZ_ITERS);
 	return EXIT_SUCCESS;
 }

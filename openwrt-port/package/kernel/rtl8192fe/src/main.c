@@ -176,12 +176,15 @@ static bool rtl92fe_dma_fenced(struct rtl92fe_priv *priv)
 static int rtl92fe_arm_runtime(struct rtl92fe_priv *priv)
 {
 	unsigned long flags;
+	u16 func_en;
+	u32 himr_rb;
 	int rc = -EIO;
 
 	lockdep_assert_held(&priv->conf_mutex);
 	spin_lock_irqsave(&priv->himr_lock, flags);
+	func_en = rtl_r16(priv, REG_SYS_FUNC_EN);
 	if (pci_channel_offline(priv->pdev) ||
-	    rtl_r16(priv, REG_SYS_FUNC_EN) == 0xffffu)
+	    func_en == 0xffffu || func_en == RTL92FE_PWR_GATED16)
 		goto out;
 
 	/* The registered handler must see completions latched during startup. */
@@ -189,7 +192,8 @@ static int rtl92fe_arm_runtime(struct rtl92fe_priv *priv)
 	priv->irq_masked = false;
 	WRITE_ONCE(priv->running, true);
 	rtl_w32(priv, REG_HIMR0, priv->himr0);
-	if (rtl_r32(priv, REG_HIMR0) == 0xffffffffu ||
+	himr_rb = rtl_r32(priv, REG_HIMR0);
+	if (himr_rb == 0xffffffffu || himr_rb == RTL92FE_PWR_GATED32 ||
 	    pci_channel_offline(priv->pdev)) {
 		WRITE_ONCE(priv->running, false);
 		priv->irq_masked = true;
@@ -802,7 +806,7 @@ static int rtl92fe_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	set_bit(bit, &priv->macid_map);
 	memset(rsta, 0, sizeof(*rsta));
 	rsta->macid = (u8)bit;
-	rsta->valid = true;
+	WRITE_ONCE(rsta->valid, true);
 	ether_addr_copy(rsta->addr, sta->addr);
 	rsta->ht_supported = sta->deflink.ht_cap.ht_supported;
 	rsta->bw40 = !!(sta->deflink.ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40);
@@ -822,13 +826,13 @@ static int rtl92fe_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif
 	struct rtl92fe_sta *rsta = (struct rtl92fe_sta *)sta->drv_priv;
 
 	mutex_lock(&priv->conf_mutex);
-	if (rsta->valid && rsta->macid > 0 && rsta->macid < RTL92FE_MAX_MACIDS) {
+	if (READ_ONCE(rsta->valid) && rsta->macid > 0 && rsta->macid < RTL92FE_MAX_MACIDS) {
 		if (priv->stas[rsta->macid] == rsta)
 			priv->stas[rsta->macid] = NULL;
 		clear_bit(rsta->macid, &priv->macid_map);
 	}
-	WRITE_ONCE(rsta->ampdu_tid_mask, 0);
-	rsta->valid = false;
+	smp_store_release(&rsta->ampdu_tid_mask, 0);
+	WRITE_ONCE(rsta->valid, false);
 	mutex_unlock(&priv->conf_mutex);
 	return 0;
 }

@@ -742,11 +742,9 @@ static int rtl9603d_pbo_sdk_reset(struct rtl9603d_pon *p, bool cold_init)
 	if (err)
 		return err;
 	rtl9603d_pbo_apply_sdk_mac_cfg(p);
-	if (cold_init) {
-		err = rtl9603d_pbo_post_cold_init(p);
-		if (err)
-			return err;
-	}
+	err = rtl9603d_pbo_post_cold_init(p);
+	if (err)
+		return err;
 	rtl9603d_pbo_gmii_enable(p, cold_init);
 	return 0;
 }
@@ -955,6 +953,10 @@ static void test_diag_sdk_and_runtime_pbo_init(void)
 	g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] = 0x90101070U;
 	g_pon.pbo_wedge.recoveries = 3;
 
+	g_pon.llid_flows = BIT(0);
+	g_hw.llid0_valid = true;
+	g_hw.regs[RTL9603D_PBO_US_SIDVALID / 4U] = 0;
+	g_hw.regs[(RTL9603D_PBO_US_SIDVALID + 8U) / 4U] = 0;
 	assert(rtl9603d_pbo_diag_sdk(&g_pon) == 0);
 	assert(g_pon.laser_on && !g_pon.tx_tripped);
 	assert(g_pon.pbo_wedge.recoveries == 0);
@@ -962,6 +964,16 @@ static void test_diag_sdk_and_runtime_pbo_init(void)
 	assert(g_hw.regs[RTL9603D_PBO_US_CTRL / 4U] & RTL9603D_PBO_CTL_US_FEC_ON);
 	assert(g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] == 0x90101070U);
 	assert(g_hw.regs[RTL9603D_PBO_US_FIFO_CFG / 4U] == 0x13U);
+	/* Runtime SDK reset must restore scheduler, CNT_MASK, SID+64, and active LLID0 flows. */
+	assert(g_hw.regs[RTL9603D_PBO_US_SCH_QMAP(0) / 4U] == 0xffU);
+	assert(g_hw.regs[RTL9603D_PBO_US_TCONT_EN / 4U] == BIT(0));
+	assert(g_hw.regs[RTL9603D_PBO_US_SIDVALID / 4U] == 0x1ffU);
+	assert(g_hw.regs[(RTL9603D_PBO_US_SIDVALID + 8U) / 4U] == 0x1ffU);
+	/* Group 0 (us_rx_good) tracks only SID 8; group 3 tracks disjoint SIDs 9..127. */
+	assert(g_hw.regs[RTL9603D_PBO_US_CNT_MASK(0) / 4U] == BIT(8));
+	assert(g_hw.regs[RTL9603D_PBO_US_CNT_MASK(3) / 4U] == 0xfffffe00U);
+	assert((g_hw.regs[RTL9603D_PBO_US_CNT_MASK(0) / 4U] &
+		g_hw.regs[RTL9603D_PBO_US_CNT_MASK(3) / 4U]) == 0U);
 
 	/* Runtime pbo_init preserves US_FEC_ON and restores active LLID0 flows. */
 	g_pon.llid_flows = BIT(0);
@@ -1209,6 +1221,12 @@ static void test_drain_errors_and_oam_mux(void)
 	assert(g_hw.regs[RTL9603D_PBO_US_SCH_QMAP(0) / 4U] == 0U);
 	assert(!(g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] & RTL9603D_PBO_IO_GMII_EN_MASK));
 	assert(rtl9603d_pbo_diag_sdk(&g_pon) == -ENODEV);
+	/* Runtime SDK reset drain timeout must fail closed without re-enabling GMII. */
+	g_pon.pbo_ready = true;
+	g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] = 0x90101070U;
+	assert(rtl9603d_pbo_diag_sdk(&g_pon) == -ETIMEDOUT);
+	assert(!g_pon.pbo_ready);
+	assert(!(g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] & RTL9603D_PBO_IO_GMII_EN_MASK));
 
 	/* Re-registration drain propagates both data and OAM queue timeouts. */
 	reset_mock();

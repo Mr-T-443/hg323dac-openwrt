@@ -37,10 +37,12 @@
 #define OAMD_POLL_TIMEOUT_MS	50U
 #define OAMD_LINE_POLL_MS	1000U
 #define OAMD_STATUS_MS		5000U
+#define OAMD_STATUS_MAX_AGE_S	20U
 #define OAMD_STALL_LOG_MS	300000U
 #define OAMD_ERR_LOG_MS		30000U
 #define OAMD_STATUS_PATH	"/var/run/oamd.status"
 #define OAMD_STATUS_TMP		"/var/run/oamd.status.tmp"
+#define OAMD_BOSA_OK_PATH	"/var/run/hg323dac-bosa.ok"
 #define OAMD_LINK_IDX		0U
 
 static struct oam_link g_link;
@@ -66,6 +68,8 @@ static uint32_t g_last_reg_log_ms;
 static uint32_t g_last_lost_links;
 static uint32_t g_last_lost_log_ms;
 static uint32_t g_last_rx_err_log_ms;
+static uint32_t g_last_status_err_ms;
+static int g_status_err_logged;
 static const char *g_last_reset_reason = "none";
 static volatile sig_atomic_t g_stop;
 static char g_status_buf[24576];
@@ -377,17 +381,68 @@ static int write_all(int fd, const char *buf, size_t n)
 	return 0;
 }
 
+static void fill_status_meta(struct status_in *in)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		uint64_t sec = (uint64_t)ts.tv_sec;
+		uint32_t sub_ms = (uint32_t)(ts.tv_nsec / 1000000L);
+
+		in->sample_mono_s = (uint32_t)sec;
+		in->sample_mono_ms = (uint32_t)(sec * 1000ULL + sub_ms);
+	} else {
+		in->sample_mono_s = g_now / 1000U;
+		in->sample_mono_ms = g_now;
+	}
+	in->writer_pid = (uint32_t)getpid();
+}
+
+static void warn_status_write_err(int err)
+{
+	if (g_status_err_logged && g_now - g_last_status_err_ms < OAMD_ERR_LOG_MS)
+		return;
+	g_status_err_logged = 1;
+	g_last_status_err_ms = g_now;
+	fprintf(stderr, "oamd: status write failed: %s\n", strerror(err));
+	fflush(stderr);
+}
+
+static int errno_or_eio(void)
+{
+	return errno ? errno : EIO;
+}
+
+static int status_write_atomic(unsigned n)
+{
+	int fd, err = 0;
+
+	fd = open(OAMD_STATUS_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return errno_or_eio();
+	if (write_all(fd, g_status_buf, n) != 0)
+		err = errno_or_eio();
+	if (close(fd) != 0 && !err)
+		err = errno_or_eio();
+	if (!err && rename(OAMD_STATUS_TMP, OAMD_STATUS_PATH) != 0)
+		err = errno_or_eio();
+	if (err)
+		unlink(OAMD_STATUS_TMP);
+	return err;
+}
+
 static void status_write(void)
 {
 	struct status_in in;
 	struct rtl9603d_epon_llid_arg e;
 	struct rtl9603d_epon_status st;
 	unsigned n;
-	int fd, ok;
+	int err;
 
 	memset(&in, 0, sizeof(in));
 	in.state = state_name();
 	in.mac = g_cfg.mac;
+	fill_status_meta(&in);
 	in.reg_events = g_reg_events;
 	in.reg_no_oam_streak = g_reg_no_oam_streak;
 	in.last_reset_reason = g_last_reset_reason;
@@ -413,44 +468,146 @@ static void status_write(void)
 	}
 
 	n = status_text(&in, g_status_buf, (unsigned)sizeof(g_status_buf));
-	fd = open(OAMD_STATUS_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-	if (fd < 0)
-		return;
-	ok = (write_all(fd, g_status_buf, n) == 0);
-	if (close(fd) != 0)
-		ok = 0;
-	if (!ok || rename(OAMD_STATUS_TMP, OAMD_STATUS_PATH) != 0)
-		unlink(OAMD_STATUS_TMP);
+	err = status_write_atomic(n);
+	if (err)
+		warn_status_write_err(err);
 }
 
-static int status_print(void)
+static int read_fd_bounded(int fd, char *buf, size_t max_len, size_t *out_len)
 {
-	char buf[512];
-	int fd = open(OAMD_STATUS_PATH, O_RDONLY | O_CLOEXEC);
-	int rc = 0;
-	ssize_t n;
+	size_t off = 0;
 
-	if (fd < 0) {
-		fprintf(stderr, "oamd is not running (no %s)\n", OAMD_STATUS_PATH);
-		return 1;
-	}
-	for (;;) {
-		n = read(fd, buf, sizeof(buf));
+	while (off + 1U < max_len) {
+		ssize_t n = read(fd, buf + off, max_len - 1U - off);
+
 		if (n == 0)
 			break;
 		if (n < 0) {
 			if (errno == EINTR)
 				continue;
-			rc = 1;
-			break;
+			return -errno;
 		}
-		if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) {
-			rc = 1;
-			break;
-		}
+		off += (size_t)n;
+	}
+	buf[off] = '\0';
+	*out_len = off;
+	return 0;
+}
+
+static int read_status_file(char *buf, size_t max_len, size_t *out_len)
+{
+	int fd = open(OAMD_STATUS_PATH, O_RDONLY | O_CLOEXEC);
+	int rc;
+
+	if (fd < 0)
+		return -errno;
+	rc = read_fd_bounded(fd, buf, max_len, out_len);
+	if (rc == 0 && *out_len + 1U == max_len) {
+		char extra;
+
+		if (read(fd, &extra, 1) != 0)
+			rc = -EFBIG;
 	}
 	close(fd);
 	return rc;
+}
+
+static int pid_is_zombie(uint32_t pid)
+{
+	char path[64], buf[256], *p;
+	FILE *fp;
+
+	snprintf(path, sizeof(path), "/proc/%u/stat", pid);
+	fp = fopen(path, "r");
+	if (!fp)
+		return 0;
+	if (!fgets(buf, sizeof(buf), fp)) {
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	p = strrchr(buf, ')');
+	return p && p[1] == ' ' && p[2] == 'Z';
+}
+
+static int writer_pid_alive(uint32_t pid)
+{
+	if (pid == 0U)
+		return 0;
+	if (kill((pid_t)pid, 0) != 0 && errno != EPERM)
+		return 0;
+	return !pid_is_zombie(pid);
+}
+
+static int status_print(void)
+{
+	struct timespec ts;
+	size_t n = 0;
+	uint32_t pid = 0;
+	int rc;
+
+	rc = read_status_file(g_status_buf, sizeof(g_status_buf), &n);
+	if (rc < 0) {
+		fprintf(stderr, "oamd is not running (no %s: %s)\n",
+			OAMD_STATUS_PATH, strerror(-rc));
+		return 1;
+	}
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+		fprintf(stderr, "oamd: CLOCK_MONOTONIC unavailable\n");
+		return 1;
+	}
+	rc = status_validate(g_status_buf, (uint32_t)ts.tv_sec,
+			     OAMD_STATUS_MAX_AGE_S, &pid);
+	if (rc != 0 || !writer_pid_alive(pid)) {
+		fprintf(stderr, "oamd status stale or writer dead (rc=%d pid=%u)\n",
+			rc, pid);
+		return 1;
+	}
+	return fwrite(g_status_buf, 1, n, stdout) == n ? 0 : 1;
+}
+
+static int bosa_cal_verified(void)
+{
+	char buf[32];
+	int fd = open(OAMD_BOSA_OK_PATH, O_RDONLY | O_CLOEXEC);
+	ssize_t n;
+
+	if (fd < 0)
+		return 0;
+	n = read(fd, buf, sizeof(buf) - 1U);
+	close(fd);
+	if (n < 2)
+		return 0;
+	buf[n] = '\0';
+	return buf[0] == 'o' && buf[1] == 'k' &&
+	       (buf[2] == '\0' || buf[2] == ' ' || buf[2] == '\n');
+}
+
+static void apply_laser_policy(void)
+{
+	int lrc;
+
+	if (g_cfg.laser && !bosa_cal_verified()) {
+		lrc = drv_laser_set(0);
+		g_cfg.laser = 0;
+		if (lrc < 0)
+			say_rc("optical laser BLOCKED (unverified BOSA cal); laser-off failed", lrc);
+		else
+			say("optical laser BLOCKED (unverified BOSA cal); kept OFF");
+		return;
+	}
+	if (g_cfg.laser) {
+		if (drv_laser_set(1) == 0)
+			say("optical laser ENABLED (hg323dac.pon.laser=1, BOSA cal verified)");
+		else
+			say("failed to enable optical laser");
+		return;
+	}
+	lrc = drv_laser_set(0);
+	if (lrc < 0)
+		say_rc("warning: failed to confirm optical laser OFF", lrc);
+	else
+		say("optical laser kept OFF (hg323dac.pon.laser!=1)");
 }
 
 static void line_poll(void)
@@ -643,20 +800,8 @@ int main(int argc, char **argv)
 	signal(SIGTERM, on_sig);
 	signal(SIGINT, on_sig);
 
-	/* Explicit UCI laser opt-in ONLY: never auto-enable if laser != '1'. */
-	if (g_cfg.laser) {
-		if (drv_laser_set(1) == 0)
-			say("optical laser ENABLED (hg323dac.pon.laser=1)");
-		else
-			say("failed to enable optical laser");
-	} else {
-		int lrc = drv_laser_set(0);
-
-		if (lrc < 0)
-			say_rc("warning: failed to confirm optical laser OFF", lrc);
-		else
-			say("optical laser kept OFF (hg323dac.pon.laser!=1)");
-	}
+	/* Explicit UCI laser opt-in + verified per-boot BOSA calibration ONLY. */
+	apply_laser_policy();
 
 	if (g_cfg.data_hold) {
 		int hrc = drv_oam(OAMD_LINK_IDX, RTL9603D_EPON_OAM_DATA_HOLD);

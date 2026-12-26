@@ -10,6 +10,7 @@ MAX_TEMP_MC=85000
 MAX_BIAS_MA=80
 MAX_BACKOFF_S=300
 MIN_BACKOFF_S=15
+OAM_STATUS_MAX_AGE_S=20
 
 log_msg() {
 	logger -t hg323dac-maint "$*"
@@ -125,7 +126,10 @@ cmd_pon_health() {
 				echo "oamd=stopped"
 			fi
 		else
-			printf '%s\n' "$oamd_out" | grep -E '^(state|auth|registered|oam_complete|deregistered|los|oam_lost|reg_events|reg_no_oam_streak|ctc_agrees_no_prov) ' || true
+			printf '%s\n' "$oamd_out" | grep -E '^(state|sample_mono_s|writer_pid|auth|registered|oam_complete|oam_up_retries|deregistered|los|oam_lost|reg_events|reg_no_oam_streak|ctc_agrees_no_prov) ' || true
+			if ! oam_snapshot_is_fresh "$oamd_out"; then
+				log_msg "pon-health: WARNING oamd snapshot stale or writer dead"
+			fi
 		fi
 	fi
 
@@ -145,51 +149,102 @@ acquire_lock() {
 	return 1
 }
 
+uptime_secs() {
+	[ -r /proc/uptime ] || return 1
+	read -r up_raw _ < /proc/uptime 2>/dev/null || return 1
+	up_int="${up_raw%%.*}"
+	case "$up_int" in
+	''|*[!0-9]*) return 1 ;;
+	esac
+	echo "$up_int"
+}
+
 check_backoff() {
-	now=$(date +%s 2>/dev/null || echo 0)
+	if ! now=$(uptime_secs); then
+		log_msg "reconnect: /proc/uptime unavailable; deferring reconnect"
+		return 1
+	fi
 	if [ ! -r "$BACKOFF_FILE" ]; then
-		next_wait=$MIN_BACKOFF_S
-		echo "0 $next_wait" > "$BACKOFF_FILE"
 		return 0
 	fi
-	read -r allow_at cur_wait < "$BACKOFF_FILE" 2>/dev/null || {
-		allow_at=0
-		cur_wait=$MIN_BACKOFF_S
-	}
-	case "${allow_at:-}" in
-	''|*[!0-9]*) allow_at=0 ;;
-	esac
-	case "${now:-}" in
-	''|*[!0-9]*) now=0 ;;
-	esac
-	if [ "$now" -lt "$allow_at" ] 2>/dev/null; then
-		rem=$((allow_at - now))
-		if [ "$rem" -le "$MAX_BACKOFF_S" ]; then
-			log_msg "reconnect: backing off (${rem}s remaining)"
-			return 1
-		fi
+	if ! read -r last_up cur_wait < "$BACKOFF_FILE" 2>/dev/null; then
 		rm -f "$BACKOFF_FILE"
+		log_msg "reconnect: discarding malformed backoff state"
+		return 0
 	fi
+	case "${last_up:-}" in
+	''|*[!0-9]*)
+		rm -f "$BACKOFF_FILE"
+		log_msg "reconnect: discarding malformed backoff timestamp"
+		return 0
+		;;
+	esac
+	case "${cur_wait:-}" in
+	''|*[!0-9]*)
+		rm -f "$BACKOFF_FILE"
+		log_msg "reconnect: discarding malformed backoff delay"
+		return 0
+		;;
+	esac
+	res=$(awk -v now="$now" -v last="$last_up" -v wait="$cur_wait" \
+		-v min_w="$MIN_BACKOFF_S" -v max_w="$MAX_BACKOFF_S" 'BEGIN {
+		n = now + 0; l = last + 0; w = wait + 0
+		mn = min_w + 0; mx = max_w + 0
+		if (w == 0) { print "discard"; exit }
+		if (w < mn || mx < w) { print "discard"; exit }
+		if (n < l) { print "discard"; exit }
+		elapsed = n - l
+		if (elapsed < w) {
+			print "wait " (w - elapsed)
+			exit
+		}
+		print "ok"
+	}')
+	case "$res" in
+	discard)
+		rm -f "$BACKOFF_FILE"
+		log_msg "reconnect: discarding invalid/future backoff state"
+		return 0
+		;;
+	wait\ *)
+		rem=${res#wait }
+		log_msg "reconnect: backing off (${rem}s remaining)"
+		return 1
+		;;
+	esac
 	return 0
 }
 
 update_backoff() {
-	now=$(date +%s 2>/dev/null || echo 0)
 	if [ "$1" = "reset" ]; then
 		rm -f "$BACKOFF_FILE"
 		return 0
 	fi
+	now=$(uptime_secs) || return 0
 	cur_wait=$MIN_BACKOFF_S
-	if [ -r "$BACKOFF_FILE" ]; then
-		read -r _ prev_wait < "$BACKOFF_FILE" 2>/dev/null || prev_wait=$MIN_BACKOFF_S
-		case "${prev_wait:-}" in
-		''|*[!0-9]*) prev_wait=$MIN_BACKOFF_S ;;
+	if [ -r "$BACKOFF_FILE" ] && read -r last_up prev_wait < "$BACKOFF_FILE" 2>/dev/null; then
+		case "${last_up:-}" in
+		''|*[!0-9]*) prev_wait="" ;;
 		esac
-		cur_wait=$((prev_wait * 2))
-		[ "$cur_wait" -gt "$MAX_BACKOFF_S" ] && cur_wait=$MAX_BACKOFF_S
+		case "${prev_wait:-}" in
+		''|*[!0-9]*) prev_wait="" ;;
+		esac
+		if [ -n "$prev_wait" ]; then
+			cur_wait=$(awk -v now="$now" -v last="$last_up" -v prev="$prev_wait" \
+				-v min_w="$MIN_BACKOFF_S" -v max_w="$MAX_BACKOFF_S" 'BEGIN {
+				n = now + 0; l = last + 0; p = prev + 0
+				mn = min_w + 0; mx = max_w + 0
+				if (n < l || p < mn || mx < p) {
+					print mn
+					exit
+				}
+				w = p * 2
+				if (mx < w) w = mx
+				print w
+			}')
+		fi
 	fi
-	allow_at=$((now + cur_wait))
-	echo "$allow_at $cur_wait" > "$BACKOFF_FILE"
+	echo "$now $cur_wait" > "$BACKOFF_FILE"
 }
 
 wan_is_up() {
@@ -201,9 +256,45 @@ wan_is_up() {
 	return 1
 }
 
+oam_snapshot_is_fresh() {
+	snap="$1"
+	now_s=$(uptime_secs) || return 1
+	parsed=$(printf '%s\n' "$snap" | awk -v now="$now_s" -v max_age="$OAM_STATUS_MAX_AGE_S" '
+		$1 == "sample_mono_s" && NF == 2 {
+			if (has_s || $2 !~ /^[0-9]+$/) bad = 1
+			has_s = 1; s = $2 + 0
+		}
+		$1 == "writer_pid" && NF == 2 {
+			if (has_p || $2 !~ /^[0-9]+$/) bad = 1
+			has_p = 1; p = $2 + 0
+		}
+		$1 == "sample_mono_ms" && NF == 2 {
+			if ($2 !~ /^[0-9]+$/) bad = 1
+		}
+		END {
+			if (bad || !has_s || !has_p || p <= 0) exit 1
+			n = now + 0; ma = max_age + 0
+			if (n < s) exit 1
+			if (ma < n - s) exit 1
+			print p
+		}') || return 1
+	[ -n "$parsed" ] || return 1
+	[ -d "/proc/$parsed" ] || return 1
+	if [ -r "/proc/$parsed/comm" ]; then
+		comm=$(cat "/proc/$parsed/comm" 2>/dev/null || true)
+		[ "$comm" = "oamd" ] || return 1
+	fi
+	if [ -r "/proc/$parsed/stat" ]; then
+		st=$(awk '{ sub(/^.*\) /, ""); split($0, f, " "); print f[1]; exit }' "/proc/$parsed/stat" 2>/dev/null || true)
+		[ "$st" != "Z" ] || return 1
+	fi
+	return 0
+}
+
 oam_status_is_healthy() {
 	[ -x /usr/sbin/oamd ] || return 1
 	oamd_out=$(/usr/sbin/oamd -s 2>/dev/null) || return 1
+	oam_snapshot_is_fresh "$oamd_out" || return 1
 	if printf '%s\n' "$oamd_out" | grep -q '^state OPERATIONAL$'; then
 		return 0
 	fi

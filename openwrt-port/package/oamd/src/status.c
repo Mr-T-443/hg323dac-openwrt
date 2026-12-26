@@ -59,6 +59,9 @@ unsigned status_text(const struct status_in *in, char *buf, unsigned max)
 		return 0;
 	buf[0] = 0;
 	st_kv(&x, "state", in->state);
+	st_ku(&x, "sample_mono_s", in->sample_mono_s);
+	st_ku(&x, "sample_mono_ms", in->sample_mono_ms);
+	st_ku(&x, "writer_pid", in->writer_pid);
 	st_hex(&x, "mac", in->mac, 6, ':');
 	if (in->line_known) {
 		st_ku(&x, "signal", in->signal);
@@ -72,6 +75,7 @@ unsigned status_text(const struct status_in *in, char *buf, unsigned max)
 		st_c(&x, '\n');
 	}
 	st_ku(&x, "oam_complete", (uint32_t)in->link->up);
+	st_ku(&x, "oam_up_retries", (uint32_t)in->link->up_retries);
 	if (in->link->disc.remote_valid)
 		st_hex(&x, "olt_oui", in->link->disc.remote.oui, 3, ':');
 	st_s(&x, "ctc_version ");
@@ -171,4 +175,96 @@ unsigned status_text(const struct status_in *in, char *buf, unsigned max)
 	st_ku(&x, "driver_errors", in->link->cnt.hw_errors + in->ctc->cnt.hw_errors);
 
 	return x.n;
+}
+
+static int parse_u32_exact(const char *s, uint32_t *out)
+{
+	uint64_t v = 0;
+
+	if (!s || *s < '0' || *s > '9')
+		return -1;
+	while (*s >= '0' && *s <= '9') {
+		v = v * 10u + (uint64_t)(*s - '0');
+		if (v > 0xffffffffu)
+			return -1;
+		s++;
+	}
+	if (*s != '\0')
+		return -1;
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static int line_match_u32(const char *line, const char *key,
+			  uint32_t *out, int *seen)
+{
+	uint32_t klen = 0;
+
+	while (key[klen] && line[klen] == key[klen])
+		klen++;
+	if (key[klen] != '\0' || line[klen] != ' ')
+		return 0;
+	if (*seen || parse_u32_exact(line + klen + 1u, out) != 0)
+		return -1;
+	*seen = 1;
+	return 1;
+}
+
+static int status_scan_line(const char *line, uint32_t *mono_s, int *have_s,
+			    uint32_t *pid, int *have_p)
+{
+	uint32_t ms = 0;
+	int have_ms = 0, rc;
+
+	rc = line_match_u32(line, "sample_mono_s", mono_s, have_s);
+	if (rc != 0)
+		return rc < 0 ? -1 : 0;
+	rc = line_match_u32(line, "writer_pid", pid, have_p);
+	if (rc != 0)
+		return rc < 0 ? -1 : 0;
+	rc = line_match_u32(line, "sample_mono_ms", &ms, &have_ms);
+	return rc < 0 ? -1 : 0;
+}
+
+static const char *copy_line(const char *p, char *line, uint32_t cap, int *over)
+{
+	uint32_t pos = 0;
+
+	*over = 0;
+	while (*p && *p != '\n') {
+		if (pos + 1u < cap)
+			line[pos++] = *p;
+		else
+			*over = 1;
+		p++;
+	}
+	line[pos] = '\0';
+	return *p == '\n' ? p + 1 : p;
+}
+
+static int status_scan_all(const char *text, uint32_t *mono_s, uint32_t *pid)
+{
+	char line[128];
+	int have_s = 0, have_p = 0, over = 0;
+
+	while (*text) {
+		text = copy_line(text, line, (uint32_t)sizeof(line), &over);
+		if (!over && status_scan_line(line, mono_s, &have_s, pid, &have_p) < 0)
+			return -1;
+	}
+	return (have_s && have_p && *pid > 0u) ? 0 : -1;
+}
+
+int status_validate(const char *text, uint32_t now_s, uint32_t max_age_s,
+		    uint32_t *out_pid)
+{
+	uint32_t mono_s = 0, pid = 0;
+
+	if (!text || status_scan_all(text, &mono_s, &pid) < 0)
+		return -1;
+	if ((uint32_t)(now_s - mono_s) > max_age_s)
+		return -2;
+	if (out_pid)
+		*out_pid = pid;
+	return 0;
 }

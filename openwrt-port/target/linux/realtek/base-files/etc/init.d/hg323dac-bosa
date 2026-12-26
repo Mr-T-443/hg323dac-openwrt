@@ -2,7 +2,7 @@
 # Load Semtech GN25L95 cold-boot calibration from locally staged
 # /etc/hg323dac/rtkbosa_k.bin (extracted offline from stock YAFFS2 mtd3:config).
 # No vendor calibration blob is stored in git or firmware images.
-# Optical laser TX remains strictly OFF unless explicitly opted in.
+# Optical laser TX remains strictly OFF unless explicitly opted in AND verified.
 
 # OpenWrt runs this script under BusyBox ash, which supports local.
 # shellcheck disable=SC3043
@@ -10,34 +10,164 @@
 # shellcheck disable=SC2034
 START=98
 
-start() {
-	local target size bin="/etc/hg323dac/rtkbosa_k.bin"
+BOSA_BIN="/etc/hg323dac/rtkbosa_k.bin"
+BOSA_READY_FILE="/var/run/hg323dac-bosa.ok"
+BOSA_DEBUG_ROOT="/sys/kernel/debug"
+BOSA_DEFAULT_TARGET="/sys/kernel/debug/i2c/i2c-0/0-0050/init_from_bin"
+BOSA_HWMON_ROOT="/sys/class/hwmon"
 
-	if [ ! -f "$bin" ] || [ ! -r "$bin" ]; then
-		logger -t hg323dac-bosa "No local $bin staged; GN25L95 stays read-only (laser OFF)"
+_clamp_wait() {
+	local val="$1" def="$2"
+	case "$val" in
+	''|*[!0-9]*) echo "$def" ;;
+	*)
+		if [ "$val" -gt 30 ]; then
+			echo 30
+		else
+			echo "$val"
+		fi
+		;;
+	esac
+}
+
+_find_init_target() {
+	local target="$BOSA_DEFAULT_TARGET"
+	if [ -w "$target" ]; then
+		echo "$target"
 		return 0
 	fi
-	size=$(wc -c < "$bin" 2>/dev/null | tr -d ' \t\r\n')
+	if [ -d "$BOSA_DEBUG_ROOT" ]; then
+		target=$(find "$BOSA_DEBUG_ROOT" -name init_from_bin 2>/dev/null | head -n1)
+		if [ -n "$target" ] && [ -w "$target" ]; then
+			echo "$target"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+_wait_init_target() {
+	local max_s="$1" waited=0 found
+	while [ "$waited" -le "$max_s" ]; do
+		if found=$(_find_init_target); then
+			echo "$found"
+			return 0
+		fi
+		[ "$waited" -eq "$max_s" ] && break
+		sleep 1
+		waited=$((waited + 1))
+	done
+	return 1
+}
+
+_find_gn25l95_hwmon() {
+	local h name
+	for h in "$BOSA_HWMON_ROOT"/hwmon*; do
+		[ -r "$h/name" ] || continue
+		IFS= read -r name < "$h/name" 2>/dev/null || continue
+		if [ "$name" = "gn25l95" ]; then
+			echo "$h"
+			return 0
+		fi
+	done
+	return 1
+}
+
+_verify_ddm_readback() {
+	local h temp_mc vcc_mv waited=0
+	while [ "$waited" -le 3 ]; do
+		if h=$(_find_gn25l95_hwmon); then
+			temp_mc=""
+			vcc_mv=""
+			[ -r "$h/temp1_input" ] && IFS= read -r temp_mc < "$h/temp1_input" 2>/dev/null || true
+			[ -r "$h/in0_input" ] && IFS= read -r vcc_mv < "$h/in0_input" 2>/dev/null || true
+			case "$temp_mc" in
+			''|-|*[!0-9-]*) temp_mc="" ;;
+			-*)
+				case "${temp_mc#-}" in
+				*[!0-9]*) temp_mc="" ;;
+				esac
+				;;
+			*-*) temp_mc="" ;;
+			esac
+			case "$vcc_mv" in
+			''|*[!0-9]*) vcc_mv="" ;;
+			esac
+			if [ -n "$temp_mc" ] && [ -n "$vcc_mv" ] &&
+			   [ "$temp_mc" -ge -40000 ] 2>/dev/null && [ "$temp_mc" -le 120000 ] 2>/dev/null &&
+			   [ "$vcc_mv" -ge 1 ] 2>/dev/null && [ "$vcc_mv" -le 6000 ] 2>/dev/null; then
+				echo "$temp_mc $vcc_mv"
+				return 0
+			fi
+		fi
+		[ "$waited" -eq 3 ] && break
+		sleep 1
+		waited=$((waited + 1))
+	done
+	return 1
+}
+
+_write_ready_marker() {
+	local temp_mc="$1" vcc_mv="$2" up_raw up_s=0 tmp="${BOSA_READY_FILE}.tmp"
+	if [ -r /proc/uptime ] && IFS=' ' read -r up_raw _ < /proc/uptime 2>/dev/null; then
+		case "${up_raw%%.*}" in
+		''|*[!0-9]*) up_s=0 ;;
+		*) up_s="${up_raw%%.*}" ;;
+		esac
+	fi
+	if printf 'ok mono_s=%s temp_mc=%s vcc_mv=%s\n' "$up_s" "$temp_mc" "$vcc_mv" > "$tmp" 2>/dev/null; then
+		chmod 0644 "$tmp" 2>/dev/null || true
+		mv -f "$tmp" "$BOSA_READY_FILE" 2>/dev/null || {
+			rm -f "$tmp" 2>/dev/null || true
+			return 1
+		}
+		return 0
+	fi
+	rm -f "$tmp" 2>/dev/null || true
+	return 1
+}
+
+start() {
+	local target size wait_s rb temp_mc vcc_mv
+
+	rm -f "$BOSA_READY_FILE" 2>/dev/null || true
+
+	if [ ! -f "$BOSA_BIN" ] || [ ! -r "$BOSA_BIN" ]; then
+		logger -t hg323dac-bosa -p daemon.warn "No local $BOSA_BIN staged; GN25L95 uncalibrated, laser stays OFF (opt-in blocked)"
+		return 0
+	fi
+	size=$(wc -c < "$BOSA_BIN" 2>/dev/null | tr -d ' \t\r\n')
 	case "$size" in
 	1024) ;;
 	*)
-		logger -t hg323dac-bosa "$bin size != 1024 bytes; refusing to load"
-		return 0
+		logger -t hg323dac-bosa -p daemon.err "$BOSA_BIN size != 1024 bytes; refusing to load (laser OFF)"
+		return 1
 		;;
 	esac
 
-	target="/sys/kernel/debug/i2c/i2c-0/0-0050/init_from_bin"
-	if [ ! -w "$target" ]; then
-		target=$(find /sys/kernel/debug -name init_from_bin 2>/dev/null | head -n1)
-	fi
-	if [ -z "$target" ] || [ ! -w "$target" ]; then
-		logger -t hg323dac-bosa "GN25L95 init_from_bin debugfs entry absent; leaving laser OFF"
-		return 0
+	wait_s=$(_clamp_wait "${BOSA_WAIT_S:-}" 10)
+	if ! target=$(_wait_init_target "$wait_s"); then
+		logger -t hg323dac-bosa -p daemon.err "GN25L95 init_from_bin debugfs entry absent after ${wait_s}s; calibration FAILED (laser OFF)"
+		return 1
 	fi
 
-	if cat "$bin" > "$target" 2>/dev/null; then
-		logger -t hg323dac-bosa "GN25L95 initialized from $bin (laser OFF)"
-	else
-		logger -t hg323dac-bosa "GN25L95 init_from_bin failed"
+	if ! cat "$BOSA_BIN" > "$target" 2>/dev/null; then
+		logger -t hg323dac-bosa -p daemon.err "GN25L95 init_from_bin write failed; calibration FAILED (laser OFF)"
+		return 1
 	fi
+
+	if ! rb=$(_verify_ddm_readback); then
+		logger -t hg323dac-bosa -p daemon.err "GN25L95 DDM readback verification failed (missing/zero voltage or invalid temp); laser OFF"
+		return 1
+	fi
+	temp_mc=${rb%% *}
+	vcc_mv=${rb#* }
+
+	if ! _write_ready_marker "$temp_mc" "$vcc_mv"; then
+		logger -t hg323dac-bosa -p daemon.err "GN25L95 failed to write $BOSA_READY_FILE; laser opt-in stays blocked"
+		return 1
+	fi
+
+	logger -t hg323dac-bosa "GN25L95 initialized and verified from $BOSA_BIN (laser OFF, temp_mc=$temp_mc, vcc_mv=$vcc_mv)"
+	return 0
 }

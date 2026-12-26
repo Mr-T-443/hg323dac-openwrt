@@ -359,10 +359,10 @@ int pon_nl_tod_set_doit(struct sk_buff *skb, struct genl_info *info)
  * @cb: the dump, whose args[0] and args[1] hold the id of the ONU and the
  *	index of the T-CONT to report next
  *
- * An ONU without a data path, or whose MAC has no tcont_get or fails it, is
- * left out from that T-CONT on.
+ * Resume at the same T-CONT when the buffer fills. Idle entries omit the
+ * Alloc-ID. A MAC read failure terminates the dump.
  *
- * Return: the length of @skb; 0 ends the dump.
+ * Return: the length of @skb, 0 at the end, or a negative error code.
  */
 int pon_nl_tcont_get_dumpit(struct sk_buff *skb, struct netlink_callback *cb)
 {
@@ -383,8 +383,10 @@ int pon_nl_tcont_get_dumpit(struct sk_buff *skb, struct netlink_callback *cb)
 				pon_device_put(pon);
 				return skb->len;
 			}
-			if (err)
-				break;
+			if (err) {
+				pon_device_put(pon);
+				return err;
+			}
 		}
 		id = pon->id + 1;
 		index = 0;

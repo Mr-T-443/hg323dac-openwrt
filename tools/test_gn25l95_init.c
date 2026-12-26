@@ -67,6 +67,7 @@ struct mock_chip {
 	bool force_b1_ff;
 	bool force_a9_zero;
 	bool force_b7_zero;
+	u8 fail_t2_read;
 	bool force_c7_post_clear;
 	bool t2_locked_reads_ff;
 	int fail_after_writes;
@@ -130,7 +131,7 @@ static bool mock_t2_unlocked(const struct mock_chip *c)
 
 	if (c->allow_zero_pw_only)
 		return memcmp(c->pw_latch, zero, 4) == 0;
-	if (c->cold_boot_blank && !c->saw_any_t2_data_write)
+	if (c->cold_boot_blank)
 		return memcmp(c->pw_latch, ff, 4) == 0 ||
 		       memcmp(c->pw_latch, zero, 4) == 0;
 	if (c->allow_ff_or_zero_pw)
@@ -201,6 +202,8 @@ static int gn25l95_read(const struct gn25l95 *gn, u16 reg, u8 *val)
 		return -EINVAL;
 	if (sub < 0x80)
 		return mock_read_a2_lo(c, sub, val);
+	if (c->page == 2 && sub == c->fail_t2_read)
+		return -EREMOTEIO;
 	if (c->page == 2 && (mock_read_t2_override(c, sub, val) ||
 			     mock_read_t2_rb_override(c, sub, val)))
 		return 0;
@@ -252,13 +255,23 @@ static void mock_track_write(struct mock_chip *c, u8 sub, u8 val)
 		mock_track_t2_write(c, sub, val);
 }
 
+static void mock_select_page(struct mock_chip *c, u8 page)
+{
+	const u8 *pw2 = &c->tables[2][GN25L95_TBL2_PW2 - 0x80];
+
+	/* The initial default unlock must last through the table load. */
+	if (page == 2 && !memcmp(pw2, c->req_pw2, sizeof(c->req_pw2)))
+		c->cold_boot_blank = false;
+	c->page = page;
+}
+
 static void mock_store_a2_byte(struct mock_chip *c, u8 sub, u8 val)
 {
 	if (sub < 0x80) {
 		if (sub >= GN25L95_A2_PASSWORD && sub < GN25L95_A2_PASSWORD + 4)
 			c->pw_latch[sub - GN25L95_A2_PASSWORD] = val;
 		else if (sub == GN25L95_A2_PAGE)
-			c->page = val;
+			mock_select_page(c, val);
 		else
 			c->a2_lo[sub] = val;
 		return;
@@ -578,10 +591,14 @@ static int gn25l95_check_t2_rb(struct gn25l95 *gn, const u8 *buf,
 		ret = -EIO;
 	}
 	if (gn25l95_pw_is_uniform(rb->a9, 0x00) &&
-	    !gn25l95_pw_is_uniform(exp_a9, 0x00))
+	    !gn25l95_pw_is_uniform(exp_a9, 0x00)) {
 		mock_record_warn(gn, "T2[0xa9..0xac] stayed 00 unexpectedly");
-	if (!rb->b7 && exp_b7)
+		ret = -EIO;
+	}
+	if (!rb->b7 && exp_b7) {
 		mock_record_warn(gn, "T2[0xb7] stayed 00 unexpectedly");
+		ret = -EIO;
+	}
 	return ret;
 }
 
@@ -814,6 +831,9 @@ static void test_coldboot_and_zero_pw_regressions(void)
 	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
 	assert(g_chip.saw_c7_verified_write);
 	assert(g_chip.saw_any_t2_data_write);
+	assert(!g_chip.cold_boot_blank);
+	assert(g_chip.warn_count == 0);
+	assert(memcmp(g_chip.pw_latch, pw2, 4) == 0);
 	assert(g_gn.has_pw2);
 	assert(memcmp(g_gn.pw2, pw2, 4) == 0);
 	assert(g_chip.log[4].reg == GN25L95_A2 + GN25L95_A2_PAGE);
@@ -861,6 +881,42 @@ static void test_coldboot_and_zero_pw_regressions(void)
 	assert(!g_gn.has_pw2);
 }
 
+static void test_calibration_readback(void)
+{
+	static const u8 pw2[4] = { 0x12, 0x34, 0x56, 0x78 };
+
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	build_synthetic_buf(g_buf, pw2);
+
+	init_chip(&g_chip);
+	g_chip.force_a9_zero = true;
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EIO);
+	assert(!g_gn.has_pw2);
+	assert(strstr(g_chip.last_warn, "0xa9..0xac") != NULL);
+
+	init_chip(&g_chip);
+	g_chip.force_b7_zero = true;
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EIO);
+	assert(!g_gn.has_pw2);
+	assert(strstr(g_chip.last_warn, "0xb7") != NULL);
+
+	init_chip(&g_chip);
+	g_chip.fail_t2_read = 0xb7;
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EREMOTEIO);
+	assert(!g_gn.has_pw2);
+	assert(!g_chip.a2_6e_written);
+	assert(g_chip.tables[2][GN25L95_TBL2_ACCESS_CTRL - 0x80] ==
+	       g_buf[GN25L95_BIN_TBL2_C4]);
+
+	init_chip(&g_chip);
+	memset(&g_buf[GN25L95_BIN_TBL2 + (0xa9 - 0x80)], 0, 4);
+	g_buf[GN25L95_BIN_TBL2 + (0xb7 - 0x80)] = 0;
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == 0);
+	assert(g_chip.warn_count == 0);
+	assert(g_gn.has_pw2);
+}
+
 static void test_locked_and_readback_warnings(void)
 {
 	static const u8 good_pw[4] = { 0x12, 0x34, 0x56, 0x78 };
@@ -893,7 +949,7 @@ static void test_locked_and_readback_warnings(void)
 	assert(g_chip.warn_count == 1);
 	assert(strstr(g_chip.last_warn, "0xb1") != NULL);
 
-	/* T2[0xa9..0xac] and T2[0xb7] unexpectedly 00 -> explicit warnings. */
+	/* Report both failed readbacks even when the first one failed. */
 	init_chip(&g_chip);
 	g_chip.force_a9_zero = true;
 	g_chip.force_b7_zero = true;
@@ -901,7 +957,8 @@ static void test_locked_and_readback_warnings(void)
 	g_gn.has_pw2 = false;
 	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
 	build_synthetic_buf(g_buf, good_pw);
-	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == -EIO);
+	assert(!g_gn.has_pw2);
 	assert(g_chip.warn_count == 2);
 	assert(strstr(g_chip.warns[0], "0xa9..0xac") != NULL);
 	assert(strstr(g_chip.warns[1], "0xb7") != NULL);
@@ -942,6 +999,7 @@ int main(void)
 	test_non_default_pw2_happy_path();
 	test_gr6011_default_and_zero_pw2();
 	test_coldboot_and_zero_pw_regressions();
+	test_calibration_readback();
 	test_locked_and_readback_warnings();
 	puts("OK: all GN25L95 init_from_bin & PW2 tests passed");
 	return 0;

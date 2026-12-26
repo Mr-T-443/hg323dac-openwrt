@@ -29,6 +29,11 @@ uci -q batch <<-EOF_NET
 	set network.@globals[0].packet_steering='0'
 	commit network
 EOF_NET
+if uci -q get network.wan >/dev/null 2>&1; then
+	# Explicit ipv6=1 avoids OpenWrt autoipv6 wan_6 crash-loop (~3x/s reload spam).
+	uci -q set network.wan.ipv6='1'
+	uci -q commit network
+fi
 
 # Fail-closed firewall4 defaults.
 if { [ -x /sbin/fw4 ] || [ -x /usr/sbin/fw4 ]; } && [ -f /etc/config/firewall ]; then
@@ -117,8 +122,6 @@ if [ -x /usr/sbin/https-dns-proxy ]; then
 	fi
 	if uci -q get network.wan >/dev/null 2>&1; then
 		uci -q set network.wan.peerdns='0'
-		# Explicit ipv6=1 avoids OpenWrt autoipv6 wan_6 crash-loop (~3x/s reload spam).
-		uci -q set network.wan.ipv6='1'
 		uci -q commit network
 	fi
 	[ -x /etc/init.d/https-dns-proxy ] && /etc/init.d/https-dns-proxy enable

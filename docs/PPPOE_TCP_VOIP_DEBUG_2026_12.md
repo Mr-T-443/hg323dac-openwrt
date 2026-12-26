@@ -66,3 +66,27 @@ After flashing `main@4280120` and stripping the live router down to a minimal PP
 4. **Reboot & re-verify PPPoE:** Confirm PPPoE comes up cleanly after a cold reboot without manual intervention and passes `wget -4`, `wget -6`, and `ping`.
 5. **Restore & verify VoIP:** Re-add isolated VoIP VLAN, `lan->voip` zone, split-DNS, and idempotent `/etc/voip-qos.nft` (verifying repeated `fw4 reload` does not duplicate rules), plus `SQM`/`https-dns-proxy` if clean.
 6. **Persist verified fixes in firmware:** Commit idempotent `tools/gen_voip_qos.sh` (with regression tests) and any verified `pon_tx_tag2` / `wan.mtu` / `99-hg323dac` defaults to `hg323dac-openwrt`.
+
+## 4. Post-Reset Findings & Handoff Status (Paused 2026-12-26)
+
+Clean `firstboot -y` factory reset, calibration restore (`rtkbosa_k.bin` + Wi-Fi cal, `root:root`), and minimal PPPoE-only testing produced the following verified findings before pausing HG323DAC development to return to DG-GR6011:
+
+- **Cold-boot SerDes/PBO init bug (confirmed, open):**
+  - After `firstboot -y`, restoring `hg323dac` (`mode='epon'`, `laser='1'`), and rebooting, `hg323dac-bosa` initialized `gn25l95` cleanly (`RX coefficient check: match`), and `hg323dac-tune` applied `EPON LLID0 MAC` and isolated `pon0` MAC — **but skipped writing `mode`** because `hg323dac-tune` checks `[ "$(cat "$dbg/mode")" != "$pon_mode" ]` while `rtl9603d-pon` already defaults to `epon` at probe.
+  - Result: `sysctl_block_en=0x01800010 (pktbuf=0)`, `serdes_pon_ctrl=0x1f`, `signal_detect=0`, `rx_sync=0`, `pbo: gated off (skipped safely)`.
+  - Manual `echo 1 > /sys/kernel/debug/rtl9603d-pon/epon_init && echo 1 > /sys/kernel/debug/rtl9603d-pon/pbo_init` + `oamd` restart immediately brought `serdes_pon_ctrl=0x0c`, `signal_detect=1`, `rx_sync=1`, `pktbuf=1`, `oam_up=1`, `flags=0x0050`, and `pppoe-wan` up in ~16 s.
+- **Built-in `/rom/etc/config/` services on fresh reset:**
+  - Both `https-dns-proxy` (pointing `dnsmasq` at `127.0.0.1#5053`/`5054`) and `SQM CAKE 90Mbit` (`ifb4pppoe-wan`) auto-started even after `firstboot -y`, and initial UTC clock lagged by ~7.5 h before `chronyd` synced.
+  - `apk` hit `404` on the custom `targets/realtek/rtl960x` feed URL.
+- **OAM `0x0050 -> 0x0008` flapping & `us_rx_err` (narrowed, open):**
+  - Reproduced even on a spotless factory reset, PPPoE-only, with `https-dns-proxy` stopped, `SQM` stopped, UTC clock synced, no `voip-qos.nft`, and across both `pon_tx_tag2=0x00b2` (`178`) and `0x00a2` (`162`).
+  - Whenever `flags=0x0050` held, `ping -4 -s 56..1400` passed `0%` loss (`5.2–6.3 ms`) and `https://1.1.1.1/cdn-cgi/trace` returned `211 B` (`rc=0`); `uclient-fetch` returned `Failed to send request: Operation not permitted` (`rc=4`) during OAM/PPPoE drops.
+  - A 30 s idle test (`pon_tx_tag2=162`, zero ping/HTTP) recovered at `t=9s` (`reg=10`, `drift_dbg=0x00000e00`) and held `flags=0x0050` through `t=30s` with `us_rx_err=34` flat.
+  - Commit `109d883` fixed `oamd` `disc.c` keepalive timing to measure from successful Information TX (preventing ~`2 s` silent gaps from `sent_in_period`). **Live test with the patched `oamd` still saw `0x0008` after a `1,016 ms` TX interval**, ruling out a 2 s TX gap as the sole trigger (`us_rx_err` reached `49`, `pbo_g3` `good=3276 rx=3325`).
+- **Fixed and committed before pause:**
+  - `4e217ce`: idempotent `tools/gen_voip_qos.sh` + `tools/test_voip_qos.sh` (stops `hg323dac_voip_qos` ballooning to `148 KB`) and this log.
+  - `109d883`: `oamd` keepalive timing from successful Information TX + regression coverage in `tools/test_oamd_fuzz.c`.
+- **Next steps when resuming HG323DAC later:**
+  1. Fix cold-boot `epon_init` + `pbo_init` trigger in `hg323dac-tune` (and verify `oamd`/laser ordering).
+  2. Investigate remaining `0x0050 -> 0x0008` + `us_rx_err` on `pbo_g3` (`49` errors on `3325` frames) against `GN25L95` optical margin (`3 µW`, `T2[0xa9..0xac]`/`T2[0xb7]` staying `00`) and `RTL9607C` `PBO_US`/`EPON` MAC behavior.
+  3. Rebuild firmware via CI (for `109d883` + cold-boot fix), disable/defer `https-dns-proxy` until clock sync if desired, re-verify PPPoE + real `curl`/`wget` before/after reboot, then restore VoIP VLAN `1831` + idempotent `/etc/voip-qos.nft`.

@@ -37,7 +37,8 @@ validate_config() {
 	}
 	function forbidden(key,    name) {
 		name = tolower(key)
-		if (name ~ /^config_(kernel_debug_info|target_rootfs_initramfs$)/ ||
+		if ((name ~ /^config_kernel_debug_info/ && name != "config_kernel_debug_info_none") ||
+		    name ~ /^config_target_rootfs_initramfs$/ ||
 		    name ~ /(_devmem$|rtkfxs)/ || name ~ /^config_(kernel_)?usb(_|$)/) return 1
 		if (sub(/^config_package_/, "", name))
 			return name ~ /(devmem|openssl|python|usb)/ || name ~ /^(firewall$|fw3$|siproxd$|baresip)/

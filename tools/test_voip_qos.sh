@@ -97,6 +97,10 @@ expect_ok "valid-nft" "${TMPDIR_WORK}/v.nft" \
 	--wan-if pppoe-wan --rtp-ports 10000-20000 --sip-port 5060 \
 	--dscp-rtp ef --dscp-sip af41 --format nft
 assert_contains "${TMPDIR_WORK}/v.nft" 'table inet hg323dac_voip_qos' "valid-nft"
+assert_contains "${TMPDIR_WORK}/v.nft" 'delete table inet hg323dac_voip_qos' "valid-nft"
+del_line=$(grep -nFx 'delete table inet hg323dac_voip_qos' "${TMPDIR_WORK}/v.nft" | cut -d: -f1)
+tbl_line=$(grep -nFx 'table inet hg323dac_voip_qos {' "${TMPDIR_WORK}/v.nft" | cut -d: -f1)
+[ -n "$del_line" ] && [ -n "$tbl_line" ] && [ "$del_line" -lt "$tbl_line" ] || fail "valid-nft: delete table must precede table definition"
 assert_contains "${TMPDIR_WORK}/v.nft" 'oifname "pppoe-wan" udp dport 10000-20000' "valid-nft"
 assert_contains "${TMPDIR_WORK}/v.nft" 'ip dscp set ef' "valid-nft"
 assert_contains "${TMPDIR_WORK}/v.nft" 'ip6 dscp set ef' "valid-nft"

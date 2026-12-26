@@ -161,6 +161,9 @@ emit_nft() {
 # Standalone nftables ruleset: validate with 'nft -c -f /etc/voip-qos.nft'.
 # Persist on OpenWrt fw4 via UCI firewall include with position='ruleset-append'
 # (do NOT put a 'table inet ...' block inside /etc/nftables.d/*.nft).
+# Declare then delete so repeated fw4 reloads replace rules instead of appending duplicates.
+table inet hg323dac_voip_qos
+delete table inet hg323dac_voip_qos
 table inet hg323dac_voip_qos {
 	chain postrouting_mangle {
 		type filter hook postrouting priority mangle; policy accept;

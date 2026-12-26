@@ -78,7 +78,7 @@ static void rtl92fe_dbg_stats_mgq(struct seq_file *s, const struct rtl92fe_priv 
 
 	if (!priv->txq[RTL92FE_Q_MGNT].bd)
 		return;
-	hw = priv->txq[RTL92FE_Q_MGNT].hw_idx % RTL92FE_TX_RING_SIZE;
+	hw = READ_ONCE(priv->txq[RTL92FE_Q_MGNT].hw_idx) % RTL92FE_TX_RING_SIZE;
 	seq_printf(s, "mgq_bd0: %08x %08x bcn_bd0: %08x %08x\n",
 		   le32_to_cpu(priv->txq[RTL92FE_Q_MGNT].bd[0].ele[0].dword0),
 		   le32_to_cpu(priv->txq[RTL92FE_Q_MGNT].bd[0].ele[0].dword1),
@@ -192,19 +192,26 @@ static void rtl92fe_dbg_print_therm(struct seq_file *s,
 		   (int)priv->ther_ofs_ofdm[0], (int)priv->ther_ofs_ofdm[1]);
 }
 
+static bool rtl92fe_dbg_is_live(struct rtl92fe_priv *priv)
+{
+	u16 func_en;
+
+	if (!priv->hw_started || !rtl92fe_io_active(priv))
+		return false;
+	func_en = rtl_r16(priv, REG_SYS_FUNC_EN);
+	return func_en != 0xffffu && func_en != RTL92FE_PWR_GATED16;
+}
+
 static int rtl92fe_dbg_stats_show(struct seq_file *s, void *unused)
 {
 	struct rtl92fe_priv *priv = s->private;
-	bool live;
 
 	mutex_lock(&priv->conf_mutex);
 	rtl92fe_dbg_stats_state(s, priv);
 	rtl92fe_dbg_stats_counters(s, priv);
 	rtl92fe_dbg_print_therm(s, priv);
 
-	live = priv->hw_started && rtl92fe_io_active(priv) &&
-	       rtl_r16(priv, REG_SYS_FUNC_EN) != 0xffffu;
-	if (live)
+	if (rtl92fe_dbg_is_live(priv))
 		rtl92fe_dbg_stats_live(s, priv);
 	mutex_unlock(&priv->conf_mutex);
 	return 0;
@@ -227,7 +234,6 @@ DEFINE_SHOW_ATTRIBUTE(rtl92fe_dbg_thermal);
 static int rtl92fe_dbg_cal_show(struct seq_file *s, void *unused)
 {
 	struct rtl92fe_priv *priv = s->private;
-	bool live;
 
 	mutex_lock(&priv->conf_mutex);
 	seq_printf(s, "cal_loaded: %u lck_ok: %u iqk_ok: %u txpower: %d dBm (atten=%u)\n",
@@ -241,9 +247,7 @@ static int rtl92fe_dbg_cal_show(struct seq_file *s, void *unused)
 			   priv->cal.tx2path, priv->cal.regd_etsi);
 	}
 
-	live = priv->hw_started && rtl92fe_io_active(priv) &&
-	       rtl_r16(priv, REG_SYS_FUNC_EN) != 0xffffu;
-	if (live) {
+	if (rtl92fe_dbg_is_live(priv)) {
 		seq_printf(s, "ther_cur: %u ther_ofs_ofdm: %d/%d ther_ofs_cck: %d/%d\n",
 			   priv->ther_cur,
 			   priv->ther_ofs_ofdm[0], priv->ther_ofs_ofdm[1],

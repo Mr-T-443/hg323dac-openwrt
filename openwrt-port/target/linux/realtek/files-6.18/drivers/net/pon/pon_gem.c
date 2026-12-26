@@ -143,16 +143,20 @@ bool pon_gem_rx_vlan(struct pon_device *pon, struct sk_buff *skb)
 	struct net_device *dev, *vdev, *found = NULL;
 	bool taken = false;
 	unsigned int flow;
+	const __be16 *vtag;
+	__be16 vtag_buf[2];
 	__be16 proto;
 	u16 vid;
 
 	if (skb->len < VLAN_ETH_HLEN)
 		return false;
-	proto = get_unaligned((__be16 *)(skb->data + 2 * ETH_ALEN));
+	vtag = skb_header_pointer(skb, 2 * ETH_ALEN, sizeof(vtag_buf), vtag_buf);
+	if (!vtag)
+		return false;
+	proto = get_unaligned(&vtag[0]);
 	if (!eth_type_vlan(proto))
 		return false;
-	vid = get_unaligned_be16(skb->data + 2 * ETH_ALEN + ETH_TLEN) &
-	      VLAN_VID_MASK;
+	vid = get_unaligned_be16(&vtag[1]) & VLAN_VID_MASK;
 
 	/* The flow table is published under RCU (pon_gem_newlink()). */
 	rcu_read_lock();

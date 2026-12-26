@@ -761,7 +761,7 @@ void pon_omci_port_remove(struct pon_omci_port *port)
 	mutex_lock(&port->ops_lock);
 	if (port->opened && port->ops->stop)
 		port->ops->stop(port);
-	port->ops = NULL;
+	WRITE_ONCE(port->ops, NULL);
 	mutex_unlock(&port->ops_lock);
 
 	wake_up_interruptible_all(&port->waitq);
@@ -817,6 +817,30 @@ EXPORT_SYMBOL_GPL(pon_omci_port_rx);
  * or the OMCI channel, so the daemon's answers may still fail with -ENOLINK.
  * The file exists only in a kernel built with CONFIG_PON_OMCI_INJECT.
  */
+static int pon_omci_parse_hex(const char *text, size_t count,
+			      u8 *msg, size_t *out_len)
+{
+	size_t n = 0;
+	size_t i;
+
+	for (i = 0; i < count; i++) {
+		int hi, lo;
+
+		if (isspace((unsigned char)text[i]))
+			continue;
+		hi = hex_to_bin(text[i]);
+		lo = (i + 1 < count) ? hex_to_bin(text[i + 1]) : -1;
+		if (hi < 0 || lo < 0 || n >= PON_OMCI_MAX_MSG)
+			return -EINVAL;
+		msg[n++] = (u8)((hi << 4) | lo);
+		i++;
+	}
+	if (!n)
+		return -EINVAL;
+	*out_len = n;
+	return 0;
+}
+
 static ssize_t pon_omci_inject_write(struct file *file, const char __user *buf,
 				     size_t count, loff_t *ppos)
 {
@@ -825,8 +849,7 @@ static ssize_t pon_omci_inject_write(struct file *file, const char __user *buf,
 	char *text;
 	u8 *msg;
 	size_t n = 0;
-	size_t i;
-	int err = 0;
+	int err;
 
 	/* The digits of the largest message, and some whitespace. */
 	if (count < 2 || count > 2 * PON_OMCI_MAX_MSG + 64)
@@ -842,25 +865,9 @@ static ssize_t pon_omci_inject_write(struct file *file, const char __user *buf,
 		return -ENOMEM;
 	}
 
-	for (i = 0; text[i]; i++) {
-		int hi, lo;
-
-		if (isspace(text[i]))
-			continue;
-		hi = hex_to_bin(text[i]);
-		lo = text[i + 1] ? hex_to_bin(text[i + 1]) : -1;
-		if (hi < 0 || lo < 0 || n >= PON_OMCI_MAX_MSG) {
-			err = -EINVAL;
-			goto out;
-		}
-		msg[n++] = (u8)(hi << 4 | lo);
-		i++;
-	}
-
-	if (!n) {
-		err = -EINVAL;
+	err = pon_omci_parse_hex(text, count, msg, &n);
+	if (err)
 		goto out;
-	}
 
 	skb = alloc_skb(n, GFP_KERNEL);
 	if (!skb) {
@@ -1135,7 +1142,7 @@ static const struct file_operations pon_omci_fops = {
  * The class, the character region, the family and the gem link kind have to
  * exist before MAC drivers probe, because the drivers create their OMCI ports
  * and data paths at probe: hence subsys_initcall. A failure unwinds the steps
- * before it, except the debugfs directory, which stays.
+ * before it, including the debugfs directory.
  */
 static int __init pon_init(void)
 {
@@ -1171,6 +1178,10 @@ err_netlink:
 err_chrdev:
 	__unregister_chrdev(pon_major, 0, PON_MAX_MINORS, "pon_omci");
 err_class:
+#if IS_ENABLED(CONFIG_PON_OMCI_INJECT)
+	debugfs_remove_recursive(pon_debugfs);
+	pon_debugfs = NULL;
+#endif
 	class_unregister(&pon_class);
 	return err;
 }
@@ -1180,6 +1191,7 @@ static void __exit pon_exit(void)
 	pon_gem_exit();
 #if IS_ENABLED(CONFIG_PON_OMCI_INJECT)
 	debugfs_remove_recursive(pon_debugfs);
+	pon_debugfs = NULL;
 #endif
 	pon_netlink_exit();
 	__unregister_chrdev(pon_major, 0, PON_MAX_MINORS, "pon_omci");

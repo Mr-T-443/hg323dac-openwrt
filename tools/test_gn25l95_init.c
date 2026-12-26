@@ -992,6 +992,56 @@ static void test_locked_and_readback_warnings(void)
 	assert(gn25l95_t2_show(&g_gn) == -EPERM);
 }
 
+static u16 mock_a2_rx_word_be(u8 msb, u8 lsb)
+{
+	/* Linux SMBus WORD_DATA returns wire byte 0 (MSB) in low byte. */
+	u16 smbus_word = (u16)msb | ((u16)lsb << 8);
+
+	return (u16)((smbus_word >> 8) | (smbus_word << 8));
+}
+
+static long mock_div_round_closest(long num, long den)
+{
+	return (num + den / 2) / den;
+}
+
+static void test_rx_ddm_audit(void)
+{
+	static const u8 pw[4] = { 0x12, 0x34, 0x56, 0x78 };
+	unsigned int rx_off = 0x60 + 2 * 4;
+	unsigned int i;
+
+	/* A2[0x68..0x69] big-endian SFF-8472 word (0.1 uW) -> hwmon integer uW. */
+	assert(rx_off == 0x68);
+	assert(mock_a2_rx_word_be(0x00, 0x28) == 40);
+	assert(mock_div_round_closest(40, 10) == 4);
+	assert(mock_a2_rx_word_be(0x00, 0x2c) == 44);
+	assert(mock_div_round_closest(44, 10) == 4);
+	assert(mock_a2_rx_word_be(0x00, 0x2d) == 45);
+	assert(mock_div_round_closest(45, 10) == 5);
+	assert(mock_a2_rx_word_be(0x00, 0x36) == 54);
+	assert(mock_div_round_closest(54, 10) == 5);
+	assert(mock_a2_rx_word_be(0x00, 0x3f) == 63);
+	assert(mock_div_round_closest(63, 10) == 6);
+
+	/* init_from_bin copies A2[0x38..0x4b] and preserves T2[0xc0]/T2[0xd1]. */
+	init_chip(&g_chip);
+	g_gn.chip = &g_chip;
+	g_gn.has_pw2 = false;
+	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
+	build_synthetic_buf(g_buf, pw);
+	g_buf[GN25L95_BIN_TBL2 + (0xc0 - 0x80)] = 0x55;
+	g_buf[GN25L95_BIN_TBL2 + (0xd1 - 0x80)] = 0x3a;
+	for (i = 0x38; i <= 0x4b; i++)
+		g_buf[GN25L95_BIN_A2_LO + i] = (u8)(0x80 + i);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert(g_chip.tables[2][0xc0 - 0x80] == 0x55);
+	assert(g_chip.tables[2][0xd1 - 0x80] == 0x3a);
+	for (i = 0x38; i <= 0x4b; i++)
+		assert(g_chip.a2_lo[i] == (u8)(0x80 + i));
+	assert(!g_chip.a2_6e_written);
+}
+
 int main(void)
 {
 	test_reject_bad_len_and_persist();
@@ -1000,6 +1050,7 @@ int main(void)
 	test_coldboot_and_zero_pw_regressions();
 	test_calibration_readback();
 	test_locked_and_readback_warnings();
+	test_rx_ddm_audit();
 	puts("OK: all GN25L95 init_from_bin & PW2 tests passed");
 	return 0;
 }

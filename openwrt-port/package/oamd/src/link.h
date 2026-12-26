@@ -35,6 +35,8 @@
 #define OAM_REG_RETRY_MS    3000u       /* between tries */
 #define OAM_REG_BACKOFF_MAX_MS 30000u   /* backoff cap after repeated failures */
 #define OAM_REG_SILENT_MS   60000u      /* no try after a refusal */
+#define OAM_UP_RETRY_MS     500u        /* retry delay after oam_up failure */
+#define OAM_UP_MAX_TRIES    5u          /* bounded oam_up attempts per cycle */
 #define OAM_ORG_MAX         8
 /* Room for the answers of the extensions to one Information OAMPDU. */
 #define OAM_ORG_INFO_ROOM   128
@@ -106,6 +108,7 @@ struct oam_link {
 	uint8_t  silent;                /* the OLT refused: registration held */
 	uint8_t  loopback;
 	uint8_t  up;                    /* OAM discovery complete, told to the hw */
+	uint8_t  up_retries;            /* failed oam_up attempts in this cycle */
 	uint8_t  tried;                 /* a registration try since the light */
 	uint8_t  reg_fail_streak;       /* consecutive resets without OAM up */
 	uint8_t  n_org;
@@ -113,6 +116,7 @@ struct oam_link {
 	uint32_t try_ms;                /* the last registration try */
 	uint32_t silent_ms;             /* the refusal */
 	uint32_t up_ms;                 /* discovery completed at */
+	uint32_t up_try_ms;             /* last failed oam_up attempt */
 	struct oam_disc disc;
 	const struct oam_hw *hw;
 	const struct oam_org *org[OAM_ORG_MAX];

@@ -171,6 +171,8 @@ static void l_start_over(struct oam_link *l, uint32_t now_ms)
 			l->org[i]->reset(l, l->org[i]->priv);
 	l->light_ms = now_ms;
 	l->tried = 0;
+	l->up_retries = 0;
+	l->up_try_ms = now_ms;
 }
 
 void oam_link_restart(struct oam_link *l, uint32_t now_ms)
@@ -199,16 +201,34 @@ static uint32_t l_reg_wait_ms(const struct oam_link *l)
 	return wait;
 }
 
+static void l_sync_down(struct oam_link *l)
+{
+	l->up_retries = 0;
+	if (!l->up)
+		return;
+	l->up = 0;
+	l_hw(l, l->hw->oam_up(l->hw->ctx, l->idx, 0));
+}
+
 static void l_sync_up(struct oam_link *l, uint32_t now_ms)
 {
-	if (!oam_disc_done(&l->disc) || l->up)
+	if (!oam_disc_done(&l->disc)) {
+		l_sync_down(l);
+		return;
+	}
+	if (l->up || l->los || l->up_retries >= OAM_UP_MAX_TRIES)
+		return;
+	if (l->up_retries > 0u && (uint32_t)(now_ms - l->up_try_ms) < OAM_UP_RETRY_MS)
 		return;
 	if (l->hw->oam_up(l->hw->ctx, l->idx, 1) < 0) {
 		l->cnt.hw_errors++;
+		l->up_retries++;
+		l->up_try_ms = now_ms;
 		return;
 	}
 	l->up = 1;
 	l->up_ms = now_ms;
+	l->up_retries = 0;
 	l->reg_fail_streak = 0;
 	l->cnt.completions++;
 }
@@ -484,6 +504,9 @@ void oam_link_tick(struct oam_link *l, uint32_t now_ms)
 
 	if (l->silent && now_ms - l->silent_ms >= OAM_REG_SILENT_MS)
 		l->silent = 0;
+
+	/* Retry transient oam_up ioctl failures with bounded attempts. */
+	l_sync_up(l, now_ms);
 
 	/* Registration: while there is light and the OLT has not started
 	 * OAM on this link. */

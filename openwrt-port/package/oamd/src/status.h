@@ -30,6 +30,7 @@ struct status_in {
 	int llid_known;
 	uint32_t registered, llid;
 	uint32_t reg_events, reg_no_oam_streak;
+	uint32_t sample_mono_s, sample_mono_ms, writer_pid;
 	const char *last_reset_reason;
 	const struct oam_link *link;
 	const struct ctc *ctc;
@@ -44,5 +45,10 @@ struct status_in {
 /* The text into buf (max bytes, NUL ended, cut when it does not fit): its
  * length. */
 unsigned status_text(const struct status_in *in, char *buf, unsigned max);
+
+/* Validate snapshot monotonic timestamp and writer PID (no syscalls).
+ * Returns 0 if fresh, -1 if missing/malformed, -2 if stale or future. */
+int status_validate(const char *text, uint32_t now_s, uint32_t max_age_s,
+		    uint32_t *out_pid);
 
 #endif

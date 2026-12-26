@@ -17,7 +17,7 @@ on:
         default: ''
         type: string
       nuke_cache:
-        description: 'Cold build: clear matching Actions caches before building'
+        description: 'Cold build: skip restoring Actions caches before building'
         required: false
         default: false
         type: boolean
@@ -69,6 +69,7 @@ jobs:
 
       - name: Reclaim runner disk & inspect cores/RAM
         run: |
+          set -euo pipefail
           FREE_GB=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
           echo "Free disk before prune: ${FREE_GB} GB"
           if [ "${FREE_GB}" -lt 30 ]; then
@@ -121,9 +122,6 @@ jobs:
             openwrt/feeds/packages
             openwrt/feeds/luci
           key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
-          restore-keys: |
-            hg323-feeds-v2-
-            hg323-feeds-v1-
 
       - name: Restore host tools & cross-toolchain cache
         id: restore_tc
@@ -135,8 +133,6 @@ jobs:
             openwrt/staging_dir/hostpkg
             openwrt/staging_dir/toolchain-*
           key: hg323-tc-v2-${{ env.OPENWRT_COMMIT }}
-          restore-keys: |
-            hg323-tc-v2-
 
       - name: Restore ccache
         id: restore_ccache
@@ -279,19 +275,19 @@ jobs:
 
       - name: Build edition firmware (verbose V=s log on failure)
         run: |
-          set -o pipefail
+          set -euo pipefail
           T0=$(date +%s)
           if ! make -C openwrt -j"${BUILD_THREADS}"; then
             echo "=== Parallel build failed; retrying single-threaded with V=s ==="
-            make -C openwrt -j1 V=s 2>&1 | tee "build-verbose-${{ matrix.edition }}.log"
-            rc=${PIPESTATUS[0]}
+            rc=0
+            make -C openwrt -j1 V=s 2>&1 | tee "build-verbose-${{ matrix.edition }}.log" || rc=$?
             {
-              echo "### Failed Build Tail (\`${{ matrix.edition }}\`)"
+              echo "### Serial retry tail (exit ${rc}) (\`${{ matrix.edition }}\`)"
               echo '```text'
               tail -n 120 "build-verbose-${{ matrix.edition }}.log"
               echo '```'
             } >> "${GITHUB_STEP_SUMMARY}"
-            exit "${rc}"
+            if [ "${rc}" -ne 0 ]; then exit "${rc}"; fi
           fi
           echo "BUILD_SECS=$(( $(date +%s) - T0 ))" >> "${GITHUB_ENV}"
 
@@ -312,18 +308,19 @@ jobs:
           DIST="release-dist/${{ matrix.edition }}"
           mkdir -p "${DIST}"
           SYSUP=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-squashfs-sysupgrade.bin' | head -n 1)
-          test -n "${SYSUP}" && test -s "${SYSUP}"
+          test -s "${SYSUP}"
           DEST="openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}-squashfs-sysupgrade.bin"
           cp "${SYSUP}" "${DIST}/${DEST}"
           test -s "${DIST}/${DEST}"
           MANIFEST_FOUND=0
           for mf in "${OUT}"/*.manifest; do
             if [ -f "${mf}" ]; then
+              test -s "${mf}"
               MANIFEST_FOUND=1
               cp "${mf}" "${DIST}/openwrt-realtek-rtl960x-netlink_hg323dac-v41-${{ matrix.edition }}.manifest"
-              if grep -qE '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}"; then
+              if grep -qE '^([^ ]*(openssl|python)|firewall |siproxd|baresip)' "${mf}"; then
                 echo "ERROR: forbidden package found in manifest for ${{ matrix.edition }}" >&2
-                grep -E '^(libopenssl|openssl|python3|firewall |siproxd|baresip)' "${mf}" >&2
+                grep -E '^([^ ]*(openssl|python)|firewall |siproxd|baresip)' "${mf}" >&2
                 exit 1
               fi
               if [ "${{ matrix.edition }}" = "dualband-router" ]; then
@@ -417,6 +414,10 @@ jobs:
     needs: build
     if: success() && (github.event_name == 'schedule' || github.event.inputs.publish_release != 'false')
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: hg323dac-publish-${{ inputs.release_tag || 'weekly-latest' }}
+      cancel-in-progress: false
     permissions:
       contents: write
 
@@ -435,9 +436,14 @@ jobs:
           set -euo pipefail
           DATE_UTC=$(date -u +%Y-%m-%d)
           TAG="${INPUT_TAG:-weekly-latest}"
+          git check-ref-format "refs/tags/${TAG}"
           echo "RELEASE_TAG=${TAG}" >> "${GITHUB_ENV}"
           echo "RELEASE_DATE=${DATE_UTC}" >> "${GITHUB_ENV}"
           cd release-assets
+          for ed in wired-router wifi24-router dualband-router minimal-onu; do
+            test -s "sha256sums-${ed}"
+            test -s "openwrt-realtek-rtl960x-netlink_hg323dac-v41-${ed}.manifest"
+          done
           cat sha256sums-* > sha256sums
           rm -f sha256sums-*
           test -s sha256sums
@@ -472,6 +478,7 @@ jobs:
     needs: build
     if: always()
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       actions: write
 
@@ -482,18 +489,18 @@ jobs:
         run: |
           set -euo pipefail
           for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v2-; do
-            gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
+            gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do
-                  [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+                  gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || echo "::warning::Could not delete cache ${id} (${prefix})"
                 done
           done
           for ed in wired-router wifi24-router dualband-router minimal-onu; do
             prefix="hg323-ccache-v1-${OPENWRT_COMMIT}-${ed}-"
-            gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id,key,createdAt \
+            gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do
-                  [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+                  gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || echo "::warning::Could not delete cache ${id} (${prefix})"
                 done
           done
           gh api "repos/${GITHUB_REPOSITORY}/actions/cache/usage" || true

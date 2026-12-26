@@ -75,7 +75,9 @@ uint32_t oam_link_max_data(const struct oam_link *l)
 	if (mine > OAM_MAX_PDU_SIZE)
 		mine = OAM_MAX_PDU_SIZE;
 	/* The header and the FCS are part of the size the ends announce. */
-	return mine - OAM_HDR_LEN - 4;
+	if (mine <= OAM_HDR_LEN + 4u)
+		return 0;
+	return mine - OAM_HDR_LEN - 4u;
 }
 
 /* Sends the len bytes of l->txbuf past the header as an OAMPDU of this code. */
@@ -180,6 +182,59 @@ void oam_link_restart(struct oam_link *l, uint32_t now_ms)
 		oam_disc_link(&l->disc, 1, now_ms);
 }
 
+static uint32_t l_reg_wait_ms(const struct oam_link *l)
+{
+	uint32_t wait = l->tried ? OAM_REG_RETRY_MS : OAM_REG_FIRST_MS;
+	uint8_t steps;
+
+	if (l->reg_fail_streak <= 4u)
+		return wait;
+	steps = (uint8_t)(l->reg_fail_streak - 4u);
+	while (steps-- > 0u && wait < OAM_REG_BACKOFF_MAX_MS) {
+		if (wait >= OAM_REG_BACKOFF_MAX_MS / 2u)
+			wait = OAM_REG_BACKOFF_MAX_MS;
+		else
+			wait *= 2u;
+	}
+	return wait;
+}
+
+static void l_sync_up(struct oam_link *l, uint32_t now_ms)
+{
+	if (!oam_disc_done(&l->disc) || l->up)
+		return;
+	if (l->hw->oam_up(l->hw->ctx, l->idx, 1) < 0) {
+		l->cnt.hw_errors++;
+		return;
+	}
+	l->up = 1;
+	l->up_ms = now_ms;
+	l->reg_fail_streak = 0;
+	l->cnt.completions++;
+}
+
+static void l_reg_tick(struct oam_link *l, uint32_t now_ms)
+{
+	uint32_t since, wait;
+
+	if (l->los || l->disc.state != OAM_DISC_PASSIVE_WAIT || l->silent)
+		return;
+	since = l->tried ? now_ms - l->try_ms : now_ms - l->light_ms;
+	wait = l_reg_wait_ms(l);
+	if (since < wait)
+		return;
+	l->tried = 1;
+	l->try_ms = now_ms;
+	l->cnt.reg_tries++;
+	l_hw(l, l->hw->reg_start(l->hw->ctx, l->idx, l->mac));
+}
+
+static void l_bump_fail_streak(struct oam_link *l)
+{
+	if (l->reg_fail_streak < 0xffu)
+		l->reg_fail_streak++;
+}
+
 void oam_link_los(struct oam_link *l, int los, uint32_t now_ms)
 {
 	los = los ? 1 : 0;
@@ -193,6 +248,7 @@ void oam_link_los(struct oam_link *l, int los, uint32_t now_ms)
 		oam_disc_link(&l->disc, 0, now_ms);
 		l_start_over(l, now_ms);
 	} else {
+		l->reg_fail_streak = 0;
 		oam_disc_link(&l->disc, 1, now_ms);
 		l->light_ms = now_ms;
 		l->tried = 0;
@@ -202,6 +258,7 @@ void oam_link_los(struct oam_link *l, int los, uint32_t now_ms)
 void oam_link_refused(struct oam_link *l, uint32_t now_ms)
 {
 	l->cnt.reg_refused++;
+	l_bump_fail_streak(l);
 	l->silent = 1;
 	l->silent_ms = now_ms;
 }
@@ -210,6 +267,7 @@ void oam_link_deregistered(struct oam_link *l, uint32_t now_ms)
 {
 	/* The kernel marked the entry unregistered when it saw the REGISTER. */
 	l->cnt.deregistered++;
+	l_bump_fail_streak(l);
 	oam_disc_link(&l->disc, 0, now_ms);
 	l_start_over(l, now_ms);
 	if (!l->los)
@@ -251,11 +309,16 @@ static void l_rx_info(struct oam_link *l, const struct oam_pdu *p, uint32_t now_
 		} else if (type == OAM_TLV_ORG && blen >= 3) {
 			const struct oam_org *o = l_org(l, body);
 
-			if (o && o->info && extra_len < sizeof extra)
-				extra_len += o->info(l, o->priv, body, blen, extra + extra_len,
-						     (uint32_t)sizeof extra - extra_len);
-			else if (!o)
+			if (o && o->info && extra_len < sizeof extra) {
+				uint32_t avail = (uint32_t)sizeof extra - extra_len;
+				uint32_t added = o->info(l, o->priv, body, blen,
+							 extra + extra_len, avail);
+
+				if (added <= avail)
+					extra_len += added;
+			} else if (!o) {
 				l_unknown(l, body, 2);
+			}
 		}
 	}
 	if (r < 0)
@@ -264,15 +327,8 @@ static void l_rx_info(struct oam_link *l, const struct oam_pdu *p, uint32_t now_
 	/* Any peer configuration is accepted: a passive end has nothing to
 	 * refuse, and the OLT decides what it uses. */
 	oam_disc_rx(&l->disc, p->flags, have_local ? &theirs : 0, 1, now_ms);
-
-	if (oam_disc_done(&l->disc) && !was_done) {
-		l->cnt.completions++;
-		l->up_ms = now_ms;
-	}
-	if (oam_disc_done(&l->disc) && !l->up) {
-		l->up = 1;
-		l_hw(l, l->hw->oam_up(l->hw->ctx, l->idx, 1));
-	}
+	(void)was_done;
+	l_sync_up(l, now_ms);
 	/* Every Information OAMPDU that carried the OLT TLV is answered at
 	 * once, whatever the period says. */
 	if (have_local && oam_disc_may_send(&l->disc, OAM_CODE_INFO))
@@ -290,6 +346,10 @@ static void l_rx_var(struct oam_link *l, const struct oam_pdu *p, uint32_t now_m
 	uint32_t room = oam_link_max_data(l), n = 0, off = 0;
 
 	l->cnt.rx_var++;
+	if (!room) {
+		l->cnt.unanswered++;
+		return;
+	}
 	while (off + 3 <= p->len && p->data[off] != OAM_BRANCH_END && n + 5 <= room) {
 		out[n++] = p->data[off];
 		out[n++] = p->data[off + 1];
@@ -417,6 +477,7 @@ void oam_link_tick(struct oam_link *l, uint32_t now_ms)
 		/* Five seconds without the OLT: the registration is taken for
 		 * gone, and the next try makes sure of it. */
 		l->cnt.lost_links++;
+		l_bump_fail_streak(l);
 		l_hw(l, l->hw->reg_drop(l->hw->ctx, l->idx));
 		l_start_over(l, now_ms);
 	}
@@ -426,17 +487,7 @@ void oam_link_tick(struct oam_link *l, uint32_t now_ms)
 
 	/* Registration: while there is light and the OLT has not started
 	 * OAM on this link. */
-	if (!l->los && l->disc.state == OAM_DISC_PASSIVE_WAIT && !l->silent) {
-		uint32_t since = l->tried ? now_ms - l->try_ms : now_ms - l->light_ms;
-		uint32_t wait = l->tried ? OAM_REG_RETRY_MS : OAM_REG_FIRST_MS;
-
-		if (since >= wait) {
-			l->tried = 1;
-			l->try_ms = now_ms;
-			l->cnt.reg_tries++;
-			l_hw(l, l->hw->reg_start(l->hw->ctx, l->idx, l->mac));
-		}
-	}
+	l_reg_tick(l, now_ms);
 
 	for (i = 0; i < l->n_org; i++)
 		if (l->org[i]->tick)

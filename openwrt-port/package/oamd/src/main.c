@@ -37,6 +37,8 @@
 #define OAMD_POLL_TIMEOUT_MS	50U
 #define OAMD_LINE_POLL_MS	1000U
 #define OAMD_STATUS_MS		5000U
+#define OAMD_STALL_LOG_MS	300000U
+#define OAMD_ERR_LOG_MS		30000U
 #define OAMD_STATUS_PATH	"/var/run/oamd.status"
 #define OAMD_STATUS_TMP		"/var/run/oamd.status.tmp"
 #define OAMD_LINK_IDX		0U
@@ -58,6 +60,13 @@ static int g_trace;
 static int g_active = -1;
 static int g_status_dirty = 1;
 static uint32_t g_now;
+static uint32_t g_reg_events;
+static uint32_t g_reg_no_oam_streak;
+static uint32_t g_last_reg_log_ms;
+static uint32_t g_last_lost_links;
+static uint32_t g_last_lost_log_ms;
+static uint32_t g_last_rx_err_log_ms;
+static const char *g_last_reset_reason = "none";
 static volatile sig_atomic_t g_stop;
 static char g_status_buf[24576];
 static uint8_t g_rx_buf[RTL9603D_EPON_HDR_LEN + RTL9603D_EPON_FRAME_MAX];
@@ -126,19 +135,48 @@ static int hw_reg_drop(void *ctx, unsigned idx)
 	return drv_llid_drop(idx);
 }
 
+static int is_pow2_u32(uint32_t v)
+{
+	return v != 0U && (v & (v - 1U)) == 0U;
+}
+
+static void say_rc(const char *what, int rc)
+{
+	char msg[128];
+
+	snprintf(msg, sizeof(msg), "%s: %s", what, strerror(rc < 0 ? -rc : rc));
+	say(msg);
+}
+
 static int hw_loopback(void *ctx, unsigned idx, int on)
 {
+	int rc;
+
 	(void)ctx;
+	rc = drv_oam(idx, on ? RTL9603D_EPON_OAM_LOOPBACK_ON :
+			       RTL9603D_EPON_OAM_LOOPBACK_OFF);
+	if (rc < 0) {
+		say_rc(on ? "loopback-on ioctl failed" : "loopback-off ioctl failed", rc);
+		return rc;
+	}
 	say(on ? "OLT started remote loopback" : "remote loopback ended");
-	return drv_oam(idx, on ? RTL9603D_EPON_OAM_LOOPBACK_ON :
-				 RTL9603D_EPON_OAM_LOOPBACK_OFF);
+	return 0;
 }
 
 static int hw_oam_up(void *ctx, unsigned idx, int up)
 {
+	int rc;
+
 	(void)ctx;
+	rc = drv_oam(idx, up ? RTL9603D_EPON_OAM_UP : RTL9603D_EPON_OAM_DOWN);
+	if (rc < 0) {
+		say_rc(up ? "OAM_UP ioctl failed" : "OAM_DOWN ioctl failed", rc);
+		return rc;
+	}
+	if (up)
+		g_reg_no_oam_streak = 0;
 	say(up ? "OAM discovery complete: OLT manages this ONU" : "OAM link down");
-	return drv_oam(idx, up ? RTL9603D_EPON_OAM_UP : RTL9603D_EPON_OAM_DOWN);
+	return 0;
 }
 
 static const struct oam_hw g_hw_ops = {
@@ -184,11 +222,17 @@ static int env_optics(void *ctx, uint8_t v[10])
 
 static void env_traffic(void *ctx, int on)
 {
+	int rc;
+
 	(void)ctx;
+	rc = drv_oam(OAMD_LINK_IDX, on ? RTL9603D_EPON_OAM_DATA_OPEN :
+					 RTL9603D_EPON_OAM_DATA_HOLD);
+	if (rc < 0) {
+		say_rc(on ? "DATA_OPEN ioctl failed" : "DATA_HOLD ioctl failed", rc);
+		return;
+	}
 	say(on ? "OLT enabled user traffic: opening upstream flows" :
 		 "OLT held user traffic: closing upstream flows");
-	(void)drv_oam(OAMD_LINK_IDX, on ? RTL9603D_EPON_OAM_DATA_OPEN :
-					  RTL9603D_EPON_OAM_DATA_HOLD);
 }
 
 static int env_uni_link(void *ctx)
@@ -305,7 +349,7 @@ static const char *state_name(void)
 		return "inactive";
 	if (g_link.los)
 		return "no-signal";
-	if (oam_disc_done(&g_link.disc))
+	if (oam_disc_done(&g_link.disc) && g_link.up)
 		return "up";
 	if (g_link.silent)
 		return "refused";
@@ -314,17 +358,39 @@ static const char *state_name(void)
 	return "discovery";
 }
 
+static int write_all(int fd, const char *buf, size_t n)
+{
+	size_t off = 0;
+
+	while (off < n) {
+		ssize_t w = write(fd, buf + off, n - off);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (w == 0)
+			return -1;
+		off += (size_t)w;
+	}
+	return 0;
+}
+
 static void status_write(void)
 {
 	struct status_in in;
 	struct rtl9603d_epon_llid_arg e;
 	struct rtl9603d_epon_status st;
 	unsigned n;
-	int fd;
+	int fd, ok;
 
 	memset(&in, 0, sizeof(in));
 	in.state = state_name();
 	in.mac = g_cfg.mac;
+	in.reg_events = g_reg_events;
+	in.reg_no_oam_streak = g_reg_no_oam_streak;
+	in.last_reset_reason = g_last_reset_reason;
 	in.link = &g_link;
 	in.ctc = &g_ctc;
 	in.tk = &g_tk;
@@ -350,30 +416,41 @@ static void status_write(void)
 	fd = open(OAMD_STATUS_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
 	if (fd < 0)
 		return;
-	if (write(fd, g_status_buf, n) == (ssize_t)n) {
-		close(fd);
-		if (rename(OAMD_STATUS_TMP, OAMD_STATUS_PATH) != 0)
-			unlink(OAMD_STATUS_TMP);
-	} else {
-		close(fd);
+	ok = (write_all(fd, g_status_buf, n) == 0);
+	if (close(fd) != 0)
+		ok = 0;
+	if (!ok || rename(OAMD_STATUS_TMP, OAMD_STATUS_PATH) != 0)
 		unlink(OAMD_STATUS_TMP);
-	}
 }
 
 static int status_print(void)
 {
 	char buf[512];
 	int fd = open(OAMD_STATUS_PATH, O_RDONLY | O_CLOEXEC);
+	int rc = 0;
 	ssize_t n;
 
 	if (fd < 0) {
 		fprintf(stderr, "oamd is not running (no %s)\n", OAMD_STATUS_PATH);
 		return 1;
 	}
-	while ((n = read(fd, buf, sizeof(buf))) > 0)
-		(void)fwrite(buf, 1, (size_t)n, stdout);
+	for (;;) {
+		n = read(fd, buf, sizeof(buf));
+		if (n == 0)
+			break;
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			rc = 1;
+			break;
+		}
+		if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) {
+			rc = 1;
+			break;
+		}
+	}
 	close(fd);
-	return 0;
+	return rc;
 }
 
 static void line_poll(void)
@@ -396,12 +473,69 @@ static void line_poll(void)
 	}
 }
 
+static void log_reg_event(void)
+{
+	g_reg_events++;
+	g_status_dirty = 1;
+	if (!g_link.up)
+		g_reg_no_oam_streak++;
+	if (g_reg_no_oam_streak <= 3U) {
+		g_last_reg_log_ms = g_now;
+		say("registered with OLT");
+		return;
+	}
+	if (is_pow2_u32(g_reg_no_oam_streak) ||
+	    g_now - g_last_reg_log_ms >= OAMD_STALL_LOG_MS) {
+		char msg[192];
+
+		g_last_reg_log_ms = g_now;
+		snprintf(msg, sizeof(msg),
+			 "STALL: registered %u times with oam_up=0 (reg=%u reason=%s rx=%u tx=%u lost=%u dereg=%u)",
+			 g_reg_no_oam_streak, g_reg_events, g_last_reset_reason,
+			 g_link.cnt.rx, g_link.cnt.tx, g_link.cnt.lost_links,
+			 g_link.cnt.deregistered);
+		say(msg);
+	}
+}
+
+static void check_lost_links(void)
+{
+	char msg[160];
+	uint32_t lost = g_link.cnt.lost_links;
+
+	if (lost == g_last_lost_links)
+		return;
+	g_last_lost_links = lost;
+	g_last_reset_reason = "oam_lost";
+	g_status_dirty = 1;
+	if (lost <= 3U || is_pow2_u32(lost) ||
+	    g_now - g_last_lost_log_ms >= OAMD_STALL_LOG_MS) {
+		g_last_lost_log_ms = g_now;
+		snprintf(msg, sizeof(msg),
+			 "OAM lost-link timeout (lost=%u rx=%u tx=%u reg=%u)",
+			 lost, g_link.cnt.rx, g_link.cnt.tx, g_reg_events);
+		say(msg);
+	}
+}
+
+static void handle_refused(void)
+{
+	g_last_reset_reason = "refused";
+	if (g_cfg.silent_mode) {
+		say("registration refused: silent for 60s");
+		oam_link_refused(&g_link, g_now);
+	} else {
+		say("registration refused by OLT");
+	}
+}
+
 static void line_event(unsigned idx, unsigned ev)
 {
 	if (idx != OAMD_LINK_IDX)
 		return;
 	switch (ev) {
 	case RTL9603D_EPON_EV_LOS:
+		g_last_reset_reason = "los";
 		if (!g_link.los)
 			say("no signal");
 		oam_link_los(&g_link, 1, g_now);
@@ -414,21 +548,30 @@ static void line_event(unsigned idx, unsigned ev)
 		}
 		break;
 	case RTL9603D_EPON_EV_REGISTERED:
-		say("registered with OLT");
+		log_reg_event();
 		break;
 	case RTL9603D_EPON_EV_DEREGISTERED:
+		g_last_reset_reason = "deregistered";
 		say("deregistered by OLT");
 		oam_link_deregistered(&g_link, g_now);
 		break;
 	case RTL9603D_EPON_EV_REFUSED:
-		if (g_cfg.silent_mode) {
-			say("registration refused: silent for 60s");
-			oam_link_refused(&g_link, g_now);
-		} else {
-			say("registration refused by OLT");
-		}
+		handle_refused();
 		break;
 	}
+}
+
+static void add_org_checked(const struct oam_org *o)
+{
+	if (oam_link_org_add(&g_link, o) != 0)
+		say("failed to register org handler (OAM_ORG_MAX exceeded)");
+}
+
+static void sleep_poll_ms(void)
+{
+	struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
+
+	(void)nanosleep(&ts, NULL);
 }
 
 static void on_sig(int sig)
@@ -507,12 +650,20 @@ int main(int argc, char **argv)
 		else
 			say("failed to enable optical laser");
 	} else {
-		(void)drv_laser_set(0);
-		say("optical laser kept OFF (hg323dac.pon.laser!=1)");
+		int lrc = drv_laser_set(0);
+
+		if (lrc < 0)
+			say_rc("warning: failed to confirm optical laser OFF", lrc);
+		else
+			say("optical laser kept OFF (hg323dac.pon.laser!=1)");
 	}
 
-	if (g_cfg.data_hold)
-		(void)drv_oam(OAMD_LINK_IDX, RTL9603D_EPON_OAM_DATA_HOLD);
+	if (g_cfg.data_hold) {
+		int hrc = drv_oam(OAMD_LINK_IDX, RTL9603D_EPON_OAM_DATA_HOLD);
+
+		if (hrc < 0)
+			say_rc("warning: initial DATA_HOLD failed", hrc);
+	}
 
 	for (i = 0; i < 3; i++)
 		local.oui[i] = g_cfg.oam_oui_set ? g_cfg.oam_oui[i] : g_cfg.mac[i];
@@ -538,12 +689,18 @@ int main(int argc, char **argv)
 		g_ctc_cfg.chip_rev = (uint8_t)st.chip_rev;
 
 	g_now = now_ms();
+	last_tick = g_now;
+	last_poll = g_now;
+	last_status = g_now;
+	g_last_reg_log_ms = g_now;
+	g_last_lost_log_ms = g_now;
+	g_last_rx_err_log_ms = g_now;
 	oam_link_init(&g_link, OAMD_LINK_IDX, g_cfg.mac, &local, &g_hw_ops);
 
 	ctc_init(&g_ctc, OAMD_LINK_IDX, g_cfg.mac, &g_ctc_cfg, &g_env_ops);
 	util_note(&g_ctc.u, env_olt_set, NULL);
 	ctc_org(&g_org_ctc, &g_ctc);
-	(void)oam_link_org_add(&g_link, &g_org_ctc);
+	add_org_checked(&g_org_ctc);
 
 	tk_init(&g_tk, g_cfg.mac, g_cfg.tk_fw_set ? g_cfg.tk_fw : NULL,
 		g_cfg.tk_name[0] ? g_cfg.tk_name : NULL);
@@ -552,7 +709,7 @@ int main(int argc, char **argv)
 	util_note(&g_tk.u, env_olt_set, NULL);
 	util_hw(&g_tk.u, env_stats, env_uni_link, NULL);
 	tk_org(&g_org_tk, &g_tk);
-	(void)oam_link_org_add(&g_link, &g_org_tk);
+	add_org_checked(&g_org_tk);
 
 	kt_init(&g_kt);
 	kt_optics(&g_kt, env_optics, NULL);
@@ -560,20 +717,20 @@ int main(int argc, char **argv)
 	util_note(&g_kt.u, env_olt_set, NULL);
 	util_hw(&g_kt.u, env_stats, env_uni_link, NULL);
 	kt_org(&g_org_kt, &g_kt);
-	(void)oam_link_org_add(&g_link, &g_org_kt);
+	add_org_checked(&g_org_kt);
 
 	gcom_org(&g_org_gcom, &g_gcom);
-	(void)oam_link_org_add(&g_link, &g_org_gcom);
+	add_org_checked(&g_org_gcom);
 
 	cortina_init(&g_cortina);
 	util_note(&g_cortina.u, env_olt_set, NULL);
 	cortina_org(&g_org_cortina, &g_cortina);
-	(void)oam_link_org_add(&g_link, &g_org_cortina);
+	add_org_checked(&g_org_cortina);
 
 	pmc_init(&g_pmc);
 	util_note(&g_pmc.u, env_olt_set, NULL);
 	pmc_org(&g_org_pmc, &g_pmc);
-	(void)oam_link_org_add(&g_link, &g_org_pmc);
+	add_org_checked(&g_org_pmc);
 
 	dasan_init(&g_dasan, g_cfg.tk_fw_set ? g_cfg.tk_fw : NULL,
 		   g_cfg.tk_name[0] ? g_cfg.tk_name : "GR6011",
@@ -582,7 +739,7 @@ int main(int argc, char **argv)
 	util_hw(&g_dasan.u, env_stats, env_uni_link, NULL);
 	dasan_llid(&g_dasan, env_llid, NULL);
 	dasan_org(&g_org_dasan, &g_dasan);
-	(void)oam_link_org_add(&g_link, &g_org_dasan);
+	add_org_checked(&g_org_dasan);
 
 	fprintf(stdout,
 		"oamd: started link 0 mac %02x:%02x:%02x:%02x:%02x:%02x ctc_oui %02x:%02x:%02x laser=%d\n",
@@ -599,6 +756,13 @@ int main(int argc, char **argv)
 				    (uint32_t)sizeof(g_rx_buf), &len);
 
 		g_now = now_ms();
+		if (kind < 0) {
+			if (first || g_now - g_last_rx_err_log_ms >= OAMD_ERR_LOG_MS) {
+				g_last_rx_err_log_ms = g_now;
+				say_rc("drv_recv failed", kind);
+			}
+			sleep_poll_ms();
+		}
 		if (first || g_now - last_poll >= OAMD_LINE_POLL_MS) {
 			last_poll = g_now;
 			line_poll();
@@ -614,11 +778,12 @@ int main(int argc, char **argv)
 			report_unanswered();
 		}
 		if (first || g_now - last_tick >= 50U) {
-			int was = oam_disc_done(&g_link.disc);
+			int was = g_link.up;
 
 			last_tick = g_now;
 			oam_link_tick(&g_link, g_now);
-			if (was != oam_disc_done(&g_link.disc))
+			check_lost_links();
+			if (was != g_link.up)
 				g_status_dirty = 1;
 		}
 		if (g_status_dirty || g_now - last_status >= OAMD_STATUS_MS) {
@@ -630,8 +795,12 @@ int main(int argc, char **argv)
 	}
 
 	say("stopping: dropping LLID0 registration");
-	if (g_active == 1)
-		(void)drv_llid_drop(OAMD_LINK_IDX);
+	if (g_active == 1) {
+		int drc = drv_llid_drop(OAMD_LINK_IDX);
+
+		if (drc < 0)
+			say_rc("warning: LLID0 drop on stop failed", drc);
+	}
 	drv_close();
 	unlink(OAMD_STATUS_PATH);
 	return 0;

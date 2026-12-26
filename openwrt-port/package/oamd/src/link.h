@@ -33,6 +33,7 @@
 
 #define OAM_REG_FIRST_MS    1000u       /* light, then the first try */
 #define OAM_REG_RETRY_MS    3000u       /* between tries */
+#define OAM_REG_BACKOFF_MAX_MS 30000u   /* backoff cap after repeated failures */
 #define OAM_REG_SILENT_MS   60000u      /* no try after a refusal */
 #define OAM_ORG_MAX         8
 /* Room for the answers of the extensions to one Information OAMPDU. */
@@ -106,6 +107,7 @@ struct oam_link {
 	uint8_t  loopback;
 	uint8_t  up;                    /* OAM discovery complete, told to the hw */
 	uint8_t  tried;                 /* a registration try since the light */
+	uint8_t  reg_fail_streak;       /* consecutive resets without OAM up */
 	uint8_t  n_org;
 	uint32_t light_ms;              /* light and no OAM since */
 	uint32_t try_ms;                /* the last registration try */

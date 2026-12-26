@@ -4,25 +4,40 @@
 # No vendor calibration blob is stored in git or firmware images.
 # Optical laser TX remains strictly OFF unless explicitly opted in.
 
+# OpenWrt runs this script under BusyBox ash, which supports local.
+# shellcheck disable=SC3043
+# START is read by /etc/rc.common.
+# shellcheck disable=SC2034
 START=98
 
 start() {
-	local target bin="/etc/hg323dac/rtkbosa_k.bin"
+	local target size bin="/etc/hg323dac/rtkbosa_k.bin"
 
-	[ -f "$bin" ] || {
+	if [ ! -f "$bin" ] || [ ! -r "$bin" ]; then
 		logger -t hg323dac-bosa "No local $bin staged; GN25L95 stays read-only (laser OFF)"
 		return 0
-	}
-	[ "$(wc -c < "$bin")" -eq 1024 ] || {
+	fi
+	size=$(wc -c < "$bin" 2>/dev/null | tr -d ' \t\r\n')
+	case "$size" in
+	1024) ;;
+	*)
 		logger -t hg323dac-bosa "$bin size != 1024 bytes; refusing to load"
 		return 0
-	}
+		;;
+	esac
 
 	target="/sys/kernel/debug/i2c/i2c-0/0-0050/init_from_bin"
-	[ -w "$target" ] || target=$(find /sys/kernel/debug -name init_from_bin 2>/dev/null | head -n1)
-	[ -n "$target" ] || return 0
+	if [ ! -w "$target" ]; then
+		target=$(find /sys/kernel/debug -name init_from_bin 2>/dev/null | head -n1)
+	fi
+	if [ -z "$target" ] || [ ! -w "$target" ]; then
+		logger -t hg323dac-bosa "GN25L95 init_from_bin debugfs entry absent; leaving laser OFF"
+		return 0
+	fi
 
-	cat "$bin" > "$target" 2>/dev/null && \
-		logger -t hg323dac-bosa "GN25L95 initialized from $bin (laser OFF)" || \
+	if cat "$bin" > "$target" 2>/dev/null; then
+		logger -t hg323dac-bosa "GN25L95 initialized from $bin (laser OFF)"
+	else
 		logger -t hg323dac-bosa "GN25L95 init_from_bin failed"
+	fi
 }

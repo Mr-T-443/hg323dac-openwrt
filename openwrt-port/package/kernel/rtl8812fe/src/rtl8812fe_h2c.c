@@ -202,13 +202,16 @@ enum rtl8812fe_h2c_status rtl8812fe_h2c_box_regs(
 
 u8 rtl8812fe_h2c_rssi_from_dbm(int rssi_dbm)
 {
-	long pwdb = (long)rssi_dbm + RTL8812FE_H2C_RSSI_OFFSET_DBM;
+	const int min_dbm = -RTL8812FE_H2C_RSSI_OFFSET_DBM;
+	const int max_dbm = (int)RTL8812FE_H2C_MAX_RSSI -
+			    RTL8812FE_H2C_RSSI_OFFSET_DBM;
 
-	if (pwdb <= 0L)
+	/* Compare before arithmetic to avoid signed long overflow on 32-bit MIPS. */
+	if (rssi_dbm <= min_dbm)
 		return 0U;
-	if (pwdb >= (long)RTL8812FE_H2C_MAX_RSSI)
+	if (rssi_dbm >= max_dbm)
 		return (u8)RTL8812FE_H2C_MAX_RSSI;
-	return (u8)pwdb;
+	return (u8)(rssi_dbm - min_dbm);
 }
 
 enum rtl8812fe_h2c_status rtl8812fe_h2c_encode_rssi(

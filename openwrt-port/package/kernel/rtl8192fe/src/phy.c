@@ -11,8 +11,11 @@
 
 u32 rtl92fe_get_bb_reg(struct rtl92fe_priv *priv, u16 reg, u32 mask)
 {
-	u32 val = rtl_r32(priv, reg);
+	u32 val;
 
+	if (!mask)
+		return 0;
+	val = rtl_r32(priv, reg);
 	if (mask == 0xffffffffu)
 		return val;
 	return (val & mask) >> __ffs(mask);
@@ -22,6 +25,8 @@ void rtl92fe_set_bb_reg(struct rtl92fe_priv *priv, u16 reg, u32 mask, u32 val)
 {
 	u32 orig, shift;
 
+	if (!mask)
+		return;
 	if (mask == 0xffffffffu) {
 		rtl_w32(priv, reg, val);
 		return;
@@ -35,8 +40,11 @@ void rtl92fe_set_bb_reg(struct rtl92fe_priv *priv, u16 reg, u32 mask, u32 val)
 u32 rtl92fe_get_rf_reg(struct rtl92fe_priv *priv, u8 path, u8 addr, u32 mask)
 {
 	u16 base = (path == 0) ? 0x2800u : 0x2c00u;
-	u32 val = rtl_r32(priv, base + ((addr & 0xffu) << 2)) & 0x000fffffu;
+	u32 val;
 
+	if (!mask)
+		return 0;
+	val = rtl_r32(priv, base + ((addr & 0xffu) << 2)) & 0x000fffffu;
 	if (mask == 0x000fffffu || mask == 0xffffffffu)
 		return val;
 	return (val & mask) >> __ffs(mask);
@@ -47,6 +55,8 @@ void rtl92fe_set_rf_reg(struct rtl92fe_priv *priv, u8 path, u8 addr, u32 mask, u
 	u16 pi_reg = (path == 0) ? REG_FPGA0_XA_LSSI_PARA : REG_FPGA0_XB_LSSI_PARA;
 
 	mask &= 0x000fffffu;
+	if (!mask)
+		return;
 	if (mask != 0x000fffffu) {
 		u32 orig = rtl92fe_get_rf_reg(priv, path, addr, 0x000fffffu);
 		u32 shift = __ffs(mask);
@@ -114,6 +124,11 @@ static void rtl92fe_ramp_xcap(struct rtl92fe_priv *priv, int org, u8 target_xcap
 	}
 }
 
+static bool rtl92fe_reg32_invalid(u32 val)
+{
+	return val == 0xffffffffu || val == RTL92FE_PWR_GATED32;
+}
+
 static int rtl92fe_program_xcap(struct rtl92fe_priv *priv, u8 target_xcap)
 {
 	u32 raw1, raw2, rb1, rb2;
@@ -123,14 +138,15 @@ static int rtl92fe_program_xcap(struct rtl92fe_priv *priv, u8 target_xcap)
 		return -EIO;
 
 	raw1 = rtl_r32(priv, REG_AFE_CTRL1);
-	if (raw1 == 0xffffffffu)
+	if (rtl92fe_reg32_invalid(raw1))
 		return -EIO;
 	org = (raw1 & 0x7e000000u) >> 25;
 	rtl92fe_ramp_xcap(priv, org, target_xcap);
 
 	raw1 = rtl_r32(priv, REG_AFE_CTRL1);
 	raw2 = rtl_r32(priv, REG_AFE_CTRL2);
-	if (raw1 == 0xffffffffu || raw2 == 0xffffffffu || pci_channel_offline(priv->pdev))
+	if (rtl92fe_reg32_invalid(raw1) || rtl92fe_reg32_invalid(raw2) ||
+	    pci_channel_offline(priv->pdev))
 		return -EIO;
 	rb1 = (raw1 & 0x7e000000u) >> 25;
 	rb2 = (raw2 & 0x0000007eu) >> 1;
@@ -259,7 +275,7 @@ static int rtl92fe_lck_calibrate(struct rtl92fe_priv *priv)
 		u16 rf_base_reg = 0x2800u + (0x18u << 2);
 
 		if (pci_channel_offline(priv->pdev) ||
-		    rtl_r32(priv, rf_base_reg) == 0xffffffffu) {
+		    rtl92fe_reg32_invalid(rtl_r32(priv, rf_base_reg))) {
 			priv->lck_ok = false;
 			return -EIO;
 		}
@@ -594,10 +610,16 @@ static void rtl92fe_thermal_update_offsets(struct rtl92fe_priv *priv, u8 avg)
 
 void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
 {
+	u32 rf42;
 	u8 val, avg;
 
 	if (!priv->running || !priv->hw_started || priv->scanning ||
-	    !priv->cal_loaded || !priv->cal.ther)
+	    !priv->cal_loaded || !priv->cal.ther ||
+	    pci_channel_offline(priv->pdev))
+		return;
+
+	rf42 = rtl_r32(priv, 0x2800u + (RTL92FE_RF_THER_REG << 2));
+	if (rtl92fe_reg32_invalid(rf42))
 		return;
 
 	if (!priv->ther_triggered) {
@@ -608,8 +630,8 @@ void rtl92fe_thermal_track(struct rtl92fe_priv *priv)
 		return;
 	}
 
-	val = (u8)rtl92fe_get_rf_reg(priv, 0, RTL92FE_RF_THER_REG,
-				     RTL92FE_RF_THER_VAL_MASK);
+	val = (u8)((rf42 & RTL92FE_RF_THER_VAL_MASK) >>
+		   __ffs(RTL92FE_RF_THER_VAL_MASK));
 	rtl92fe_set_rf_reg(priv, 0, RTL92FE_RF_THER_REG,
 			   RTL92FE_RF_THER_TRIG_MASK, RTL92FE_RF_THER_TRIG_VAL);
 	if (!val)

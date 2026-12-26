@@ -11,7 +11,7 @@
 static int rtl8812fe_stats_show(struct seq_file *s, void *unused)
 {
 	const struct rtl8812fe_debugfs *dbg = s->private;
-	struct rtl8812fe_dbg_snapshot snap;
+	struct rtl8812fe_dbg_snapshot snap = { 0 };
 
 	(void)unused;
 	if (!dbg || !dbg->snapshot)
@@ -93,7 +93,7 @@ static int rtl8812fe_igi_get(void *data, u64 *val)
 {
 	const struct rtl8812fe_debugfs *dbg = data;
 
-	if (!dbg || !dbg->igi_get)
+	if (!dbg || !dbg->igi_get || !val)
 		return -ENODEV;
 	return dbg->igi_get(dbg->ctx, val);
 }

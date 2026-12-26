@@ -28,8 +28,12 @@ struct rtl92fe_fw_hdr {
 
 static bool rtl92fe_bar_dead(struct rtl92fe_priv *priv, u16 reg)
 {
-	return pci_channel_offline(priv->pdev) ||
-	       rtl_r32(priv, reg & (u16)~3u) == 0xffffffffu;
+	u32 val;
+
+	if (pci_channel_offline(priv->pdev))
+		return true;
+	val = rtl_r32(priv, reg & (u16)~3u);
+	return val == 0xffffffffu || val == RTL92FE_PWR_GATED32;
 }
 
 static int rtl92fe_poll8(struct rtl92fe_priv *priv, u16 reg, u8 mask, u8 target,
@@ -189,22 +193,9 @@ int rtl92fe_reset_dirty_hw(struct rtl92fe_priv *priv)
 	return rtl92fe_power_off(priv);
 }
 
-int rtl92fe_init_pon(struct rtl92fe_priv *priv, int clk_mhz)
+static int rtl92fe_pon_cardemu_to_act(struct rtl92fe_priv *priv)
 {
-	u32 v32;
-	u16 w;
-	int round, rc;
-
-	rtl_w8(priv, REG_RSV_CTRL, 0x00);
-
-	v32 = rtl_r32(priv, REG_AFE_CTRL5) & ~REF_SEL_MASK;
-	v32 |= ((clk_mhz == 25) ? 1u : 0u) << REF_SEL_SHIFT;
-	rtl_w32(priv, REG_AFE_CTRL5, v32);
-
-	/* CARDDIS_TO_CARDEMU (PCIe) */
-	rtl_rmw8(priv, 0x0005, BIT(3) | BIT(7), 0x00);
-	rtl_rmw8(priv, 0x0005, BIT(3) | BIT(4), 0x00);
-	rtl_w8(priv, 0x0301, 0x00);
+	int rc;
 
 	/* CARDEMU_TO_ACT (PCIe) */
 	rtl_rmw8(priv, 0x0005, BIT(4) | BIT(3) | BIT(2), 0x00);
@@ -239,25 +230,58 @@ int rtl92fe_init_pon(struct rtl92fe_priv *priv, int clk_mhz)
 	rtl_rmw8(priv, 0x0097, BIT(5), BIT(5));
 	rtl_w8(priv, 0x00dc, 0xc4);
 	rtl_rmw8(priv, 0x001c, BIT(7), 0x00);
+	return 0;
+}
+
+static int rtl92fe_pon_wait_pw_ctrl(struct rtl92fe_priv *priv)
+{
+	int round;
+
+	for (round = 0; round < 10000; round++) {
+		u32 v32 = rtl_r32(priv, REG_SYS_PW_CTRL);
+
+		if (v32 == 0xffffffffu || v32 == RTL92FE_PWR_GATED32 ||
+		    pci_channel_offline(priv->pdev)) {
+			pci_err(priv->pdev, "InitPON PW_CTRL BAR inaccessible\n");
+			return -EIO;
+		}
+		/* 0x00020000 overlaps bit 1 of 0xea; gated check above runs first. */
+		if (v32 & 0x00020000u)
+			return 0;
+		udelay(10);
+	}
+	pci_err(priv->pdev, "InitPON PW_CTRL 0x20000 wait timeout\n");
+	return -ETIMEDOUT;
+}
+
+int rtl92fe_init_pon(struct rtl92fe_priv *priv, int clk_mhz)
+{
+	u32 v32;
+	u16 w;
+	int rc;
+
+	rtl_w8(priv, REG_RSV_CTRL, 0x00);
+
+	v32 = rtl_r32(priv, REG_AFE_CTRL5) & ~REF_SEL_MASK;
+	v32 |= ((clk_mhz == 25) ? 1u : 0u) << REF_SEL_SHIFT;
+	rtl_w32(priv, REG_AFE_CTRL5, v32);
+
+	/* CARDDIS_TO_CARDEMU (PCIe) */
+	rtl_rmw8(priv, 0x0005, BIT(3) | BIT(7), 0x00);
+	rtl_rmw8(priv, 0x0005, BIT(3) | BIT(4), 0x00);
+	rtl_w8(priv, 0x0301, 0x00);
+
+	rc = rtl92fe_pon_cardemu_to_act(priv);
+	if (rc)
+		return rc;
 
 	/* Post-pwrseq InitPON8192FE */
 	rtl_rmw8(priv, REG_AFE_CTRL1, BIT(0), BIT(0));
 	w = (rtl_r16(priv, REG_SYS_PW_CTRL) & 0xe7ffu) | 0x0800u;
 	rtl_w16(priv, REG_SYS_PW_CTRL, w);
-	for (round = 0; round < 10000; round++) {
-		v32 = rtl_r32(priv, REG_SYS_PW_CTRL);
-		if (v32 == 0xffffffffu || pci_channel_offline(priv->pdev)) {
-			pci_err(priv->pdev, "InitPON PW_CTRL BAR inaccessible\n");
-			return -EIO;
-		}
-		if (v32 & 0x00020000u)
-			break;
-		udelay(10);
-	}
-	if (round >= 10000) {
-		pci_err(priv->pdev, "InitPON PW_CTRL 0x20000 wait timeout\n");
-		return -ETIMEDOUT;
-	}
+	rc = rtl92fe_pon_wait_pw_ctrl(priv);
+	if (rc)
+		return rc;
 
 	w = rtl_r16(priv, REG_SYS_PW_CTRL) & 0x7fffu;
 	rtl_w16(priv, REG_SYS_PW_CTRL, w);
@@ -283,47 +307,39 @@ int rtl92fe_init_pon(struct rtl92fe_priv *priv, int clk_mhz)
 	return 0;
 }
 
-int rtl92fe_load_fw(struct rtl92fe_priv *priv, const char *name)
+static int rtl92fe_fw_validate(struct rtl92fe_priv *priv,
+			       const struct firmware *fw, const char *name,
+			       const struct rtl92fe_fw_hdr **hdr_out,
+			       const u8 **payload_out, size_t *len_out)
 {
-	const struct firmware *fw = NULL;
 	const struct rtl92fe_fw_hdr *hdr;
-	const u8 *payload;
-	size_t payload_len, i;
-	u32 addr, verify_err = 0;
-	u8 page, tmp;
-	int rc, wait;
-
-	rc = request_firmware(&fw, name, &priv->pdev->dev);
-	if (rc) {
-		pci_err(priv->pdev, "request_firmware(%s) failed: %d\n", name, rc);
-		return rc;
-	}
+	size_t payload_len;
 
 	if (fw->size <= FW_HDR_SIZE) {
 		pci_err(priv->pdev, "firmware %s too small (%zu B)\n", name, fw->size);
-		release_firmware(fw);
 		return -EINVAL;
 	}
-
 	hdr = (const struct rtl92fe_fw_hdr *)fw->data;
 	if ((le16_to_cpu(hdr->signature) & 0xfff0u) != 0x92f0u) {
 		pci_err(priv->pdev, "unexpected FW signature 0x%04x\n",
 			le16_to_cpu(hdr->signature));
-		release_firmware(fw);
 		return -EINVAL;
 	}
-
 	payload_len = le16_to_cpu(hdr->ramcodesize);
 	if (payload_len == 0 || payload_len > 8 * FW_PAGE_SIZE ||
 	    fw->size != FW_HDR_SIZE + payload_len) {
 		pci_err(priv->pdev, "invalid FW size (%zu B, hdr ramcodesize=%zu B)\n",
 			fw->size, payload_len);
-		release_firmware(fw);
 		return -EINVAL;
 	}
+	*hdr_out = hdr;
+	*payload_out = fw->data + FW_HDR_SIZE;
+	*len_out = payload_len;
+	return 0;
+}
 
-	payload = fw->data + FW_HDR_SIZE;
-
+static int rtl92fe_fw_begin_dl(struct rtl92fe_priv *priv)
+{
 	rtl_w8(priv, REG_8051FW_CTRL, 0x00);
 	rtl_w8(priv, REG_8051FW_CTRL + 1, 0x01);
 	rtl_w8(priv, REG_SYS_FUNC_EN + 1, rtl_r8(priv, REG_SYS_FUNC_EN + 1) | BIT(2));
@@ -332,64 +348,129 @@ int rtl92fe_load_fw(struct rtl92fe_priv *priv, const char *name)
 	usleep_range(1000, 1500);
 	rtl_w32(priv, REG_8051FW_CTRL, rtl_r32(priv, REG_8051FW_CTRL) & 0xfff0ffffu);
 	usleep_range(1000, 1500);
+	if (rtl92fe_bar_dead(priv, REG_8051FW_CTRL)) {
+		pci_err(priv->pdev, "FW download BAR inaccessible before upload\n");
+		return -EIO;
+	}
+	return 0;
+}
+
+static void rtl92fe_fw_step_page(struct rtl92fe_priv *priv, u32 *addr, u8 *page,
+				 size_t next_i, size_t payload_len)
+{
+	if (*addr == FW_START_ADDR_92F + FW_PAGE_SIZE && next_i < payload_len) {
+		(*page)++;
+		*addr = FW_START_ADDR_92F;
+		rtl_w8(priv, REG_8051FW_CTRL + 2, *page);
+	}
+}
+
+static void rtl92fe_fw_write_pages(struct rtl92fe_priv *priv,
+				   const u8 *payload, size_t payload_len)
+{
+	u32 addr = FW_START_ADDR_92F;
+	u8 page = 0;
+	size_t i;
 
 	/* Upload via 4 KiB pages at 0x4000 */
-	page = 0;
-	addr = FW_START_ADDR_92F;
 	rtl_w8(priv, REG_8051FW_CTRL + 2, page);
-	for (i = 0; i < payload_len; ) {
-		if (i + 4 <= payload_len) {
-			rtl_w32(priv, addr, le32_to_cpup((const __le32 *)(payload + i)));
-			addr += 4;
-			i += 4;
-			if (addr == FW_START_ADDR_92F + FW_PAGE_SIZE && i < payload_len) {
-				page++;
-				addr = FW_START_ADDR_92F;
-				rtl_w8(priv, REG_8051FW_CTRL + 2, page);
-			}
-		} else {
-			rtl_w8(priv, addr, payload[i]);
-			addr++;
-			i++;
-		}
+	for (i = 0; i + 4 <= payload_len; i += 4) {
+		rtl_w32(priv, addr, le32_to_cpup((const __le32 *)(payload + i)));
+		addr += 4;
+		rtl92fe_fw_step_page(priv, &addr, &page, i + 4, payload_len);
 	}
+	for (; i < payload_len; i++)
+		rtl_w8(priv, addr++, payload[i]);
+}
 
-	rc = rtl92fe_poll8(priv, REG_8051FW_CTRL, BIT_FWDL_CHK_RPT,
-			  BIT_FWDL_CHK_RPT, 2000);
-	if (rc) {
-		pci_err(priv->pdev, "FW download checksum not ready: %d\n", rc);
-		release_firmware(fw);
-		return rc;
-	}
+static int rtl92fe_fw_verify_pages(struct rtl92fe_priv *priv,
+				   const u8 *payload, size_t payload_len)
+{
+	u32 addr = FW_START_ADDR_92F;
+	u32 verify_err = 0;
+	u8 page = 0;
+	size_t i;
+
 	rtl_w8(priv, REG_8051FW_CTRL + 2, rtl_r8(priv, REG_8051FW_CTRL + 2) & ~0x07);
 	usleep_range(1000, 1500);
-	page = 0;
-	addr = FW_START_ADDR_92F;
 	for (i = 0; i + 4 <= payload_len; i += 4) {
 		u32 exp = le32_to_cpup((const __le32 *)(payload + i));
-		u32 got = rtl_r32(priv, addr);
 
-		if (got != exp)
+		if (rtl_r32(priv, addr) != exp)
 			verify_err++;
 		addr += 4;
-		if (addr == FW_START_ADDR_92F + FW_PAGE_SIZE && i + 4 < payload_len) {
-			page++;
-			addr = FW_START_ADDR_92F;
-			rtl_w8(priv, REG_8051FW_CTRL + 2, page);
-		}
+		rtl92fe_fw_step_page(priv, &addr, &page, i + 4, payload_len);
 	}
-
 	for (; i < payload_len; i++) {
 		if (rtl_r8(priv, addr++) != payload[i])
 			verify_err++;
 	}
-
 	if (verify_err || rtl92fe_bar_dead(priv, REG_8051FW_CTRL)) {
 		pci_err(priv->pdev, "FW SRAM readback failed (mismatches=%u)\n",
 			verify_err);
-		release_firmware(fw);
 		return -EIO;
 	}
+	return 0;
+}
+
+static int rtl92fe_fw_wait_ready(struct rtl92fe_priv *priv, const char *name,
+				 const struct rtl92fe_fw_hdr *hdr,
+				 int *wait_out)
+{
+	u8 tmp = 0;
+	int wait;
+
+	for (wait = 0; wait < 200; wait++) {
+		u32 fw_ctrl = rtl_r32(priv, REG_8051FW_CTRL);
+
+		if (fw_ctrl == 0xffffffffu || fw_ctrl == RTL92FE_PWR_GATED32 ||
+		    pci_channel_offline(priv->pdev)) {
+			pci_err(priv->pdev, "FW %s boot BAR inaccessible\n", name);
+			return -EIO;
+		}
+		tmp = (u8)fw_ctrl;
+		/* BIT_WINTINI_RDY overlaps bit 6 of 0xea; gated check runs first. */
+		if (tmp & BIT_WINTINI_RDY) {
+			*wait_out = wait;
+			return 0;
+		}
+		usleep_range(5000, 6000);
+	}
+	pci_err(priv->pdev, "FW %s v%u.%u WINTINI_RDY timeout (0x80=0x%02x)\n",
+		name, le16_to_cpu(hdr->version), hdr->subversion, tmp);
+	return -ETIMEDOUT;
+}
+
+int rtl92fe_load_fw(struct rtl92fe_priv *priv, const char *name)
+{
+	const struct firmware *fw = NULL;
+	const struct rtl92fe_fw_hdr *hdr;
+	const u8 *payload;
+	size_t payload_len;
+	int rc, wait = 0;
+	u8 tmp;
+
+	rc = request_firmware(&fw, name, &priv->pdev->dev);
+	if (rc) {
+		pci_err(priv->pdev, "request_firmware(%s) failed: %d\n", name, rc);
+		return rc;
+	}
+	rc = rtl92fe_fw_validate(priv, fw, name, &hdr, &payload, &payload_len);
+	if (rc)
+		goto out;
+	rc = rtl92fe_fw_begin_dl(priv);
+	if (rc)
+		goto out;
+	rtl92fe_fw_write_pages(priv, payload, payload_len);
+	rc = rtl92fe_poll8(priv, REG_8051FW_CTRL, BIT_FWDL_CHK_RPT,
+			   BIT_FWDL_CHK_RPT, 2000);
+	if (rc) {
+		pci_err(priv->pdev, "FW download checksum not ready: %d\n", rc);
+		goto out;
+	}
+	rc = rtl92fe_fw_verify_pages(priv, payload, payload_len);
+	if (rc)
+		goto out;
 
 	tmp = rtl_r8(priv, REG_8051FW_CTRL) & ~BIT_MCUFWDL_EN;
 	tmp |= BIT_MCUFWDL_RDY;
@@ -403,31 +484,80 @@ int rtl92fe_load_fw(struct rtl92fe_priv *priv, const char *name)
 	rtl_w8(priv, REG_RSV_CTRL + 1, rtl_r8(priv, REG_RSV_CTRL + 1) | BIT(0));
 	rtl_w8(priv, REG_SYS_FUNC_EN + 1, rtl_r8(priv, REG_SYS_FUNC_EN + 1) | BIT(2));
 
-	for (wait = 0; wait < 200; wait++) {
-		u32 fw_ctrl = rtl_r32(priv, REG_8051FW_CTRL);
-
-		if (fw_ctrl == 0xffffffffu || pci_channel_offline(priv->pdev)) {
-			pci_err(priv->pdev, "FW %s boot BAR inaccessible\n", name);
-			release_firmware(fw);
-			return -EIO;
-		}
-		tmp = (u8)fw_ctrl;
-		if (tmp & BIT_WINTINI_RDY)
-			break;
-		usleep_range(5000, 6000);
-	}
-
-	if (!(tmp & BIT_WINTINI_RDY)) {
-		pci_err(priv->pdev, "FW %s v%u.%u WINTINI_RDY timeout (0x80=0x%02x)\n",
-			name, le16_to_cpu(hdr->version), hdr->subversion, tmp);
-		release_firmware(fw);
-		return -ETIMEDOUT;
-	}
-
+	rc = rtl92fe_fw_wait_ready(priv, name, hdr, &wait);
+	if (rc)
+		goto out;
 	pci_info(priv->pdev, "FW %s v%u.%u loaded (%zu B, boot=%d ms)\n",
 		 name, le16_to_cpu(hdr->version), hdr->subversion, fw->size, wait * 5);
-
+out:
 	release_firmware(fw);
+	return rc;
+}
+
+static bool rtl92fe_cal_header_valid(const struct rtl92fe_cal_blob *cal)
+{
+	return memcmp(cal->magic, R15_CAL_MAGIC, 4) == 0 &&
+	       le16_to_cpu(cal->version) == R15_CAL_VERSION &&
+	       le16_to_cpu(cal->total_len) == R15_CAL_LEN &&
+	       !le16_to_cpu(cal->flags) && !cal->rsvd && !le16_to_cpu(cal->rsvd2);
+}
+
+static bool rtl92fe_cal_fields_valid(const struct rtl92fe_cal_blob *cal)
+{
+	return le16_to_cpu(cal->rfe_type) == 3 && cal->regd_etsi == 1 &&
+	       cal->tx2path == 1 && cal->ther >= 7 && cal->ther <= 50 &&
+	       cal->xcap >= 1 && cal->xcap < 0x3f;
+}
+
+static int rtl92fe_cal_power_valid(const struct rtl92fe_cal_blob *cal,
+				   int *bad_ch_out)
+{
+	int i;
+
+	for (i = 0; i < 14; i++) {
+		if (cal->cck_a[i] > 0x3f || cal->cck_b[i] > 0x3f ||
+		    cal->ht40_1s_a[i] > 0x3f || cal->ht40_1s_b[i] > 0x3f) {
+			*bad_ch_out = i + 1;
+			return -EINVAL;
+		}
+	}
+	return 0;
+}
+
+static int rtl92fe_cal_validate(struct rtl92fe_priv *priv,
+				const struct firmware *fw, const char *name,
+				const struct rtl92fe_cal_blob **cal_out)
+{
+	const struct rtl92fe_cal_blob *cal;
+	u32 crc_calc, crc_stored;
+	int bad_ch = 0;
+
+	if (fw->size != R15_CAL_LEN) {
+		pci_err(priv->pdev, "cal %s bad size %zu (expected %u)\n",
+			name, fw->size, R15_CAL_LEN);
+		return -EINVAL;
+	}
+	cal = (const struct rtl92fe_cal_blob *)fw->data;
+	if (!rtl92fe_cal_header_valid(cal)) {
+		pci_err(priv->pdev, "cal %s invalid header\n", name);
+		return -EINVAL;
+	}
+	crc_calc = crc32_le(~0u, fw->data, R15_CAL_LEN - 4) ^ ~0u;
+	crc_stored = le32_to_cpu(cal->crc32);
+	if (crc_calc != crc_stored) {
+		pci_err(priv->pdev, "cal %s CRC32 mismatch\n", name);
+		return -EINVAL;
+	}
+	if (!rtl92fe_cal_fields_valid(cal)) {
+		pci_err(priv->pdev, "cal %s out-of-range fields\n", name);
+		return -EINVAL;
+	}
+	if (rtl92fe_cal_power_valid(cal, &bad_ch)) {
+		pci_err(priv->pdev, "cal %s invalid power index at ch%d\n",
+			name, bad_ch);
+		return -EINVAL;
+	}
+	*cal_out = cal;
 	return 0;
 }
 
@@ -435,57 +565,16 @@ int rtl92fe_load_cal(struct rtl92fe_priv *priv, const char *name)
 {
 	const struct firmware *fw = NULL;
 	const struct rtl92fe_cal_blob *cal;
-	u32 crc_calc, crc_stored;
-	int i, rc;
+	int rc;
 
 	rc = request_firmware(&fw, name, &priv->pdev->dev);
 	if (rc) {
 		pci_err(priv->pdev, "request_firmware(%s) failed: %d\n", name, rc);
 		return rc;
 	}
-
-	if (fw->size != R15_CAL_LEN) {
-		pci_err(priv->pdev, "cal %s bad size %zu (expected %u)\n",
-			name, fw->size, R15_CAL_LEN);
-		rc = -EINVAL;
+	rc = rtl92fe_cal_validate(priv, fw, name, &cal);
+	if (rc)
 		goto out;
-	}
-
-	cal = (const struct rtl92fe_cal_blob *)fw->data;
-	if (memcmp(cal->magic, R15_CAL_MAGIC, 4) != 0 ||
-	    le16_to_cpu(cal->version) != R15_CAL_VERSION ||
-	    le16_to_cpu(cal->total_len) != R15_CAL_LEN ||
-	    le16_to_cpu(cal->flags) || cal->rsvd || le16_to_cpu(cal->rsvd2)) {
-		pci_err(priv->pdev, "cal %s invalid header\n", name);
-		rc = -EINVAL;
-		goto out;
-	}
-
-	crc_calc = crc32_le(~0u, fw->data, R15_CAL_LEN - 4) ^ ~0u;
-	crc_stored = le32_to_cpu(cal->crc32);
-	if (crc_calc != crc_stored) {
-		pci_err(priv->pdev, "cal %s CRC32 mismatch\n", name);
-		rc = -EINVAL;
-		goto out;
-	}
-
-	if (le16_to_cpu(cal->rfe_type) != 3 || cal->regd_etsi != 1 ||
-	    cal->tx2path != 1 || cal->ther < 7 || cal->ther > 50 ||
-	    cal->xcap < 1 || cal->xcap >= 0x3f) {
-		pci_err(priv->pdev, "cal %s out-of-range fields\n", name);
-		rc = -EINVAL;
-		goto out;
-	}
-
-	for (i = 0; i < 14; i++) {
-		if (cal->cck_a[i] > 0x3f || cal->cck_b[i] > 0x3f ||
-		    cal->ht40_1s_a[i] > 0x3f || cal->ht40_1s_b[i] > 0x3f) {
-			pci_err(priv->pdev, "cal %s invalid power index at ch%d\n",
-				name, i + 1);
-			rc = -EINVAL;
-			goto out;
-		}
-	}
 
 	/* These OEM fields are preserved in v1 but are not programmed. */
 	if (cal->kfree_en || cal->pa_type || cal->tssi_en)
@@ -493,11 +582,9 @@ int rtl92fe_load_cal(struct rtl92fe_priv *priv, const char *name)
 
 	memcpy(&priv->cal, cal, sizeof(priv->cal));
 	priv->cal_loaded = true;
-	rc = 0;
 	pci_info(priv->pdev, "loaded %s (RFE=%u ther=%u xcap=%u tx2path=%u)\n",
 		 name, le16_to_cpu(priv->cal.rfe_type), priv->cal.ther,
 		 priv->cal.xcap, priv->cal.tx2path);
-
 out:
 	release_firmware(fw);
 	return rc;

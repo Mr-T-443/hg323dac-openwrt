@@ -37,7 +37,8 @@ static bool ranges_overlap(const u8 *a, size_t a_len, const u8 *b, size_t b_len)
 		return false;
 	if (a_len - 1U > ~(uintptr_t)0 - as || b_len - 1U > ~(uintptr_t)0 - bs)
 		return true;
-	return as < bs + b_len && bs < as + a_len;
+	/* Use inclusive ends so ranges ending at UINTPTR_MAX never wrap to 0. */
+	return as <= bs + (b_len - 1U) && bs <= as + (a_len - 1U);
 }
 
 static bool cfg_ops_valid(const struct rtl8812fe_txpage_ops *ops)

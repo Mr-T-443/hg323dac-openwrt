@@ -854,6 +854,32 @@ static void run_flag_stall_recovery_check(void)
 	assert(x.l.reg_fail_streak == 0u);
 }
 
+/* One early answer followed by a missed RX used to suppress two ticks. */
+static void run_keepalive_check(uint32_t base)
+{
+	struct oam_disc d;
+	const struct oam_info info = { .version = 1 };
+	uint32_t first = base + 10u;
+
+	oam_disc_init(&d, &info);
+	oam_disc_link(&d, 1, base);
+	assert(!oam_disc_tick(&d, base));
+	oam_disc_rx(&d, OAM_F_LOCAL_STABLE, &info, 1, first);
+	assert(oam_disc_tick(&d, first));
+	oam_disc_sent(&d, OAM_CODE_INFO, first);
+	assert(!oam_disc_tick(&d, base + 1000u));
+	assert(oam_disc_tick(&d, first + 1000u));
+	/* A failed send leaves the deadline due until the next success. */
+	assert(oam_disc_tick(&d, first + 1050u));
+	oam_disc_sent(&d, OAM_CODE_INFO, first + 1050u);
+	oam_disc_sent(&d, OAM_CODE_ORG, first + 1900u);
+	assert(!oam_disc_tick(&d, first + 2049u));
+	assert(oam_disc_tick(&d, first + 2050u));
+	oam_disc_sent(&d, OAM_CODE_INFO, first + 2050u);
+	assert(!oam_disc_tick(&d, first + OAM_LOST_LINK_MS));
+	assert(d.state == OAM_DISC_PASSIVE_WAIT);
+}
+
 static void run_deterministic_edge_checks(void)
 {
 	uint32_t pid = 0;
@@ -885,6 +911,8 @@ int main(int argc, char **argv)
 		scale = (v > 0ul && v <= 10ul) ? (uint32_t)v : 1u;
 	}
 	run_deterministic_edge_checks();
+	run_keepalive_check(0u);
+	run_keepalive_check(UINT32_MAX - 500u);
 	run_flag_stall_recovery_check();
 	run_pdu_fuzz(DEFAULT_PDU_ITERS * scale);
 	run_ctc_fuzz(DEFAULT_CTC_ITERS * scale);

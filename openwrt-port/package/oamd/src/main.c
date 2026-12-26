@@ -2,7 +2,7 @@
 /*
  * oamd -- IEEE 802.3ah EPON OAM daemon for DIGISOL DG-GR6011 (RTL9603CVD).
  *
- * Reuses untouched odi-oss PR #578 protocol modules (pdu.c, disc.c, link.c,
+ * Reuses odi-oss PR #578 protocol modules (pdu.c, disc.c, link.c,
  * status.c, oui/{ctc,tk,kt,pmc,dasan,gcom,cortina,util}.c) over /dev/pon0epon.
  * Reads epon_mac and laser opt-in from /etc/config/gr6011 via UCI.
  *

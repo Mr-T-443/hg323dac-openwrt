@@ -51,8 +51,7 @@ struct oam_disc {
 	struct oam_info local;
 	struct oam_info remote;         /* the peer Local Information TLV */
 	uint32_t rx_ms;                 /* arrival of the last OAMPDU */
-	uint32_t period_ms;             /* start of the current pdu_timer period */
-	uint8_t  sent_in_period;
+	uint32_t last_info_tx_ms;       /* last successful Information TX, or link change */
 	uint8_t  info_due;              /* send one now, the timer aside */
 	uint32_t completions;           /* entries into SEND_ANY */
 	uint32_t lost_links;            /* expiries of the lost-link timer */

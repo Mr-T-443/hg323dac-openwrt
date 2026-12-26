@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=oamd
 PKG_VERSION:=24.0
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 PKG_LICENSE:=GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -17,9 +17,9 @@ define Package/oamd
 endef
 
 define Package/oamd/description
-  Lightweight C11 IEEE 802.3ah EPON OAM daemon using untouched odi-oss PR #578
+  Lightweight C11 IEEE 802.3ah EPON OAM daemon using odi-oss PR #578
   protocol modules with a /dev/pon0epon transport and UCI configuration
-  (/etc/config/gr6011). Optical laser TX stays OFF unless explicitly opted in.
+  (/etc/config/hg323dac). Optical laser TX stays OFF unless explicitly opted in.
 endef
 
 define Build/Compile

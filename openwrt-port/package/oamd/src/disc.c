@@ -103,8 +103,7 @@ void oam_disc_link(struct oam_disc *d, int ok, uint32_t now_ms)
 	d->link_ok = (uint8_t)ok;
 	disc_forget_peer(d);
 	d->rx_ms = now_ms;
-	d->period_ms = now_ms;
-	d->sent_in_period = 0;
+	d->last_info_tx_ms = now_ms;
 	/* FAULT is entered again even from FAULT: local_pdu follows the link. */
 	disc_enter(d, OAM_DISC_FAULT);
 	disc_run(d);
@@ -149,14 +148,8 @@ int oam_disc_tick(struct oam_disc *d, uint32_t now_ms)
 		d->info_due = 0;
 		d->rx_ms = now_ms;
 	}
-	if (now_ms - d->period_ms >= OAM_PDU_PERIOD_MS) {
-		/* A period that sent nothing owes the peer one OAMPDU. */
-		if (!d->sent_in_period)
-			d->info_due = 1;
-		d->period_ms = now_ms;
-		d->sent_in_period = 0;
-	}
-	if (!d->info_due)
+	/* An early reply must not buy a second silent period. */
+	if (!d->info_due && now_ms - d->last_info_tx_ms < OAM_PDU_PERIOD_MS)
 		return 0;
 	return oam_disc_may_send(d, OAM_CODE_INFO);
 }
@@ -172,11 +165,10 @@ int oam_disc_may_send(const struct oam_disc *d, uint8_t code)
 
 void oam_disc_sent(struct oam_disc *d, uint8_t code, uint32_t now_ms)
 {
-	(void)now_ms;
-	if (d->sent_in_period < 0xff)
-		d->sent_in_period++;
-	if (code == OAM_CODE_INFO)
+	if (code == OAM_CODE_INFO) {
+		d->last_info_tx_ms = now_ms;
 		d->info_due = 0;
+	}
 }
 
 void oam_disc_local_changed(struct oam_disc *d)

@@ -3078,7 +3078,8 @@ static const struct file_operations rtl9603d_reg_req_fops = {
 static int rtl9603d_omci_tx(struct pon_omci_port *port, struct sk_buff *skb)
 {
 	(void)port;
-	kfree_skb(skb);
+	(void)skb;
+	/* pon_core caller owns and frees skb on non-zero return. */
 	return -ENOLINK;
 }
 

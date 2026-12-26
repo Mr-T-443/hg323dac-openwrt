@@ -1,235 +1,152 @@
-#!/usr/bin/env bash
-# check_release_configs.sh — Validate HG323DAC release config hardening invariants
-#
-# Checks all 4 release configs under openwrt-port/config/:
-#   - hg323dac-wired-router.config
-#   - hg323dac-wifi24-router.config
-#   - hg323dac-dualband-router.config
-#   - hg323dac-minimal-onu.config
-#
-# Usage:
-#   ./tools/check_release_configs.sh              # validate repo release configs
-#   ./tools/check_release_configs.sh --self-test  # run synthetic fixture tests
-#   ./tools/check_release_configs.sh <dir>        # validate configs in <dir>
+#!/bin/sh
+# Validate the four HG323DAC release profiles, excluding bench images.
+# Usage: tools/check_release_configs.sh [config-directory]
+#        tools/check_release_configs.sh --resolved PROFILE.config path/to/.config
+#        tools/check_release_configs.sh --self-test
+# --resolved also checks that make defconfig retained every requested package.
+set -eu
+export LC_ALL=C
 
-set -euo pipefail
+root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
+config_dir=$root/openwrt-port/config
+profiles="hg323dac-wired-router.config hg323dac-wifi24-router.config
+hg323dac-dualband-router.config hg323dac-minimal-onu.config"
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CONFIG_DIR="$REPO_ROOT/openwrt-port/config"
+common="ethtool uboot-envtools kmod-gpio-button-hotplug mtd ubi-utils i2c-tools \
+oamd pon-track firewall4 libmnl luci-mod-admin-full luci-theme-bootstrap \
+rpcd-mod-rrdns uhttpd uhttpd-mod-ubus luci-app-onu"
+router="iperf3 hg323dac-tidy luci-app-firewall dnsmasq odhcp6c odhcpd-ipv6only \
+ppp ppp-mod-pppoe luci-proto-ppp luci-proto-ipv6 sqm-scripts kmod-sched-cake \
+luci-app-sqm https-dns-proxy luci-app-https-dns-proxy chrony"
+wifi="kmod-cfg80211 kmod-mac80211 kmod-rtl8192fe wireless-regdb \
+rtl8192fu-firmware wpad-basic-mbedtls iw"
 
-COMMON_REQUIRED=(
-	"CONFIG_TARGET_realtek=y"
-	"CONFIG_TARGET_realtek_rtl960x=y"
-	"CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y"
-	"CONFIG_TARGET_ROOTFS_SQUASHFS=y"
-	"CONFIG_PACKAGE_firewall4=y"
-	"CONFIG_PACKAGE_oamd=y"
-	"CONFIG_PACKAGE_pon-track=y"
-	"CONFIG_PACKAGE_i2c-tools=y"
-	"CONFIG_PACKAGE_luci-app-onu=y"
-)
-
-# Forbidden active symbol patterns (=y or =m).
-FORBIDDEN_PATTERNS=(
-	'^CONFIG_DEVMEM=[ym]$'
-	'^CONFIG_KERNEL_DEVMEM=[ym]$'
-	'^CONFIG_BUSYBOX_CONFIG_DEVMEM=[ym]$'
-	'^CONFIG_KERNEL_DEBUG_INFO[^=]*=[ym]$'
-	'^CONFIG_PACKAGE_libopenssl=[ym]$'
-	'^CONFIG_PACKAGE_openssl-util=[ym]$'
-	'^CONFIG_PACKAGE_python3[^=]*=[ym]$'
-	'^CONFIG_PACKAGE_firewall=[ym]$'
-	'^CONFIG_PACKAGE_fw3=[ym]$'
-	'^CONFIG_PACKAGE_kmod-usb[^=]*=[ym]$'
-	'^CONFIG_PACKAGE_usb[^=]*=[ym]$'
-	'^CONFIG_PACKAGE_siproxd=[ym]$'
-	'^CONFIG_PACKAGE_baresip[^=]*=[ym]$'
-	'^CONFIG_REALTEK_RTL9603D_RTKFXS=[ym]$'
-	'^CONFIG_TARGET_ROOTFS_INITRAMFS=[ym]$'
-)
-
-extra_required_for() {
+validate_config() {
 	case "$1" in
-		hg323dac-wired-router.config)
-			printf '%s\n' \
-				"CONFIG_PACKAGE_sqm-scripts=y" \
-				"CONFIG_PACKAGE_kmod-sched-cake=y" \
-				"CONFIG_PACKAGE_chrony=y"
-			;;
-		hg323dac-wifi24-router.config)
-			printf '%s\n' \
-				"CONFIG_PACKAGE_kmod-rtl8192fe=y" \
-				"CONFIG_PACKAGE_wpad-basic-mbedtls=y" \
-				"CONFIG_PACKAGE_wireless-regdb=y"
-			;;
-		hg323dac-dualband-router.config)
-			printf '%s\n' \
-				"CONFIG_PACKAGE_kmod-rtl8192fe=y" \
-				"CONFIG_PACKAGE_kmod-rtl8812fe=y" \
-				"CONFIG_PACKAGE_wpad-basic-mbedtls=y" \
-				"CONFIG_PACKAGE_wireless-regdb=y"
-			;;
-		hg323dac-minimal-onu.config)
-			printf '%s\n' \
-				"CONFIG_PACKAGE_ubi-utils=y" \
-				"CONFIG_PACKAGE_mtd=y"
-			;;
+		hg323dac-minimal-onu.config) packages=$common ;;
+		hg323dac-wired-router.config) packages="$common $router" ;;
+		hg323dac-wifi24-router.config) packages="$common $router $wifi" ;;
+		hg323dac-dualband-router.config) packages="$common $router $wifi kmod-rtl8812fe luci-app-temp" ;;
+		*) echo "Unknown release profile $1" >&2; return 1 ;;
 	esac
-}
 
-validate_one_config() {
-	local cfg_name="$1"
-	local cfg_path="$2"
-	local sym pat hit
-	local errors=()
-
-	if [[ ! -r "$cfg_path" ]]; then
-		printf '%-36s FAIL (missing: %s)\n' "$cfg_name" "$cfg_path"
-		return 1
-	fi
-
-	for sym in "${COMMON_REQUIRED[@]}"; do
-		if ! grep -Fxq "$sym" "$cfg_path"; then
-			errors+=("missing:$sym")
-		fi
-	done
-
-	while IFS= read -r sym; do
-		[[ -n "$sym" ]] || continue
-		if ! grep -Fxq "$sym" "$cfg_path"; then
-			errors+=("missing:$sym")
-		fi
-	done < <(extra_required_for "$cfg_name")
-
-	for pat in "${FORBIDDEN_PATTERNS[@]}"; do
-		hit="$(grep -En "$pat" "$cfg_path" | head -n1 || true)"
-		if [[ -n "$hit" ]]; then
-			errors+=("forbidden:$hit")
-		fi
-	done
-
-	if [[ "${#errors[@]}" -eq 0 ]]; then
-		printf '%-36s PASS\n' "$cfg_name"
+	awk -v profile="$1" -v packages="$packages" -v source="${3:-}" '
+	function fail(reason) {
+		print profile, "FAIL", reason
+		errors++
+	}
+	function forbidden(key,    name) {
+		name = tolower(key)
+		if (name ~ /^config_(kernel_debug_info|target_rootfs_initramfs$)/ ||
+		    name ~ /(_devmem$|rtkfxs)/ || name ~ /^config_(kernel_)?usb(_|$)/) return 1
+		if (sub(/^config_package_/, "", name))
+			return name ~ /(devmem|openssl|python|usb)/ || name ~ /^(firewall$|fw3$|siproxd$|baresip)/
 		return 0
-	fi
-	printf '%-36s FAIL (%s)\n' "$cfg_name" "${errors[*]}"
-	return 1
+	}
+	BEGIN {
+		required["CONFIG_TARGET_realtek"] = 1
+		required["CONFIG_TARGET_realtek_rtl960x"] = 1
+		required["CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41"] = 1
+		required["CONFIG_TARGET_ROOTFS_SQUASHFS"] = 1
+		required["CONFIG_BUSYBOX_CUSTOM"] = 1
+		n = split(packages, pkg, /[[:space:]]+/)
+		for (i = 1; i <= n; i++) required["CONFIG_PACKAGE_" pkg[i]] = 1
+		# Hidden options may disappear after defconfig. Require explicit
+		# opt-outs in the source and reject active symbols in both files.
+		if (source == "") {
+			disabled["CONFIG_DEVMEM"] = 1
+			disabled["CONFIG_KERNEL_DEVMEM"] = 1
+			disabled["CONFIG_BUSYBOX_CONFIG_DEVMEM"] = 1
+			disabled["CONFIG_KERNEL_DEBUG_INFO"] = 1
+			disabled["CONFIG_TARGET_ROOTFS_INITRAMFS"] = 1
+		} else {
+			while ((rc = getline line < source) > 0)
+				if (sub(/=y$/, "", line) && line ~ /^CONFIG_PACKAGE_/) required[line] = 1
+			close(source)
+			if (rc < 0) fail("unreadable profile " source)
+		}
+	}
+	/^# CONFIG_[^ ]+ is not set$/ { key = $2; value = "n" }
+	/^CONFIG_[^=]+=/ {
+		key = value = $0
+		sub(/=.*/, "", key)
+		sub(/^[^=]*=/, "", value)
+	}
+	{
+		if (key == "") next
+		if (key in seen) fail("duplicate " key " at line " FNR)
+		seen[key] = value
+		if (forbidden(key) && value != "n") fail("forbidden " key " at line " FNR)
+		key = ""
+	}
+	END {
+		for (key in required)
+			if (seen[key] != "y") fail("missing " key "=y")
+		for (key in disabled)
+			if (!(key in seen)) fail("missing explicit disable " key)
+		if (errors) exit 1
+		print profile, "PASS"
+	}' "$2"
 }
 
 validate_dir() {
-	local dir="$1"
-	local names=(
-		"hg323dac-wired-router.config"
-		"hg323dac-wifi24-router.config"
-		"hg323dac-dualband-router.config"
-		"hg323dac-minimal-onu.config"
-	)
-	local fail=0 name
-
-	printf '%-36s %s\n' "CONFIG" "RESULT"
-	printf '%-36s %s\n' "------------------------------------" "------"
-	for name in "${names[@]}"; do
-		if ! validate_one_config "$name" "$dir/$name"; then
-			fail=1
-		fi
+	result=0
+	for profile in $profiles; do
+		validate_config "$profile" "$1/$profile" || result=1
 	done
-	return "$fail"
+	return "$result"
 }
 
-write_valid_fixture() {
-	local dir="$1"
-	local base
-	base="$(cat <<'EOF'
-CONFIG_TARGET_realtek=y
-CONFIG_TARGET_realtek_rtl960x=y
-CONFIG_TARGET_realtek_rtl960x_DEVICE_netlink_hg323dac-v41=y
-CONFIG_TARGET_ROOTFS_SQUASHFS=y
-CONFIG_PACKAGE_firewall4=y
-CONFIG_PACKAGE_oamd=y
-CONFIG_PACKAGE_pon-track=y
-CONFIG_PACKAGE_i2c-tools=y
-CONFIG_PACKAGE_luci-app-onu=y
-EOF
-)"
-	printf '%s\nCONFIG_PACKAGE_sqm-scripts=y\nCONFIG_PACKAGE_kmod-sched-cake=y\nCONFIG_PACKAGE_chrony=y\n' "$base" > "$dir/hg323dac-wired-router.config"
-	printf '%s\nCONFIG_PACKAGE_kmod-rtl8192fe=y\nCONFIG_PACKAGE_wpad-basic-mbedtls=y\nCONFIG_PACKAGE_wireless-regdb=y\n' "$base" > "$dir/hg323dac-wifi24-router.config"
-	printf '%s\nCONFIG_PACKAGE_kmod-rtl8192fe=y\nCONFIG_PACKAGE_kmod-rtl8812fe=y\nCONFIG_PACKAGE_wpad-basic-mbedtls=y\nCONFIG_PACKAGE_wireless-regdb=y\n' "$base" > "$dir/hg323dac-dualband-router.config"
-	printf '%s\nCONFIG_PACKAGE_ubi-utils=y\nCONFIG_PACKAGE_mtd=y\n' "$base" > "$dir/hg323dac-minimal-onu.config"
-}
-
-SELF_TEST_TMP=""
-
-run_self_test() {
-	local bad_line rc
-	SELF_TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/check-release-configs.XXXXXXXX")"
-	trap 'rm -rf "${SELF_TEST_TMP:-}"' EXIT
-	local tmpdir="$SELF_TEST_TMP"
-
-	# 1. Valid synthetic suite must pass.
-	write_valid_fixture "$tmpdir"
-	if ! validate_dir "$tmpdir" >/dev/null; then
-		printf 'SELF-TEST FAIL: valid synthetic fixtures rejected\n' >&2
+expect_failure() {
+	if validate_config "$profile" "$tmp/candidate" "${2:-}" > "$tmp/result"; then
+		echo "SELF-TEST FAIL accepted $1" >&2
 		exit 1
 	fi
+	grep -Fq "$1" "$tmp/result" || { cat "$tmp/result" >&2; exit 1; }
+}
 
-	# 2. Every forbidden symbol must be rejected.
-	local bad_cases=(
-		"CONFIG_DEVMEM=y"
-		"CONFIG_KERNEL_DEVMEM=y"
-		"CONFIG_BUSYBOX_CONFIG_DEVMEM=y"
-		"CONFIG_KERNEL_DEBUG_INFO=y"
-		"CONFIG_KERNEL_DEBUG_INFO_REDUCED=y"
-		"CONFIG_PACKAGE_libopenssl=y"
-		"CONFIG_PACKAGE_python3=y"
-		"CONFIG_PACKAGE_firewall=y"
-		"CONFIG_PACKAGE_fw3=y"
-		"CONFIG_PACKAGE_kmod-usb-core=m"
-		"CONFIG_PACKAGE_siproxd=y"
-		"CONFIG_PACKAGE_baresip=y"
-		"CONFIG_REALTEK_RTL9603D_RTKFXS=y"
-		"CONFIG_TARGET_ROOTFS_INITRAMFS=y"
-	)
-
-	for bad_line in "${bad_cases[@]}"; do
-		write_valid_fixture "$tmpdir"
-		printf '%s\n' "$bad_line" >> "$tmpdir/hg323dac-wired-router.config"
-		rc=0
-		validate_one_config "hg323dac-wired-router.config" "$tmpdir/hg323dac-wired-router.config" >/dev/null || rc=$?
-		if [[ "$rc" -eq 0 ]]; then
-			printf 'SELF-TEST FAIL: forbidden symbol not caught: %s\n' "$bad_line" >&2
-			exit 1
-		fi
+self_test() {
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/check-release-configs.XXXXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+	validate_dir "$config_dir"
+	profile=hg323dac-dualband-router.config
+	base=$config_dir/$profile
+	for key in DEVMEM KERNEL_DEVMEM BUSYBOX_CONFIG_DEVMEM PACKAGE_devmem2 \
+		KERNEL_DEBUG_INFO KERNEL_DEBUG_INFO_REDUCED PACKAGE_libopenssl3 \
+		PACKAGE_openssl-util PACKAGE_wpad-openssl PACKAGE_libpython3 \
+		PACKAGE_python3-light PACKAGE_firewall PACKAGE_fw3 PACKAGE_kmod-usb-core \
+		PACKAGE_libusb-1.0 PACKAGE_kmod-rtkfxs REALTEK_RTL9603D_RTKFXS \
+		PACKAGE_siproxd PACKAGE_baresip TARGET_ROOTFS_INITRAMFS; do
+		for value in y m; do
+			sed "/^# CONFIG_$key is not set$/d" "$base" > "$tmp/candidate"
+			printf 'CONFIG_%s=%s\n' "$key" "$value" >> "$tmp/candidate"
+			expect_failure "forbidden CONFIG_$key "
+		done
 	done
-
-	# 3. Missing required symbol must be rejected.
-	write_valid_fixture "$tmpdir"
-	grep -v '^CONFIG_PACKAGE_kmod-rtl8812fe=y$' "$tmpdir/hg323dac-dualband-router.config" > "$tmpdir/tmp.cfg"
-	mv "$tmpdir/tmp.cfg" "$tmpdir/hg323dac-dualband-router.config"
-	rc=0
-	validate_one_config "hg323dac-dualband-router.config" "$tmpdir/hg323dac-dualband-router.config" >/dev/null || rc=$?
-	if [[ "$rc" -eq 0 ]]; then
-		printf 'SELF-TEST FAIL: missing required symbol not caught\n' >&2
-		exit 1
-	fi
-
-	printf 'PASS: check_release_configs.sh --self-test (%d forbidden cases + missing required + valid set)\n' "${#bad_cases[@]}"
+	for pkg in luci-app-onu luci-app-temp kmod-rtl8812fe ppp-mod-pppoe sqm-scripts; do
+		sed "/^CONFIG_PACKAGE_$pkg=y$/d" "$base" > "$tmp/candidate"
+		expect_failure "missing CONFIG_PACKAGE_$pkg=y"
+	done
+	sed '/^# CONFIG_KERNEL_DEVMEM is not set$/d' "$base" > "$tmp/candidate"
+	expect_failure 'missing explicit disable CONFIG_KERNEL_DEVMEM'
+	validate_config "$profile" "$tmp/candidate" "$base" >/dev/null
+	cp "$base" "$tmp/candidate"
+	echo '# CONFIG_PACKAGE_oamd is not set' >> "$tmp/candidate"
+	expect_failure 'duplicate CONFIG_PACKAGE_oamd'
+	cp "$base" "$tmp/request"
+	echo 'CONFIG_PACKAGE_extra=y' >> "$tmp/request"
+	cp "$base" "$tmp/candidate"
+	expect_failure 'missing CONFIG_PACKAGE_extra=y' "$tmp/request"
+	validate_config "$profile" "$tmp/request" "$tmp/request" >/dev/null
+	echo 'PASS: check_release_configs.sh --self-test'
 }
 
-main() {
-	case "${1:-}" in
-		--self-test)
-			run_self_test
-			;;
-		-h|--help)
-			sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
-			;;
-		"")
-			validate_dir "$CONFIG_DIR"
-			;;
-		*)
-			validate_dir "$1"
-			;;
-	esac
-}
-
-main "$@"
+case "${1:-}" in
+	--self-test) self_test ;;
+	--resolved)
+		[ "$#" -eq 3 ] || { echo 'Expected PROFILE.config and generated .config' >&2; exit 2; }
+		validate_config "$2" "$config_dir/$2"
+		validate_config "$2" "$3" "$config_dir/$2" ;;
+	-h|--help) sed -n '2,6s/^# //p' "$0" ;;
+	*) validate_dir "${1:-$config_dir}" ;;
+esac

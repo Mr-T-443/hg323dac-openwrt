@@ -37,6 +37,7 @@
 #define OAM_REG_SILENT_MS   60000u      /* no try after a refusal */
 #define OAM_UP_RETRY_MS     500u        /* retry delay after oam_up failure */
 #define OAM_UP_MAX_TRIES    5u          /* bounded oam_up attempts per cycle */
+#define OAM_DISC_STALL_MS   10000u      /* max wait in incomplete discovery */
 #define OAM_ORG_MAX         8
 /* Room for the answers of the extensions to one Information OAMPDU. */
 #define OAM_ORG_INFO_ROOM   128
@@ -92,6 +93,7 @@ struct oam_link_counters {
 	uint32_t dropped;               /* not an OAMPDU, or malformed */
 	uint32_t unanswered;            /* a request no answer was sent for */
 	uint32_t lost_links;            /* the OLT fell silent */
+	uint32_t disc_stalls;           /* discovery stalled while RX active */
 	uint32_t reg_tries;
 	uint32_t reg_refused;
 	uint32_t deregistered;
@@ -111,12 +113,14 @@ struct oam_link {
 	uint8_t  up_retries;            /* failed oam_up attempts in this cycle */
 	uint8_t  tried;                 /* a registration try since the light */
 	uint8_t  reg_fail_streak;       /* consecutive resets without OAM up */
+	uint8_t  disc_pending;          /* waiting for SEND_ANY completion */
 	uint8_t  n_org;
 	uint32_t light_ms;              /* light and no OAM since */
 	uint32_t try_ms;                /* the last registration try */
 	uint32_t silent_ms;             /* the refusal */
 	uint32_t up_ms;                 /* discovery completed at */
 	uint32_t up_try_ms;             /* last failed oam_up attempt */
+	uint32_t disc_pending_ms;       /* entered incomplete discovery at */
 	struct oam_disc disc;
 	const struct oam_hw *hw;
 	const struct oam_org *org[OAM_ORG_MAX];

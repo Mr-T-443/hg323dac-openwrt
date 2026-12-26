@@ -22,6 +22,9 @@ typedef uint32_t phys_addr_t;
 #define GENMASK(h, l)			(((~0U) << (l)) & (~0U >> (31U - (h))))
 
 /* Constants matching rtl9603d-pon-regs.h */
+#define EPON_TX_DDM_FAIL_LIMIT		3U
+#define OAM_DUMP_SLOTS			8U
+
 #define RTL9603D_PBO_US_RX_ERR_CNT	0x004cU
 #define RTL9603D_PBO_US_TX_SID_CNT	0x0064U
 #define RTL9603D_PBO_US_CNT_MASK(g)	(0x00a4U + 0x10U * (g))
@@ -103,9 +106,19 @@ struct mock_hw {
 	int ds_polls;
 	bool fail_us_timeout;
 	bool fail_ds_timeout;
+	bool fail_drain;
+	u32 fail_drain_q;
+	int fail_oam_mux_err;
+	int fail_oam_parser_err;
 	bool llid0_valid;
+	bool any_llid_valid;
 	int cutoff_calls;
 	const char *cutoff_reason;
+};
+
+struct rtl9603d_oam_log_entry {
+	u32 seq;
+	u8 valid;
 };
 
 enum rtl9603d_wedge_action {
@@ -145,7 +158,15 @@ struct rtl9603d_pon {
 	bool pbo_ready;
 	bool epon_mode;
 	bool laser_on;
+	bool laser_auth;
+	bool laser_tx_held;
+	bool oam_up;
+	bool loopback;
 	bool tx_tripped;
+	const char *tx_trip_reason;
+	u32 tx_trip_count;
+	bool telemetry_fault;
+	u32 ddm_fail_cnt;
 	bool data_hold;
 	u8 llid_flows;
 	phys_addr_t pbo_us_phys;
@@ -153,14 +174,29 @@ struct rtl9603d_pon {
 	struct rtl9603d_pbo_wedge pbo_wedge;
 };
 
+static int tx_max_temp_c = 85;
+static unsigned int tx_max_bias_ma = 80U;
+
 static struct mock_hw g_hw;
 static struct rtl9603d_pon g_pon;
 static struct rtl9603d_pbo_wedge g_w;
 static struct rtl9603d_pbo_wedge_sample g_s;
+static struct rtl9603d_oam_log_entry g_oam_ring[OAM_DUMP_SLOTS];
+static struct rtl9603d_oam_log_entry g_oam_snap[OAM_DUMP_SLOTS];
 
 static unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 {
 	return 16U * idx + 8U;
+}
+
+static void mock_update_drain_reg(struct mock_hw *hw, u32 off)
+{
+	u32 q = hw->regs[off / 4U] >> 3U;
+
+	if (hw->fail_drain && q == hw->fail_drain_q)
+		hw->regs[off / 4U] |= RTL9603D_PBO_DRN_FLG;
+	else
+		hw->regs[off / 4U] &= ~RTL9603D_PBO_DRN_FLG;
 }
 
 static u32 mock_readl(struct rtl9603d_pon *p, u32 off)
@@ -181,7 +217,7 @@ static u32 mock_readl(struct rtl9603d_pon *p, u32 off)
 		if (hw->ds_polls >= hw->ds_ready_after)
 			hw->regs[off / 4U] |= RTL9603D_PBO_STAT_INIT_DONE;
 	} else if (off == RTL9603D_PBO_US_DRN_CMD) {
-		hw->regs[off / 4U] &= ~RTL9603D_PBO_DRN_FLG;
+		mock_update_drain_reg(hw, off);
 	}
 	return hw->regs[off / 4U];
 }
@@ -223,9 +259,203 @@ static void rtl9603d_pbo_rmw(struct rtl9603d_pon *p, u32 off, u32 mask, u32 val)
 static void rtl9603d_tx_safety_cutoff(struct rtl9603d_pon *p, const char *reason)
 {
 	p->laser_on = false;
+	p->laser_auth = false;
+	p->laser_tx_held = false;
 	p->tx_tripped = true;
+	p->tx_trip_reason = reason;
+	p->tx_trip_count++;
 	p->hw->cutoff_calls++;
 	p->hw->cutoff_reason = reason;
+}
+
+static void rtl9603d_tx_safety_clear(struct rtl9603d_pon *p)
+{
+	p->tx_tripped = false;
+	p->tx_trip_reason = "none";
+	p->telemetry_fault = false;
+	p->ddm_fail_cnt = 0;
+}
+
+static const char *rtl9603d_ddm_temp_fault(long temp_mc, bool t_ok,
+					   bool *telemetry_err)
+{
+	if (tx_max_temp_c < 0)
+		return "thermal_config_invalid";
+	if (tx_max_temp_c == 0)
+		return NULL;
+	if (!t_ok) {
+		*telemetry_err = true;
+		return "telemetry_temp_unavailable";
+	}
+	if ((int64_t)temp_mc >= (int64_t)tx_max_temp_c * 1000LL)
+		return "thermal_alarm";
+	return NULL;
+}
+
+static const char *rtl9603d_ddm_bias_fault(long bias_ma, bool b_ok,
+					   bool *telemetry_err)
+{
+	if (tx_max_bias_ma == 0)
+		return NULL;
+	if (!b_ok) {
+		*telemetry_err = true;
+		return "telemetry_bias_unavailable";
+	}
+	if ((int64_t)bias_ma >= (int64_t)tx_max_bias_ma)
+		return "bias_overcurrent";
+	return NULL;
+}
+
+static const char *rtl9603d_ddm_fault_reason(long temp_mc, bool t_ok,
+					     long bias_ma, bool b_ok,
+					     bool *telemetry_err)
+{
+	bool t_err = false, b_err = false;
+	const char *t_fault = rtl9603d_ddm_temp_fault(temp_mc, t_ok, &t_err);
+	const char *b_fault = rtl9603d_ddm_bias_fault(bias_ma, b_ok, &b_err);
+
+	*telemetry_err = t_err || b_err;
+	if (t_fault && !t_err)
+		return t_fault;
+	if (b_fault && !b_err)
+		return b_fault;
+	if (t_err)
+		return b_err ? "telemetry_unavailable" : t_fault;
+	return b_fault;
+}
+
+static bool rtl9603d_tx_safety_step(struct rtl9603d_pon *p,
+				    const char *fault, bool telemetry_err)
+{
+	if (fault && !telemetry_err) {
+		rtl9603d_tx_safety_cutoff(p, fault);
+		return false;
+	}
+	if (fault) {
+		p->telemetry_fault = true;
+		if (p->ddm_fail_cnt < EPON_TX_DDM_FAIL_LIMIT)
+			p->ddm_fail_cnt++;
+		if (p->ddm_fail_cnt >= EPON_TX_DDM_FAIL_LIMIT) {
+			rtl9603d_tx_safety_cutoff(p, fault);
+			return false;
+		}
+		return true;
+	}
+	p->ddm_fail_cnt = 0;
+	p->telemetry_fault = false;
+	return true;
+}
+
+static int rtl9603d_laser_try_enable(struct rtl9603d_pon *p, const char *fault,
+				     bool telemetry_err, bool require_epon)
+{
+	if ((require_epon && !p->epon_mode) || p->tx_tripped)
+		return -EPERM;
+	if (fault) {
+		if (telemetry_err)
+			p->telemetry_fault = true;
+		rtl9603d_tx_safety_cutoff(p, fault);
+		return -EIO;
+	}
+	p->ddm_fail_cnt = 0;
+	p->telemetry_fault = false;
+	p->laser_auth = true;
+	p->laser_tx_held = false;
+	p->laser_on = true;
+	return 0;
+}
+
+static int rtl9603d_tx_power_resume(struct rtl9603d_pon *p, const char *fault,
+				    bool telemetry_err)
+{
+	p->laser_tx_held = false;
+	if (!p->laser_auth || p->tx_tripped)
+		return 0;
+	if (fault) {
+		if (telemetry_err)
+			p->telemetry_fault = true;
+		rtl9603d_tx_safety_cutoff(p, fault);
+		return -EIO;
+	}
+	p->ddm_fail_cnt = 0;
+	p->telemetry_fault = false;
+	p->laser_on = true;
+	return 0;
+}
+
+static int rtl9603d_pbo_queue_drain(struct rtl9603d_pon *p, unsigned int q)
+{
+	u32 cmd;
+	int tries;
+
+	if (!p->pbo_ready || !p->hw || q >= 128U)
+		return 0;
+	cmd = (q << 3U) | BIT(2) | BIT(1);
+	mock_writel(p, cmd, RTL9603D_PBO_US_DRN_CMD);
+	for (tries = 0; tries < 4; tries++) {
+		if (!(mock_readl(p, RTL9603D_PBO_US_DRN_CMD) & RTL9603D_PBO_DRN_FLG))
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int rtl9603d_epon_llid_drain_data(struct rtl9603d_pon *p,
+					 unsigned int idx)
+{
+	unsigned int first = 16U * (idx / 2U), i;
+	int err;
+
+	if (idx >= 8U || (idx & 1U))
+		return 0;
+	for (i = 0; i < RTL9603D_EPON_LLID_DATA_FLOWS; i++) {
+		err = rtl9603d_pbo_queue_drain(p, first + i);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+static int rtl9603d_epon_reg_drain(struct rtl9603d_pon *p, unsigned int idx)
+{
+	int err;
+
+	if (p->hw->any_llid_valid)
+		return 0;
+	err = rtl9603d_epon_llid_drain_data(p, idx);
+	if (err)
+		return err;
+	return rtl9603d_pbo_queue_drain(p, rtl9603d_epon_oam_flow(idx));
+}
+
+static int rtl9603d_epon_oam_hw_up(struct rtl9603d_pon *p)
+{
+	if (p->hw->fail_oam_mux_err) {
+		p->oam_up = false;
+		return p->hw->fail_oam_mux_err;
+	}
+	p->oam_up = true;
+	return 0;
+}
+
+static int rtl9603d_epon_oam_hw_loopback(struct rtl9603d_pon *p, bool on)
+{
+	if (p->hw->fail_oam_parser_err)
+		return p->hw->fail_oam_parser_err;
+	p->loopback = on;
+	return 0;
+}
+
+static u32 rtl9603d_oam_ring_snapshot(const struct rtl9603d_oam_log_entry *ring,
+				      u32 seq, u32 valid,
+				      struct rtl9603d_oam_log_entry *out)
+{
+	u32 count = valid < OAM_DUMP_SLOTS ? valid : OAM_DUMP_SLOTS;
+	u32 start = (u32)(seq - count);
+	u32 off;
+
+	for (off = 0; off < count; off++)
+		out[off] = ring[(u32)(start + off) % OAM_DUMP_SLOTS];
+	return count;
 }
 
 static void rtl9603d_pbo_sidvalid_write(struct rtl9603d_pon *p,
@@ -321,12 +551,13 @@ static void rtl9603d_pbo_us_sched_reset(struct rtl9603d_pon *p)
 	}
 }
 
-static void rtl9603d_pbo_mode_apply(struct rtl9603d_pon *p)
+static int rtl9603d_pbo_mode_apply(struct rtl9603d_pon *p)
 {
 	u32 us = mock_readl(p, RTL9603D_PBO_US_CTRL);
 	u32 ds = mock_readl(p, RTL9603D_PBO_DS_CTRL);
 	unsigned int q;
-	u32 v;
+	u32 v, old_qmap;
+	int err;
 
 	if (p->epon_mode) {
 		us |= RTL9603D_PBO_CTL_EPON_MODE | RTL9603D_PBO_CTL_PBUF_EN;
@@ -338,13 +569,23 @@ static void rtl9603d_pbo_mode_apply(struct rtl9603d_pon *p)
 	mock_writel(p, us, RTL9603D_PBO_US_CTRL);
 	mock_writel(p, ds, RTL9603D_PBO_DS_CTRL);
 	if (!p->epon_mode)
-		return;
+		return 0;
 	v = mock_readl(p, RTL9603D_PBO_US_DBA_IFG);
 	mock_writel(p, v | RTL9603D_PBO_DBA_IFG_EN, RTL9603D_PBO_US_DBA_IFG);
 	v = mock_readl(p, RTL9603D_PBO_US_DBG_CTRL);
 	mock_writel(p, (v & ~RTL9603D_PBO_DBG_US_EP_IPG_MASK) |
 		       RTL9603D_PBO_DBG_US_EP_IPG_VAL, RTL9603D_PBO_US_DBG_CTRL);
+	old_qmap = mock_readl(p, RTL9603D_PBO_US_SCH_QMAP(0)) & 0xffU;
 	rtl9603d_pbo_tcont_en_set(p, 0, true);
+	for (q = 0; q < RTL9603D_PBO_TCONT_QUEUES; q++) {
+		if (old_qmap & BIT(q))
+			continue;
+		err = rtl9603d_pbo_queue_drain(p, q);
+		if (err) {
+			rtl9603d_pbo_tcont_en_set(p, 0, false);
+			return err;
+		}
+	}
 	for (q = 0; q < RTL9603D_PBO_TCONT_QUEUES; q++)
 		rtl9603d_pbo_sid2qid_set(p, q, q);
 	rtl9603d_pbo_qmap_set(p, 0, 0xffU);
@@ -353,6 +594,7 @@ static void rtl9603d_pbo_mode_apply(struct rtl9603d_pon *p)
 	rtl9603d_pbo_sid2qid_set(p, rtl9603d_epon_oam_flow(0) + 1U,
 				 RTL9603D_EPON_OAM_QUEUE);
 	rtl9603d_pbo_sidvalid_set(p, rtl9603d_epon_oam_flow(0), true);
+	return 0;
 }
 
 static void rtl9603d_epon_llid_flows(struct rtl9603d_pon *p, bool on)
@@ -441,8 +683,10 @@ static void rtl9603d_pbo_apply_sdk_mac_cfg(struct rtl9603d_pon *p)
 			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
 }
 
-static void rtl9603d_pbo_post_cold_init(struct rtl9603d_pon *p)
+static int rtl9603d_pbo_post_cold_init(struct rtl9603d_pon *p)
 {
+	int err;
+
 	mock_writel(p, BIT(rtl9603d_epon_oam_flow(0)), RTL9603D_PBO_US_CNT_MASK(0));
 	mock_writel(p, 0xffU, RTL9603D_PBO_US_CNT_MASK(1));
 	mock_writel(p, BIT(0), RTL9603D_PBO_US_CNT_MASK(2));
@@ -452,10 +696,15 @@ static void rtl9603d_pbo_post_cold_init(struct rtl9603d_pon *p)
 	mock_writel(p, 0xffffffffU, RTL9603D_PBO_US_CNT_MASK(3) + 12);
 	p->pbo_ready = true;
 	rtl9603d_pbo_us_sched_reset(p);
-	rtl9603d_pbo_mode_apply(p);
+	err = rtl9603d_pbo_mode_apply(p);
+	if (err) {
+		p->pbo_ready = false;
+		return err;
+	}
 	if (p->epon_mode && (p->llid_flows & BIT(0)) && !p->data_hold &&
 	    p->hw->llid0_valid)
 		rtl9603d_epon_llid_flows(p, true);
+	return 0;
 }
 
 static void rtl9603d_pbo_gmii_enable(struct rtl9603d_pon *p, bool cold_init)
@@ -493,8 +742,11 @@ static int rtl9603d_pbo_sdk_reset(struct rtl9603d_pon *p, bool cold_init)
 	if (err)
 		return err;
 	rtl9603d_pbo_apply_sdk_mac_cfg(p);
-	if (cold_init)
-		rtl9603d_pbo_post_cold_init(p);
+	if (cold_init) {
+		err = rtl9603d_pbo_post_cold_init(p);
+		if (err)
+			return err;
+	}
 	rtl9603d_pbo_gmii_enable(p, cold_init);
 	return 0;
 }
@@ -869,6 +1121,158 @@ static void test_wedge_cooldown_and_budget(void)
 	assert(g_w.recoveries == 1);
 }
 
+static void assert_ddm_fault(long temp_mc, bool t_ok, long bias_ma, bool b_ok,
+			     const char *want, bool want_t_err)
+{
+	bool t_err = false;
+	const char *f = rtl9603d_ddm_fault_reason(temp_mc, t_ok, bias_ma, b_ok,
+						  &t_err);
+
+	assert(t_err == want_t_err);
+	if (!want) {
+		assert(!f);
+		return;
+	}
+	assert(f && strcmp(f, want) == 0);
+}
+
+static void test_ddm_fail_closed_enable(void)
+{
+	reset_mock();
+	tx_max_temp_c = 85;
+	tx_max_bias_ma = 80U;
+	/* Missing hwmon (both readings invalid) rejects enable and cuts off. */
+	assert_ddm_fault(0, false, 0, false, "telemetry_unavailable", true);
+	assert(rtl9603d_laser_try_enable(&g_pon, "telemetry_unavailable",
+					 true, true) == -EIO);
+	assert(!g_pon.laser_on && g_pon.tx_tripped && g_pon.telemetry_fault);
+	/* Missing temp only rejects enable. */
+	rtl9603d_tx_safety_clear(&g_pon);
+	assert_ddm_fault(0, false, 20, true, "telemetry_temp_unavailable", true);
+	assert(rtl9603d_laser_try_enable(&g_pon, "telemetry_temp_unavailable",
+					 true, true) == -EIO);
+	/* Missing bias only rejects enable; hard temp alarm takes priority. */
+	rtl9603d_tx_safety_clear(&g_pon);
+	assert_ddm_fault(90000, true, 0, false, "thermal_alarm", true);
+	assert_ddm_fault(40000, true, 0, false, "telemetry_bias_unavailable", true);
+	/* Negative threshold fails closed immediately without telemetry_err. */
+	tx_max_temp_c = -1;
+	assert_ddm_fault(40000, true, 20, true, "thermal_config_invalid", false);
+	tx_max_temp_c = 85;
+	/* Healthy readings allow enable and clear prior telemetry latch. */
+	assert_ddm_fault(40000, true, 20, true, NULL, false);
+	assert(rtl9603d_laser_try_enable(&g_pon, NULL, false, true) == 0);
+	assert(g_pon.laser_on && !g_pon.telemetry_fault && !g_pon.tx_tripped);
+}
+
+static void test_ddm_active_loss_and_resume(void)
+{
+	bool t_err = false;
+	const char *f;
+
+	reset_mock();
+	tx_max_temp_c = 85;
+	tx_max_bias_ma = 80U;
+	assert(rtl9603d_laser_try_enable(&g_pon, NULL, false, true) == 0);
+	/* Two failed reads latch fault without cutting TX yet; valid read clears. */
+	f = rtl9603d_ddm_fault_reason(0, false, 0, false, &t_err);
+	assert(rtl9603d_tx_safety_step(&g_pon, f, t_err));
+	assert(rtl9603d_tx_safety_step(&g_pon, f, t_err));
+	assert(g_pon.laser_on && g_pon.telemetry_fault && g_pon.ddm_fail_cnt == 2U);
+	assert(rtl9603d_tx_safety_step(&g_pon, NULL, false));
+	assert(!g_pon.telemetry_fault && g_pon.ddm_fail_cnt == 0U);
+	/* Three consecutive failures cut TX off permanently until cleared. */
+	assert(rtl9603d_tx_safety_step(&g_pon, f, t_err));
+	assert(rtl9603d_tx_safety_step(&g_pon, f, t_err));
+	assert(!rtl9603d_tx_safety_step(&g_pon, f, t_err));
+	assert(!g_pon.laser_on && !g_pon.laser_auth && g_pon.tx_tripped);
+	assert(strcmp(g_pon.tx_trip_reason, "telemetry_unavailable") == 0);
+	/* Unauthorized tx_power resume is a no-op; authorized fails closed. */
+	assert(rtl9603d_tx_power_resume(&g_pon, f, t_err) == 0);
+	rtl9603d_tx_safety_clear(&g_pon);
+	g_pon.laser_auth = true;
+	g_pon.laser_tx_held = true;
+	assert(rtl9603d_tx_power_resume(&g_pon, f, t_err) == -EIO);
+	assert(!g_pon.laser_on && !g_pon.laser_auth && g_pon.tx_tripped);
+	assert(g_pon.telemetry_fault);
+}
+
+static void test_drain_errors_and_oam_mux(void)
+{
+	reset_mock();
+	/* Cold init drain timeout clears pbo_ready and leaves GMII disabled. */
+	g_hw.fail_drain = true;
+	g_hw.fail_drain_q = 3U;
+	assert(rtl9603d_pbo_init(&g_pon) == -ETIMEDOUT);
+	assert(!g_pon.pbo_ready);
+	assert(!(g_hw.regs[RTL9603D_PBO_US_TCONT_EN / 4U] & BIT(0)));
+	assert(g_hw.regs[RTL9603D_PBO_US_SCH_QMAP(0) / 4U] == 0U);
+	assert(!(g_hw.regs[RTL9603D_PBO_US_DMA_CTRL / 4U] & RTL9603D_PBO_IO_GMII_EN_MASK));
+	assert(rtl9603d_pbo_diag_sdk(&g_pon) == -ENODEV);
+
+	/* Re-registration drain propagates both data and OAM queue timeouts. */
+	reset_mock();
+	assert(rtl9603d_pbo_init(&g_pon) == 0);
+	g_hw.fail_drain = true;
+	g_hw.fail_drain_q = 2U;
+	assert(rtl9603d_epon_reg_drain(&g_pon, 0U) == -ETIMEDOUT);
+	g_hw.fail_drain_q = rtl9603d_epon_oam_flow(0U);
+	assert(rtl9603d_epon_reg_drain(&g_pon, 0U) == -ETIMEDOUT);
+	g_hw.fail_drain = false;
+	assert(rtl9603d_epon_reg_drain(&g_pon, 0U) == 0);
+
+	/* OAM mux / parser errors propagate without flipping software state. */
+	g_hw.fail_oam_mux_err = -EIO;
+	assert(rtl9603d_epon_oam_hw_up(&g_pon) == -EIO);
+	assert(!g_pon.oam_up);
+	g_hw.fail_oam_mux_err = 0;
+	assert(rtl9603d_epon_oam_hw_up(&g_pon) == 0);
+	assert(g_pon.oam_up);
+	g_hw.fail_oam_parser_err = -EIO;
+	assert(rtl9603d_epon_oam_hw_loopback(&g_pon, true) == -EIO);
+	assert(!g_pon.loopback);
+	g_hw.fail_oam_parser_err = 0;
+	assert(rtl9603d_epon_oam_hw_loopback(&g_pon, true) == 0);
+	assert(g_pon.loopback);
+}
+
+static void oam_ring_push(u32 *seq, u32 *valid)
+{
+	struct rtl9603d_oam_log_entry *e = &g_oam_ring[*seq % OAM_DUMP_SLOTS];
+
+	e->seq = (*seq)++;
+	e->valid = 1U;
+	if (*valid < OAM_DUMP_SLOTS)
+		(*valid)++;
+}
+
+static void test_oam_dump_seq_rollover(void)
+{
+	u32 seq = 0U, valid = 0U, n, i;
+
+	memset(g_oam_ring, 0, sizeof(g_oam_ring));
+	assert(rtl9603d_oam_ring_snapshot(g_oam_ring, seq, valid, g_oam_snap) == 0U);
+	for (i = 0; i < 3U; i++)
+		oam_ring_push(&seq, &valid);
+	n = rtl9603d_oam_ring_snapshot(g_oam_ring, seq, valid, g_oam_snap);
+	assert(n == 3U && g_oam_snap[0].seq == 0U && g_oam_snap[2].seq == 2U);
+
+	/* Simulate pre-wrap saturation then rollover past 0xffffffffU -> 0x00000002U. */
+	memset(g_oam_ring, 0, sizeof(g_oam_ring));
+	seq = 0xfffffff9U;
+	valid = 0U;
+	for (i = 0; i < 10U; i++)
+		oam_ring_push(&seq, &valid);
+	assert(seq == 3U && valid == OAM_DUMP_SLOTS);
+	n = rtl9603d_oam_ring_snapshot(g_oam_ring, seq, valid, g_oam_snap);
+	assert(n == OAM_DUMP_SLOTS);
+	for (i = 0; i < n; i++) {
+		u32 expected = (u32)(0xfffffffbU + i);
+
+		assert(g_oam_snap[i].valid == 1U && g_oam_snap[i].seq == expected);
+	}
+}
+
 int main(void)
 {
 	test_cold_pbo_init_order();
@@ -877,6 +1281,10 @@ int main(void)
 	test_wedge_rx_err_and_wraparound();
 	test_wedge_reg_loop_and_false_positives();
 	test_wedge_cooldown_and_budget();
-	puts("test_pbo_init: PASS (6/6)");
+	test_ddm_fail_closed_enable();
+	test_ddm_active_loss_and_resume();
+	test_drain_errors_and_oam_mux();
+	test_oam_dump_seq_rollover();
+	puts("test_pbo_init: PASS (10/10)");
 	return 0;
 }

@@ -393,6 +393,7 @@ static inline unsigned int rtl9603d_epon_oam_flow(unsigned int idx)
 #define RTL9603D_PBO_PROBE_DBG_FUNC_B6		BIT(6)	/* R_DBG_FUNC_SEL[7:5] |= (1 << 1) */
 #define RTL9603D_PBO_US_DMA_CTRL		0x3434	/* IO_CMD_0_US (0xF05434) */
 #define RTL9603D_PBO_IO_CMD_0_US_SDK_VAL	0x90081070U	/* TX_FIFO_THR=1 (dal_rtl9607c_pbo.c) */
+#define RTL9603D_PBO_IO_CMD_0_DS_SDK_VAL	0x90081070U
 #define RTL9603D_PBO_US_DMA_PAGE_CFG		0x3438
 
 #define RTL9603D_PBO_DS_RX_DROP_CNT		0x805c	/* RX_DROP_CNT_DS */

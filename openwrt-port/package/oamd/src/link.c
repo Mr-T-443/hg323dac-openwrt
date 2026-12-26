@@ -433,6 +433,13 @@ static void l_rx_org(struct oam_link *l, const struct oam_pdu *p, uint32_t now_m
 		l->cnt.unanswered++;
 }
 
+static void l_disc_rx(struct oam_link *l, uint16_t flags,
+		      const struct oam_info *info, uint32_t now_ms)
+{
+	oam_disc_rx(&l->disc, flags, info, 1, now_ms);
+	l_sync_up(l, now_ms);
+}
+
 void oam_link_rx(struct oam_link *l, const uint8_t *frame, uint32_t len, uint32_t now_ms)
 {
 	struct oam_pdu p;
@@ -452,23 +459,23 @@ void oam_link_rx(struct oam_link *l, const uint8_t *frame, uint32_t len, uint32_
 		l_rx_info(l, &p, now_ms);
 		return;
 	case OAM_CODE_VAR_REQ:
-		oam_disc_rx(&l->disc, p.flags, 0, 1, now_ms);
+		l_disc_rx(l, p.flags, 0, now_ms);
 		l_rx_var(l, &p, now_ms);
 		return;
 	case OAM_CODE_LOOPBACK:
-		oam_disc_rx(&l->disc, p.flags, 0, 1, now_ms);
+		l_disc_rx(l, p.flags, 0, now_ms);
 		l_rx_loopback(l, &p, now_ms);
 		return;
 	case OAM_CODE_ORG:
-		oam_disc_rx(&l->disc, p.flags, 0, 1, now_ms);
+		l_disc_rx(l, p.flags, 0, now_ms);
 		l_rx_org(l, &p, now_ms);
 		return;
 	case OAM_CODE_EVENT:
-		oam_disc_rx(&l->disc, p.flags, 0, 1, now_ms);
+		l_disc_rx(l, p.flags, 0, now_ms);
 		l->cnt.rx_event++;
 		return;
 	default:
-		oam_disc_rx(&l->disc, p.flags, 0, 1, now_ms);
+		l_disc_rx(l, p.flags, 0, now_ms);
 		l->cnt.rx_other++;
 		return;
 	}

@@ -195,34 +195,57 @@ static int parse_u32_exact(const char *s, uint32_t *out)
 	return 0;
 }
 
-static int line_match_u32(const char *line, const char *key,
-			  uint32_t *out, int *seen)
+struct status_scan {
+	uint32_t mono_s;
+	uint32_t pid;
+	uint32_t mono_ms;
+	int have_s;
+	int have_p;
+	int have_ms;
+};
+
+static int line_has_key(const char *line, const char *key)
 {
 	uint32_t klen = 0;
 
 	while (key[klen] && line[klen] == key[klen])
 		klen++;
-	if (key[klen] != '\0' || line[klen] != ' ')
+	return key[klen] == '\0' && line[klen] == ' ';
+}
+
+static int line_match_u32(const char *line, const char *key,
+			  uint32_t *out, int *seen)
+{
+	uint32_t klen = 0;
+
+	if (!line_has_key(line, key))
 		return 0;
+	while (key[klen])
+		klen++;
 	if (*seen || parse_u32_exact(line + klen + 1u, out) != 0)
 		return -1;
 	*seen = 1;
 	return 1;
 }
 
-static int status_scan_line(const char *line, uint32_t *mono_s, int *have_s,
-			    uint32_t *pid, int *have_p)
+static int status_scan_line(const char *line, struct status_scan *sc, int over)
 {
-	uint32_t ms = 0;
-	int have_ms = 0, rc;
+	int rc;
 
-	rc = line_match_u32(line, "sample_mono_s", mono_s, have_s);
+	if (over) {
+		if (line_has_key(line, "sample_mono_s") ||
+		    line_has_key(line, "writer_pid") ||
+		    line_has_key(line, "sample_mono_ms"))
+			return -1;
+		return 0;
+	}
+	rc = line_match_u32(line, "sample_mono_s", &sc->mono_s, &sc->have_s);
 	if (rc != 0)
 		return rc < 0 ? -1 : 0;
-	rc = line_match_u32(line, "writer_pid", pid, have_p);
+	rc = line_match_u32(line, "writer_pid", &sc->pid, &sc->have_p);
 	if (rc != 0)
 		return rc < 0 ? -1 : 0;
-	rc = line_match_u32(line, "sample_mono_ms", &ms, &have_ms);
+	rc = line_match_u32(line, "sample_mono_ms", &sc->mono_ms, &sc->have_ms);
 	return rc < 0 ? -1 : 0;
 }
 
@@ -244,15 +267,18 @@ static const char *copy_line(const char *p, char *line, uint32_t cap, int *over)
 
 static int status_scan_all(const char *text, uint32_t *mono_s, uint32_t *pid)
 {
+	struct status_scan sc = { 0 };
 	char line[128];
-	int have_s = 0, have_p = 0, over = 0;
+	int over = 0;
 
 	while (*text) {
 		text = copy_line(text, line, (uint32_t)sizeof(line), &over);
-		if (!over && status_scan_line(line, mono_s, &have_s, pid, &have_p) < 0)
+		if (status_scan_line(line, &sc, over) < 0)
 			return -1;
 	}
-	return (have_s && have_p && *pid > 0u) ? 0 : -1;
+	*mono_s = sc.mono_s;
+	*pid = sc.pid;
+	return (sc.have_s && sc.have_p && sc.pid > 0u) ? 0 : -1;
 }
 
 int status_validate(const char *text, uint32_t now_s, uint32_t max_age_s,

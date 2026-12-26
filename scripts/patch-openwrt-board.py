@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Patch OpenWrt realtek/rtl960x for Netlink HG323DAC v4.1 (idempotent)."""
-import pathlib, sys
+import pathlib
+import re
+import sys
 
 if len(sys.argv) != 2:
     raise SystemExit("usage: patch-openwrt-board.py <openwrt-dir>")
@@ -212,16 +214,23 @@ MODULE_PARM_DESC(pon_tx_tag2, "RTL9607C PON port 5 TX CPU tag word 2 (default 0x
 kcfg_f = ow / "target/linux/realtek/rtl960x/config-6.18"
 if kcfg_f.is_file():
     ks = kcfg_f.read_text()
-    if "CONFIG_PON=y" not in ks:
-        ks = ks.rstrip() + """
-CONFIG_PON=y
+    pon_config = """CONFIG_PON=y
 CONFIG_PON_GN25L95=y
 # CONFIG_PON_GN25L95_STORE is not set
 # CONFIG_PON_OMCI_INJECT is not set
 CONFIG_PON_RTL9603D=y
 # CONFIG_PON_SIM is not set
 """
-        kcfg_f.write_text(ks)
+    # Drop all previous definitions, including conflicting duplicates.
+    pon_symbols = set(re.findall(r"CONFIG_\w+", pon_config))
+    keep = []
+    for line in ks.splitlines():
+        setting = re.match(r"^(?:# )?(CONFIG_\w+)(?:=| is not set$)", line.strip())
+        if not setting or setting[1] not in pon_symbols:
+            keep.append(line)
+    patched = "\n".join([*keep, pon_config])
+    if patched != ks:
+        kcfg_f.write_text(patched)
         print(f"Patched {kcfg_f}")
     else:
         print(f"Already patched {kcfg_f}")

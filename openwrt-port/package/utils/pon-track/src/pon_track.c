@@ -8,6 +8,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -88,6 +89,19 @@ static int read_str(const char *path, char *buf, size_t n)
 	return 1;
 }
 
+static int parse_i32(const char *buf, int32_t *out)
+{
+	char *end;
+	long n;
+
+	errno = 0;
+	n = strtol(buf, &end, 10);
+	if (errno || end == buf || *end || n < INT32_MIN || n > INT32_MAX)
+		return 0;
+	*out = (int32_t)n;
+	return 1;
+}
+
 static int read_i32(const char *dir, const char *leaf, int32_t *out)
 {
 	char path[160];
@@ -97,8 +111,7 @@ static int read_i32(const char *dir, const char *leaf, int32_t *out)
 		return 0;
 	if (!read_str(path, buf, sizeof(buf)))
 		return 0;
-	*out = (int32_t)strtol(buf, NULL, 10);
-	return 1;
+	return parse_i32(buf, out);
 }
 
 static void read_u64_file(const char *dir, const char *leaf, uint64_t *out)
@@ -176,7 +189,7 @@ static void parse_oamd_line(const char *line, struct pt_data *d)
 		sscanf(line + 12, "%15s", d->ctc_ver);
 	else if (strncmp(line, "auth ", 5) == 0)
 		copy_str(d->auth, sizeof(d->auth), line + 5);
-	else if (strncmp(line, "registered ", 11) == 0)
+	else if (strncmp(line, "reg_events ", 11) == 0)
 		d->reg = (uint32_t)strtoul(line + 11, NULL, 10);
 	else if (strncmp(line, "deregistered ", 13) == 0)
 		d->dereg = (uint32_t)strtoul(line + 13, NULL, 10);
@@ -188,19 +201,22 @@ static void parse_oamd_line(const char *line, struct pt_data *d)
 		d->drv_err = (uint32_t)strtoul(line + 14, NULL, 10);
 }
 
-static void read_file_lines(const char *path, void (*cb)(const char *, struct pt_data *),
+static int read_file_lines(const char *path, void (*cb)(const char *, struct pt_data *),
 			    struct pt_data *d)
 {
 	FILE *fp = fopen(path, "r");
 	char line[256];
+	int ok;
 
 	if (!fp)
-		return;
+		return 0;
 	while (fgets(line, (int)sizeof(line), fp)) {
 		line[strcspn(line, "\r\n")] = '\0';
 		cb(line, d);
 	}
+	ok = !ferror(fp);
 	fclose(fp);
+	return ok;
 }
 
 static void parse_irqs(const char *path, struct pt_data *d)
@@ -264,9 +280,19 @@ static void read_net_if(const struct pt_paths *p, struct pt_data *d)
 		(void)read_str(path, d->lan_duplex, sizeof(d->lan_duplex));
 }
 
+static int read_ddm(const char *dir, struct pt_data *d)
+{
+	return dir &&
+	       read_i32(dir, "temp1_input", &d->temp_mc) &&
+	       read_i32(dir, "in0_input", &d->vcc_mv) &&
+	       read_i32(dir, "curr1_input", &d->bias_ma) &&
+	       read_i32(dir, "power1_input", &d->tx_uw) &&
+	       read_i32(dir, "power2_input", &d->rx_uw);
+}
+
 void pt_collect(const struct pt_paths *p, struct pt_data *d)
 {
-	FILE *fp;
+	char buf[32];
 
 	memset(d, 0, sizeof(*d));
 	copy_str(d->mode, sizeof(d->mode), "unknown");
@@ -278,27 +304,14 @@ void pt_collect(const struct pt_paths *p, struct pt_data *d)
 	copy_str(d->pon_duplex, sizeof(d->pon_duplex), "-");
 	copy_str(d->lan_duplex, sizeof(d->lan_duplex), "-");
 	d->eth_irq = -1;
+	d->laser = -1;
+	d->oam_up = -1;
 
 	read_file_lines(p->epon_status, parse_epon_line, d);
-	fp = fopen(p->oamd_status, "r");
-	if (fp) {
-		fclose(fp);
-		d->oamd_present = 1;
-		read_file_lines(p->oamd_status, parse_oamd_line, d);
-	}
-	if (read_i32(p->hwmon_dir, "temp1_input", &d->temp_mc)) {
-		d->has_ddm = 1;
-		(void)read_i32(p->hwmon_dir, "in0_input", &d->vcc_mv);
-		(void)read_i32(p->hwmon_dir, "curr1_input", &d->bias_ma);
-		(void)read_i32(p->hwmon_dir, "power1_input", &d->tx_uw);
-		(void)read_i32(p->hwmon_dir, "power2_input", &d->rx_uw);
-	}
-	{
-		char buf[32];
-
-		if (read_str(p->thermal_temp, buf, sizeof(buf)))
-			d->soc_mc = (int32_t)strtol(buf, NULL, 10);
-	}
+	d->oamd_present = read_file_lines(p->oamd_status, parse_oamd_line, d);
+	d->has_ddm = read_ddm(p->hwmon_dir, d);
+	d->has_soc_temp = read_str(p->thermal_temp, buf, sizeof(buf)) &&
+			  parse_i32(buf, &d->soc_mc);
 	read_net_if(p, d);
 	parse_irqs(p->interrupts, d);
 	parse_mem(p->meminfo, d);
@@ -316,25 +329,45 @@ static void fmt_dbm(int32_t uw, char *buf, size_t n)
 		snprintf(buf, n, "%s%d.%d dBm", neg ? "-" : "+", mag / 10, mag % 10);
 }
 
+static void fmt_temp(int32_t mc, int valid, char *buf, size_t n)
+{
+	if (!valid) {
+		copy_str(buf, n, "n/a");
+		return;
+	}
+	snprintf(buf, n, "%s%ld.%ld", mc < 0 ? "-" : "",
+		 labs((long)(mc / 1000)), labs((long)(mc % 1000)) / 100);
+}
+
+static const char *flag_text(int flag, const char *on, const char *off)
+{
+	return flag < 0 ? "unknown" : (flag ? on : off);
+}
+
 void pt_render_full(const struct pt_data *d, FILE *out)
 {
-	char txdb[20], rxdb[20];
-	const char *st = d->oam_up ? "OPERATIONAL" : (d->rx_sync ? "SIGNAL LOCK" : "DOWN");
+	char txdb[20], rxdb[20], temp[16], soc[16];
+	const char *st = flag_text(d->oam_up, "OPERATIONAL", d->rx_sync ? "SIGNAL LOCK" : "DOWN");
+	const char *laser = flag_text(d->laser, "ON", "OFF");
 
-	fmt_dbm(d->tx_uw, txdb, sizeof(txdb));
-	fmt_dbm(d->rx_uw, rxdb, sizeof(rxdb));
 	fprintf(out, "Link ID         : %s LLID0 (%s)\n", d->mode, d->llid0);
-	fprintf(out, "State           : %s (oamd %s, CTC %s, auth %s)\n",
+	fprintf(out, "State           : %s (oamd snapshot %s, CTC %s, auth %s)\n",
 		st, d->oamd_state, d->ctc_ver, d->auth);
-	fprintf(out, "Optical TX      : %s (%s, %ld uW, %ld mA)\n",
-		d->laser ? "ON" : "OFF", txdb, (long)d->tx_uw, (long)d->bias_ma);
-	fprintf(out, "Optical RX      : %s (%ld uW, sig=%d sync=%d %s)\n",
-		rxdb, (long)d->rx_uw, d->sig_det, d->rx_sync, d->rx_state);
 	if (d->has_ddm) {
-		fprintf(out, "Temp / Supply   : %ld.%ld C / %ld.%02ld V (SoC %ld.%ld C)\n",
-			(long)(d->temp_mc / 1000), (long)(abs(d->temp_mc % 1000) / 100),
-			(long)(d->vcc_mv / 1000), (long)(abs(d->vcc_mv % 1000) / 10),
-			(long)(d->soc_mc / 1000), (long)(abs(d->soc_mc % 1000) / 100));
+		fmt_dbm(d->tx_uw, txdb, sizeof(txdb));
+		fmt_dbm(d->rx_uw, rxdb, sizeof(rxdb));
+		fmt_temp(d->temp_mc, 1, temp, sizeof(temp));
+		fmt_temp(d->soc_mc, d->has_soc_temp, soc, sizeof(soc));
+		fprintf(out, "Optical TX      : %s (%s, %ld uW, %ld mA)\n",
+			laser, txdb, (long)d->tx_uw, (long)d->bias_ma);
+		fprintf(out, "Optical RX      : %s (%ld uW, sig=%d sync=%d %s)\n",
+			rxdb, (long)d->rx_uw, d->sig_det, d->rx_sync, d->rx_state);
+		fprintf(out, "Temp / Supply   : %s C / %ld.%02ld V (SoC %s C)\n",
+			temp, (long)(d->vcc_mv / 1000), (long)(abs(d->vcc_mv % 1000) / 10), soc);
+	} else {
+		fprintf(out, "Optical TX      : %s (DDM unavailable)\n", laser);
+		fprintf(out, "Optical RX      : n/a (sig=%d sync=%d %s)\n",
+			d->sig_det, d->rx_sync, d->rx_state);
 	}
 	fprintf(out, "SerDes / PBO    : sds_cfg %s | sidvalid %s\n",
 		d->sds_cfg[0] ? d->sds_cfg : "-", d->sidvalid[0] ? d->sidvalid : "-");
@@ -359,14 +392,16 @@ void pt_render_full(const struct pt_data *d, FILE *out)
 
 void pt_render_compact(const struct pt_data *d, FILE *out)
 {
-	char txdb[20], rxdb[20];
+	char txdb[20] = "n/a", rxdb[20] = "n/a", temp[16];
 
-	fmt_dbm(d->tx_uw, txdb, sizeof(txdb));
-	fmt_dbm(d->rx_uw, rxdb, sizeof(rxdb));
-	fprintf(out, "%s oam=%s tx=%s(%s) rx=%s temp=%ld.%ldC fec=%u/%u dereg=%u mem=%u.%uM\n",
-		d->mode, d->oam_up ? "up" : "down",
-		d->laser ? "on" : "off", txdb, rxdb,
-		(long)(d->temp_mc / 1000), (long)(abs(d->temp_mc % 1000) / 100),
+	if (d->has_ddm) {
+		fmt_dbm(d->tx_uw, txdb, sizeof(txdb));
+		fmt_dbm(d->rx_uw, rxdb, sizeof(rxdb));
+	}
+	fmt_temp(d->temp_mc, d->has_ddm, temp, sizeof(temp));
+	fprintf(out, "%s oam=%s tx=%s(%s) rx=%s temp=%s%s fec=%u/%u dereg=%u mem=%u.%uM\n",
+		d->mode, flag_text(d->oam_up, "up", "down"),
+		flag_text(d->laser, "on", "off"), txdb, rxdb, temp, d->has_ddm ? "C" : "",
 		d->fec_corr, d->fec_uncorr, d->dereg,
 		d->mem_avail_kb / 1024U, ((d->mem_avail_kb % 1024U) * 10U) / 1024U);
 }
@@ -379,10 +414,14 @@ static int parse_args(int argc, char **argv, int *watch_sec, int *compact)
 	for (i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "-w") == 0) {
 			*watch_sec = 2;
-			if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0]))
-				*watch_sec = (int)strtol(argv[++i], NULL, 10);
-			if (*watch_sec < 1)
-				*watch_sec = 1;
+			if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+				int32_t seconds;
+				if (!parse_i32(argv[++i], &seconds) || seconds < 1) {
+					fprintf(stderr, "Invalid watch interval\n");
+					return -1;
+				}
+				*watch_sec = seconds;
+			}
 		} else if (strcmp(argv[i], "-c") == 0) {
 			*compact = 1;
 		} else {
@@ -438,7 +477,7 @@ static int find_gn25l95_hwmon(char *out, size_t sz)
 
 int main(int argc, char **argv)
 {
-	char hwmon_buf[64] = "/sys/class/hwmon/hwmon0";
+	char hwmon_buf[64];
 	struct pt_paths paths = {
 		.epon_status = "/sys/kernel/debug/rtl9603d-pon/epon_status",
 		.oamd_status = "/var/run/oamd.status",
@@ -456,7 +495,8 @@ int main(int argc, char **argv)
 
 	if (rc != 0)
 		return rc > 0 ? 0 : 2;
-	(void)find_gn25l95_hwmon(hwmon_buf, sizeof(hwmon_buf));
+	if (find_gn25l95_hwmon(hwmon_buf, sizeof(hwmon_buf)) != 0)
+		paths.hwmon_dir = NULL;
 	clear = watch_sec > 0 && isatty(STDOUT_FILENO) && !compact;
 	do {
 		render_once(&paths, clear, compact);

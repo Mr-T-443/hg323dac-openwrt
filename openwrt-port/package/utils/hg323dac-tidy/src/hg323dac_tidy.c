@@ -6,8 +6,11 @@
 #define _GNU_SOURCE
 #include "hg323dac_tidy.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -34,6 +37,7 @@ int tidy_parse_meminfo(const char *path, struct tidy_meminfo *out)
 {
 	FILE *fp;
 	char line[160];
+	int have_avail = 0;
 
 	memset(out, 0, sizeof(*out));
 	fp = fopen(path, "r");
@@ -44,18 +48,20 @@ int tidy_parse_meminfo(const char *path, struct tidy_meminfo *out)
 			continue;
 		if (parse_kb_line(line, "MemFree:", &out->free_kb))
 			continue;
-		if (parse_kb_line(line, "MemAvailable:", &out->avail_kb))
+		if (parse_kb_line(line, "MemAvailable:", &out->avail_kb)) {
+			have_avail = 1;
 			continue;
-		if (parse_kb_line(line, "Buffers:", &out->buffers_kb))
-			continue;
+		}
+		(void)parse_kb_line(line, "Buffers:", &out->buffers_kb);
 		if (parse_kb_line(line, "Cached:", &out->cached_kb))
 			continue;
-		if (parse_kb_line(line, "SReclaimable:", &out->sreclaim_kb))
-			continue;
+		(void)parse_kb_line(line, "SReclaimable:", &out->sreclaim_kb);
 		(void)parse_kb_line(line, "Dirty:", &out->dirty_kb);
 	}
+	if (ferror(fp))
+		have_avail = 0;
 	fclose(fp);
-	return out->total_kb > 0 ? 0 : -1;
+	return out->total_kb > 0 && have_avail ? 0 : -1;
 }
 
 int tidy_read_u64(const char *path, uint64_t *out)
@@ -108,30 +114,29 @@ int tidy_clean_tmp(const char *dir_path, int ttl_sec, int dry_run, int64_t now_s
 	int removed = 0;
 
 	if (!dir)
-		return 0;
+		return -1;
 	while ((de = readdir(dir)) != NULL) {
-		char full[512];
 		struct stat st;
-		int len;
 
 		if (!tidy_is_stale_name(de->d_name))
 			continue;
-		len = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
-		if (len <= 0 || (size_t)len >= sizeof(full))
-			continue;
-		if (lstat(full, &st) != 0 || !S_ISREG(st.st_mode))
+		if (fstatat(dirfd(dir), de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+		    !S_ISREG(st.st_mode))
 			continue;
 		if (now_sec - (int64_t)st.st_mtime < (int64_t)ttl_sec)
 			continue;
-		if (dry_run || unlink(full) == 0)
-			removed++;
+		if (!dry_run && unlinkat(dirfd(dir), de->d_name, 0) != 0) {
+			closedir(dir);
+			return -1;
+		}
+		removed++;
 	}
 	closedir(dir);
 	return removed;
 }
 
 #ifndef HG323DAC_TIDY_NO_MAIN
-static int read_state(const char *path, int64_t *last_ts, int64_t *last_delta_kb)
+static int read_state(const char *path, int64_t now, int64_t *last_ts, int64_t *last_delta_kb)
 {
 	FILE *fp = fopen(path, "r");
 	long long ts = 0, dk = 0;
@@ -139,8 +144,9 @@ static int read_state(const char *path, int64_t *last_ts, int64_t *last_delta_kb
 	*last_ts = 0;
 	*last_delta_kb = 0;
 	if (!fp)
-		return -1;
-	if (fscanf(fp, "%lld %lld", &ts, &dk) >= 1) {
+		return errno == ENOENT ? 0 : -1;
+	/* Ignore legacy wall-clock timestamps and malformed future samples. */
+	if (fscanf(fp, "%lld %lld", &ts, &dk) == 2 && ts > 0 && ts <= now) {
 		*last_ts = (int64_t)ts;
 		*last_delta_kb = (int64_t)dk;
 	}
@@ -148,14 +154,22 @@ static int read_state(const char *path, int64_t *last_ts, int64_t *last_delta_kb
 	return 0;
 }
 
-static void write_state(const char *path, int64_t ts, int64_t delta_kb)
+static int write_state(const char *path, int64_t ts, int64_t delta_kb)
 {
-	FILE *fp = fopen(path, "w");
+	char tmp[256];
+	int fd, rc;
+	int len = snprintf(tmp, sizeof(tmp), "%s.XXXXXX", path);
 
-	if (!fp)
-		return;
-	fprintf(fp, "%lld %lld\n", (long long)ts, (long long)delta_kb);
-	fclose(fp);
+	if (len < 0 || (size_t)len >= sizeof(tmp))
+		return -1;
+	fd = mkstemp(tmp);
+	if (fd < 0)
+		return -1;
+	rc = dprintf(fd, "%lld %lld\n", (long long)ts, (long long)delta_kb);
+	if (close(fd) == 0 && rc > 0 && rename(tmp, path) == 0)
+		return 0;
+	unlink(tmp);
+	return -1;
 }
 
 static int write_drop_caches(const char *proc_dir, int lvl)
@@ -196,30 +210,53 @@ static void usage(const char *prog)
 		prog);
 }
 
+static int parse_limit(const char *arg, const char *value, struct tidy_opts *opt)
+{
+	char *end;
+	unsigned long long n;
+
+	if (!isdigit((unsigned char)*value))
+		return -1;
+	errno = 0;
+	n = strtoull(value, &end, 10);
+	if (errno || *end)
+		return -1;
+	if (strcmp(arg, "-l") == 0)
+		opt->low_avail_kb = n;
+	else if (strcmp(arg, "-c") == 0)
+		opt->crit_avail_kb = n;
+	else if (strcmp(arg, "-m") == 0 && n <= INT_MAX)
+		opt->cooldown_sec = (int)n;
+	else if (strcmp(arg, "-t") == 0 && n <= 100)
+		opt->tmp_warn_pct = (int)n;
+	else
+		return -1;
+	return 0;
+}
+
+static int matches(const char *arg, const char *short_name, const char *long_name)
+{
+	return strcmp(arg, short_name) == 0 || strcmp(arg, long_name) == 0;
+}
+
 static int parse_args(int argc, char **argv, struct tidy_opts *opt)
 {
 	int i;
 
 	for (i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--status") == 0) {
+		if (matches(argv[i], "-s", "--status")) {
 			opt->status_only = 1;
-		} else if (strcmp(argv[i], "-q") == 0 || strcmp(argv[i], "--quiet") == 0) {
+		} else if (matches(argv[i], "-q", "--quiet")) {
 			opt->quiet = 1;
-		} else if (strcmp(argv[i], "-f") == 0 || strcmp(argv[i], "--force") == 0) {
+		} else if (matches(argv[i], "-f", "--force")) {
 			opt->force = 1;
 		} else if (strcmp(argv[i], "--dry-run") == 0) {
 			opt->dry_run = 1;
-		} else if (strcmp(argv[i], "-l") == 0 && i + 1 < argc) {
-			opt->low_avail_kb = strtoull(argv[++i], NULL, 10);
-		} else if (strcmp(argv[i], "-c") == 0 && i + 1 < argc) {
-			opt->crit_avail_kb = strtoull(argv[++i], NULL, 10);
-		} else if (strcmp(argv[i], "-m") == 0 && i + 1 < argc) {
-			opt->cooldown_sec = atoi(argv[++i]);
-		} else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
-			opt->tmp_warn_pct = atoi(argv[++i]);
-		} else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+		} else if (matches(argv[i], "-h", "--help")) {
 			usage(argv[0]);
 			return 1;
+		} else if (i + 1 < argc && parse_limit(argv[i], argv[i + 1], opt) == 0) {
+			i++;
 		} else {
 			usage(argv[0]);
 			return -1;
@@ -246,16 +283,45 @@ static void print_status(const struct tidy_meminfo *mi, int tmp_pct,
 	else
 		printf("Conntrack       : n/a (bridge or disabled)\n");
 	if (last_ts > 0)
-		printf("Last Reclaim    : epoch %lld (%+lld kB MemAvailable)\n",
+		printf("Last Reclaim    : uptime %lld s (%+lld kB MemAvailable)\n",
 		       (long long)last_ts, (long long)last_delta_kb);
 	else
 		printf("Last Reclaim    : never (since boot)\n");
 }
 
+static int drop_and_measure(const struct tidy_opts *opt, int lvl,
+			    struct tidy_meminfo *after)
+{
+	char path[256];
+
+	/* Reclaim clean pages only. A global sync would force dirty data to flash. */
+	if (write_drop_caches(opt->proc_dir, lvl) != 0) {
+		syslog(LOG_WARNING, "drop_caches=%d failed: %s", lvl, strerror(errno));
+		return -1;
+	}
+	snprintf(path, sizeof(path), "%s/meminfo", opt->proc_dir);
+	if (tidy_parse_meminfo(path, after) != 0) {
+		syslog(LOG_WARNING, "failed to read %s after drop_caches=%d", path, lvl);
+		return -1;
+	}
+	return 0;
+}
+
+static int reclaim_level(const struct tidy_opts *opt, int lvl, struct tidy_meminfo *after)
+{
+	if (drop_and_measure(opt, lvl, after) != 0)
+		return -1;
+	if (lvl == 1 && tidy_decide_drop(after, opt, 1) == 3) {
+		lvl = 3;
+		if (drop_and_measure(opt, lvl, after) != 0)
+			return -1;
+	}
+	return lvl;
+}
+
 static int run_reclaim(const struct tidy_opts *opt, struct tidy_meminfo *before,
 		       int64_t now_sec, int64_t last_ts)
 {
-	char mem_path[256];
 	struct tidy_meminfo after;
 	int lvl;
 	int64_t delta_kb;
@@ -266,7 +332,6 @@ static int run_reclaim(const struct tidy_opts *opt, struct tidy_meminfo *before,
 	if (lvl == 0)
 		return 0;
 
-	snprintf(mem_path, sizeof(mem_path), "%s/meminfo", opt->proc_dir);
 	if (opt->dry_run) {
 		if (!opt->quiet)
 			printf("DRY-RUN: would drop_caches=%d (avail=%llu kB)\n",
@@ -274,24 +339,14 @@ static int run_reclaim(const struct tidy_opts *opt, struct tidy_meminfo *before,
 		return 0;
 	}
 
-	if (before->dirty_kb > 0)
-		sync();
-	if (write_drop_caches(opt->proc_dir, lvl) != 0) {
-		syslog(LOG_WARNING, "hg323dac-tidy: drop_caches=%d failed: %s",
-		       lvl, strerror(errno));
+	lvl = reclaim_level(opt, lvl, &after);
+	if (lvl < 0)
+		return -1;
+	delta_kb = (int64_t)after.avail_kb - (int64_t)before->avail_kb;
+	if (write_state(opt->state_file, now_sec, delta_kb) != 0) {
+		syslog(LOG_WARNING, "failed to save cooldown to %s", opt->state_file);
 		return -1;
 	}
-	if (tidy_parse_meminfo(mem_path, &after) == 0 && lvl == 1) {
-		int lvl2 = tidy_decide_drop(&after, opt, 1);
-
-		if (lvl2 > 0) {
-			(void)write_drop_caches(opt->proc_dir, lvl2);
-			lvl = lvl2;
-			(void)tidy_parse_meminfo(mem_path, &after);
-		}
-	}
-	delta_kb = (int64_t)after.avail_kb - (int64_t)before->avail_kb;
-	write_state(opt->state_file, now_sec, delta_kb);
 	syslog(LOG_INFO, "reclaimed drop_caches=%d avail %llu->%llu kB (%+lld kB)",
 	       lvl, (unsigned long long)before->avail_kb,
 	       (unsigned long long)after.avail_kb, (long long)delta_kb);
@@ -299,6 +354,81 @@ static int run_reclaim(const struct tidy_opts *opt, struct tidy_meminfo *before,
 		printf("Reclaimed (drop_caches=%d): MemAvailable %llu -> %llu kB (%+lld kB)\n",
 		       lvl, (unsigned long long)before->avail_kb,
 		       (unsigned long long)after.avail_kb, (long long)delta_kb);
+	return 0;
+}
+
+static int read_conntrack(const char *proc_dir, uint64_t *count, uint64_t *max)
+{
+	char ct_c_path[256], ct_m_path[256];
+
+	snprintf(ct_c_path, sizeof(ct_c_path), "%s/sys/net/netfilter/nf_conntrack_count", proc_dir);
+	snprintf(ct_m_path, sizeof(ct_m_path), "%s/sys/net/netfilter/nf_conntrack_max", proc_dir);
+	return tidy_read_u64(ct_c_path, count) == 0 &&
+	       tidy_read_u64(ct_m_path, max) == 0 && *max > 0;
+}
+
+static int clean_tmp(const struct tidy_opts *opt, int tmp_pct)
+{
+	int removed = tidy_clean_tmp(opt->tmp_dir, opt->tmp_ttl_sec, opt->dry_run, time(NULL));
+
+	if (removed < 0)
+		syslog(LOG_WARNING, "failed to clean %s", opt->tmp_dir);
+	if (removed > 0)
+		syslog(LOG_INFO, "%s %d stale scratch file(s) from %s",
+		       opt->dry_run ? "would prune" : "pruned", removed, opt->tmp_dir);
+	if (tmp_pct >= opt->tmp_warn_pct)
+		syslog(LOG_WARNING, "%s usage high: %d%%", opt->tmp_dir, tmp_pct);
+	return removed;
+}
+
+static void report_idle(const struct tidy_opts *opt, const struct tidy_meminfo *mi,
+			int tmp_pct, int removed)
+{
+	if (!opt->quiet && !opt->force && mi->avail_kb >= opt->low_avail_kb)
+		printf("OK: MemAvailable=%llu kB (/tmp=%d%%, %s=%d)\n",
+		       (unsigned long long)mi->avail_kb, tmp_pct,
+		       opt->dry_run ? "would_prune" : "stale_pruned", removed);
+}
+
+static int run_tidy(struct tidy_opts opt)
+{
+	struct tidy_meminfo mi;
+	char mem_path[256];
+	uint64_t ct_cnt = 0, ct_max = 0;
+	int has_ct, tmp_pct, removed = 0, rc;
+	struct timespec now;
+	int64_t last_ts = 0, last_delta = 0;
+
+	snprintf(mem_path, sizeof(mem_path), "%s/meminfo", opt.proc_dir);
+
+	if (tidy_parse_meminfo(mem_path, &mi) != 0) {
+		fprintf(stderr, "hg323dac-tidy: failed to read %s\n", mem_path);
+		return 1;
+	}
+	has_ct = read_conntrack(opt.proc_dir, &ct_cnt, &ct_max);
+	tmp_pct = tmp_used_pct(opt.tmp_dir);
+	if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+		perror("clock_gettime");
+		return 1;
+	}
+	if (read_state(opt.state_file, now.tv_sec, &last_ts, &last_delta) != 0) {
+		syslog(LOG_WARNING, "failed to read %s", opt.state_file);
+		return 1;
+	}
+	if (opt.status_only) {
+		print_status(&mi, tmp_pct, has_ct, ct_cnt, ct_max, last_ts, last_delta);
+		return 0;
+	}
+
+	removed = clean_tmp(&opt, tmp_pct);
+	if (has_ct && (ct_cnt * 100ULL) / ct_max >= 85ULL)
+		syslog(LOG_WARNING, "conntrack high: %llu/%llu",
+		       (unsigned long long)ct_cnt, (unsigned long long)ct_max);
+
+	rc = run_reclaim(&opt, &mi, now.tv_sec, last_ts);
+	if (rc != 0 || removed < 0)
+		return 1;
+	report_idle(&opt, &mi, tmp_pct, removed);
 	return 0;
 }
 
@@ -316,51 +446,13 @@ int main(int argc, char **argv)
 		.tmp_dir = "/tmp",
 		.state_file = "/var/run/hg323dac-tidy.state",
 	};
-	struct tidy_meminfo mi;
-	char mem_path[256], ct_c_path[256], ct_m_path[256];
-	uint64_t ct_cnt = 0, ct_max = 0;
-	int has_ct, tmp_pct, removed = 0, rc;
-	int64_t now_sec = (int64_t)time(NULL), last_ts = 0, last_delta = 0;
+	int rc = parse_args(argc, argv, &opt);
 
-	rc = parse_args(argc, argv, &opt);
 	if (rc != 0)
 		return rc > 0 ? 0 : 1;
-
 	openlog("hg323dac-tidy", LOG_PID, LOG_DAEMON);
-	snprintf(mem_path, sizeof(mem_path), "%s/meminfo", opt.proc_dir);
-	snprintf(ct_c_path, sizeof(ct_c_path), "%s/sys/net/netfilter/nf_conntrack_count", opt.proc_dir);
-	snprintf(ct_m_path, sizeof(ct_m_path), "%s/sys/net/netfilter/nf_conntrack_max", opt.proc_dir);
-
-	if (tidy_parse_meminfo(mem_path, &mi) != 0) {
-		fprintf(stderr, "hg323dac-tidy: failed to read %s\n", mem_path);
-		closelog();
-		return 1;
-	}
-	has_ct = (tidy_read_u64(ct_c_path, &ct_cnt) == 0 &&
-		  tidy_read_u64(ct_m_path, &ct_max) == 0 && ct_max > 0);
-	tmp_pct = tmp_used_pct(opt.tmp_dir);
-	(void)read_state(opt.state_file, &last_ts, &last_delta);
-
-	if (opt.status_only) {
-		print_status(&mi, tmp_pct, has_ct, ct_cnt, ct_max, last_ts, last_delta);
-		closelog();
-		return 0;
-	}
-
-	removed = tidy_clean_tmp(opt.tmp_dir, opt.tmp_ttl_sec, opt.dry_run, now_sec);
-	if (removed > 0)
-		syslog(LOG_INFO, "pruned %d stale scratch file(s) from %s", removed, opt.tmp_dir);
-	if (tmp_pct >= opt.tmp_warn_pct)
-		syslog(LOG_WARNING, "%s usage high: %d%%", opt.tmp_dir, tmp_pct);
-	if (has_ct && (ct_cnt * 100ULL) / ct_max >= 85ULL)
-		syslog(LOG_WARNING, "conntrack high: %llu/%llu",
-		       (unsigned long long)ct_cnt, (unsigned long long)ct_max);
-
-	rc = run_reclaim(&opt, &mi, now_sec, last_ts);
-	if (!opt.quiet && opt.force == 0 && mi.avail_kb >= opt.low_avail_kb)
-		printf("OK: MemAvailable=%llu kB (/tmp=%d%%, stale_pruned=%d)\n",
-		       (unsigned long long)mi.avail_kb, tmp_pct, removed);
+	rc = run_tidy(opt);
 	closelog();
-	return rc == 0 ? 0 : 1;
+	return rc;
 }
 #endif

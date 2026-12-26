@@ -15,7 +15,7 @@ on:
         default: 'hg323dac-gui-router.config'
         type: string
       nuke_cache:
-        description: 'Cold build: delete existing Actions caches before building'
+        description: 'Cold build: delete HG323 caches for this ref before building'
         required: false
         default: false
         type: boolean
@@ -52,22 +52,24 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Optional cold cache reset
+        timeout-minutes: 5
         if: github.event.inputs.nuke_cache == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           while true; do
-            IDS=$(gh cache list --repo "${GITHUB_REPOSITORY}" --limit 100 --json id --jq '.[].id')
+            IDS=$(gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --key hg323- --limit 100 --json id --jq '.[].id')
             [ -n "${IDS}" ] || break
             for id in ${IDS}; do
               echo "Deleting cache ${id}"
-              gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+              gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}"
             done
           done
 
       - name: Reclaim runner disk & inspect cores/RAM
         run: |
+          set -euo pipefail
           FREE_GB=$(df --output=avail -BG / | tail -n 1 | tr -dc '0-9')
           echo "Free disk before prune: ${FREE_GB} GB"
           if [ "${FREE_GB}" -lt 30 ]; then
@@ -120,9 +122,6 @@ jobs:
             openwrt/feeds/packages
             openwrt/feeds/luci
           key: hg323-feeds-v2-${{ env.OPENWRT_COMMIT }}
-          restore-keys: |
-            hg323-feeds-v2-
-            hg323-feeds-v1-
 
       - name: Restore host tools & cross-toolchain cache
         id: restore_tc
@@ -134,8 +133,6 @@ jobs:
             openwrt/staging_dir/hostpkg
             openwrt/staging_dir/toolchain-*
           key: hg323-tc-v2-${{ env.OPENWRT_COMMIT }}
-          restore-keys: |
-            hg323-tc-v2-
 
       - name: Restore ccache
         id: restore_ccache
@@ -143,9 +140,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: openwrt/.ccache
-          key: hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: hg323-initramfs-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-
+            hg323-initramfs-ccache-v1-${{ env.OPENWRT_COMMIT }}-
 
       - name: Report cache restore hits
         run: |
@@ -161,19 +158,19 @@ jobs:
 
       - name: Build initramfs firmware (all cores, verbose log on failure)
         run: |
-          set -o pipefail
+          set -euo pipefail
           T0=$(date +%s)
           if ! make -C openwrt -j"${BUILD_THREADS}"; then
             echo "=== Parallel build failed; retrying single-threaded with V=s ==="
-            make -C openwrt -j1 V=s 2>&1 | tee build-verbose.log
-            rc=${PIPESTATUS[0]}
+            rc=0
+            make -C openwrt -j1 V=s 2>&1 | tee build-verbose.log || rc=$?
             {
-              echo "### Failed Build Tail"
+              echo "### Serial retry tail (exit ${rc})"
               echo '```text'
               tail -n 120 build-verbose.log
               echo '```'
             } >> "${GITHUB_STEP_SUMMARY}"
-            exit "${rc}"
+            if [ "${rc}" -ne 0 ]; then exit "${rc}"; fi
           fi
           echo "BUILD_SECS=$(( $(date +%s) - T0 ))" >> "${GITHUB_ENV}"
 
@@ -198,15 +195,17 @@ jobs:
 
       - name: Verify initramfs image & write summary
         run: |
+          set -euo pipefail
+          grep -qE '^CONFIG_TARGET_ROOTFS_(INITRAMFS|SQUASHFS)=y$' openwrt/.config
           OUT="openwrt/bin/targets/realtek/rtl960x"
           ls -lh "${OUT}"
           if grep -q '^CONFIG_TARGET_ROOTFS_INITRAMFS=y' openwrt/.config; then
             INITRAMFS=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-initramfs-kernel.bin' | head -n 1)
-            test -n "${INITRAMFS}"
+            test -s "${INITRAMFS}"
           fi
           if grep -q '^CONFIG_TARGET_ROOTFS_SQUASHFS=y' openwrt/.config; then
             SYSUP=$(find "${OUT}" -maxdepth 1 -name '*netlink_hg323dac-v41-squashfs-sysupgrade.bin' | head -n 1)
-            test -n "${SYSUP}"
+            test -s "${SYSUP}"
             echo "Sysupgrade contents:"
             tar -tf "${SYSUP}"
           fi
@@ -281,18 +280,19 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: openwrt/.ccache
-          key: hg323-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: hg323-initramfs-ccache-v1-${{ env.OPENWRT_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Prune superseded caches (stay within 10 GB repo limit)
         if: always()
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v2- hg323-ccache-v1-; do
+          set -euo pipefail
+          for prefix in hg323-dl-v3- hg323-dl-v2- hg323-dl-v1- hg323-feeds-v2- hg323-feeds-v1- hg323-tc-v2- hg323-initramfs-ccache-v1-; do
             gh cache list --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF}" --limit 100 --json id,key,createdAt \
               --jq "[.[] | select(.key | startswith(\"${prefix}\"))] | sort_by(.createdAt) | reverse | .[1:] | .[].id" \
               | while read -r id; do
-                  [ -n "${id}" ] && echo "Deleting old cache ${id} (${prefix})" && gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+                  gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || echo "::warning::Could not delete cache ${id} (${prefix})"
                 done
           done
           gh api "repos/${GITHUB_REPOSITORY}/actions/cache/usage" || true

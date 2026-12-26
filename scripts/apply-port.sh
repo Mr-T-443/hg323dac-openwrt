@@ -9,6 +9,10 @@ test -d "${OW_DIR}/target/linux/realtek" || {
   echo "ERROR: OpenWrt tree not found at ${OW_DIR}" >&2
   exit 1
 }
+test -f "${OW_DIR}/target/linux/realtek/rtl960x/config-6.18" || {
+  echo "ERROR: missing rtl960x/config-6.18 for PON configuration" >&2
+  exit 1
+}
 
 # Verify oamd UAPI header matches kernel header
 cmp -s \
@@ -76,15 +80,25 @@ else
 fi
 
 # Feeds: packages (+ optional Phase 5 extras) + luci (when enabled).
+install_if_requested() {
+  local feed="$1" pkg="$2"
+  if grep -qE "^CONFIG_PACKAGE_${pkg}=[ym]$" "${CFG_SRC}"; then
+    (cd "${OW_DIR}" && ./scripts/feeds install -p "${feed}" "${pkg}") || {
+      echo "ERROR: failed to install ${pkg} from ${feed}" >&2
+      exit 1
+    }
+  fi
+}
+
 if [ ! -f "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile" ]; then
   (cd "${OW_DIR}" && ./scripts/feeds update packages)
 else
   (cd "${OW_DIR}" && ./scripts/feeds update -i)
 fi
 (cd "${OW_DIR}" && ./scripts/feeds install -p packages iperf3 i2c-tools)
-grep -q '^CONFIG_PACKAGE_sqm-scripts=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages sqm-scripts) || true
-grep -q '^CONFIG_PACKAGE_https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages https-dns-proxy) || true
-grep -q '^CONFIG_PACKAGE_chrony=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p packages chrony) || true
+install_if_requested packages sqm-scripts
+install_if_requested packages https-dns-proxy
+install_if_requested packages chrony
 if grep -q '^CONFIG_PACKAGE_mosquitto-nossl=y' "${CFG_SRC}"; then
   python3 "${REPO_ROOT}/openwrt-port/package/utils/mosquitto-min/enable-ws-mbedtls.py" \
     "${OW_DIR}/feeds/packages/net/mosquitto/Makefile"
@@ -94,13 +108,13 @@ fi
 python3 "${REPO_ROOT}/openwrt-port/package/utils/i2c-tools-min/strip-python.py" \
   "${OW_DIR}/feeds/packages/utils/i2c-tools/Makefile"
 
-if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}" || grep -q '^CONFIG_PACKAGE_luci-app-temp=y' "${CFG_SRC}"; then
+if grep -qE '^CONFIG_PACKAGE_luci-app-(onu|temp|sqm|https-dns-proxy)=[ym]$' "${CFG_SRC}"; then
   if [ ! -f "${OW_DIR}/feeds/luci/collections/luci-light/Makefile" ]; then
     (cd "${OW_DIR}" && ./scripts/feeds update luci)
   fi
   (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-light)
-  grep -q '^CONFIG_PACKAGE_luci-app-sqm=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-sqm) || true
-  grep -q '^CONFIG_PACKAGE_luci-app-https-dns-proxy=y' "${CFG_SRC}" && (cd "${OW_DIR}" && ./scripts/feeds install -p luci luci-app-https-dns-proxy) || true
+  install_if_requested luci luci-app-sqm
+  install_if_requested luci luci-app-https-dns-proxy
 fi
 
 if grep -q '^CONFIG_PACKAGE_luci-app-onu=y' "${CFG_SRC}"; then
@@ -143,6 +157,13 @@ printf 'CONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> "${OW_DIR}/.config"
 make -C "${OW_DIR}" defconfig
 
 # Enforce safety & hygiene invariants
+case "${CONFIG_FILE}" in
+  hg323dac-wired-router.config|hg323dac-wifi24-router.config|\
+  hg323dac-dualband-router.config|hg323dac-minimal-onu.config)
+    sh "${REPO_ROOT}/tools/check_release_configs.sh" --resolved "${CONFIG_FILE}" "${OW_DIR}/.config"
+    ;;
+esac
+
 for req_pkg in luci-app-onu onud luci-app-temp tempd ucode-mod-socket oamd pon-track kmod-rtl8192fe kmod-rtl8812fe; do
   if grep -qE "^CONFIG_PACKAGE_${req_pkg}=[ym]" "${CFG_SRC}"; then
     grep -qE "^CONFIG_PACKAGE_${req_pkg}=[ym]" "${OW_DIR}/.config" || {

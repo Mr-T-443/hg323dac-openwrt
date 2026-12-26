@@ -3235,11 +3235,10 @@ static int rtl9603d_pbo_sdk_reset(struct rtl9603d_pon *p, bool cold_init)
 		return err;
 
 	rtl9603d_pbo_apply_sdk_mac_cfg(p);
-	if (cold_init) {
-		err = rtl9603d_pbo_post_cold_init(p);
-		if (err)
-			return err;
-	}
+	/* Restore CNT_MASK, scheduler, SID2QID/SIDVALID, and active LLID0 flows. */
+	err = rtl9603d_pbo_post_cold_init(p);
+	if (err)
+		return err;
 	rtl9603d_pbo_gmii_enable(p, cold_init);
 	return 0;
 }
@@ -3302,21 +3301,22 @@ static void rtl9603d_oam_dump_entry(struct seq_file *s,
 
 static void rtl9603d_oam_dump_cf_dbg(struct seq_file *s, struct rtl9603d_pon *p)
 {
-	u32 cf_cfg = 0, cf_en = 0;
+	u32 cf_cfg = 0, cf_en = 0, sidmap = 0;
 
 	if (p->switch_regmap) {
 		regmap_read(p->switch_regmap, RTL9603D_SW_CF_CFG, &cf_cfg);
 		regmap_read(p->switch_regmap, RTL9603D_SW_CF_EN, &cf_en);
+		regmap_read(p->switch_regmap, RTL9603D_EPON_LLID_SIDMAP_CTRL, &sidmap);
 	}
 	if (p->pbo_ready && p->pbo) {
-		seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x probe_us=0x%08x probe_ds=0x%08x\n",
-			   cf_cfg, cf_en,
+		seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x sidmap=0x%08x probe_us=0x%08x probe_ds=0x%08x\n",
+			   cf_cfg, cf_en, sidmap,
 			   readl(p->pbo + RTL9603D_PBO_US_PROBE_SEL),
 			   readl(p->pbo + RTL9603D_PBO_DS_PROBE_SEL));
 		return;
 	}
-	seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x probe_us=n/a probe_ds=n/a\n",
-		   cf_cfg, cf_en);
+	seq_printf(s, "cf_dbg: cf_cfg=0x%08x cf_en=0x%08x sidmap=0x%08x probe_us=n/a probe_ds=n/a\n",
+		   cf_cfg, cf_en, sidmap);
 }
 
 static u32 rtl9603d_oam_ring_snapshot(const struct rtl9603d_oam_log_entry *ring,
@@ -3432,6 +3432,7 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   readl(p->pbo + RTL9603D_PBO_US_BW_THRES),
 			   readl(p->pbo + RTL9603D_PBO_US_DBA_IFG),
 			   readl(p->pbo + RTL9603D_PBO_US_DBG_CTRL));
+		/* us_rx_good/us_tx_sid read group 0 (SID 8 OAM); pbo_g3 covers SIDs 9..127 incl. SID+64. */
 		seq_printf(s, "pbo_cnt: us_rx_good=%u us_rx_err=%u us_rx_drop=%u us_tx_sid=%u ds_rx_err=%u ds_rx_drop=%u\n",
 			   readl(p->pbo + RTL9603D_PBO_US_RX_GOOD_CNT),
 			   readl(p->pbo + RTL9603D_PBO_US_RX_ERR_CNT),

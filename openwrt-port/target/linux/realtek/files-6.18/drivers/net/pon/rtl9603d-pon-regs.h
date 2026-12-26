@@ -79,6 +79,7 @@
 #define RTL9603D_OAM_MUX_PORT(p)		BIT(p)
 #define RTL9603D_OAM_EN				0x0170f4	/* 1b/port, ports 0..5 */
 #define RTL9603D_OAM_EN_PORT(p)			BIT(p)
+#define RTL9603D_EPON_LLID_SIDMAP_CTRL		0x01c2a4	/* 2b/prio -> QID idx */
 #define RTL9603D_OAM_CTRL_0			0x01c2ec	/* bits 2:0 OAM_PRIORITY */
 #define RTL9603D_OAM_CTRL_0_PRIO_MASK		GENMASK(2, 0)
 

@@ -57,6 +57,11 @@
 #define EPON_WATCH_FAST_MS	200U
 #define EPON_WATCH_IDLE_MS	1000U
 #define EPON_CDR_PERIOD_MS	2000U
+#define EPON_WEDGE_CHECK_MS	5000U
+#define EPON_WEDGE_STALL_MIN	3U
+#define EPON_WEDGE_REG_LOOP_MIN	2U
+#define EPON_WEDGE_COOLDOWN_MS	60000U
+#define EPON_WEDGE_MAX_REC	5U
 #define EPON_TX_SAFETY_MS	1000U
 #define EPON_TX_MAX_TEMP_C_DEF	85
 #define EPON_TX_MAX_BIAS_MA_DEF	80U
@@ -109,6 +114,37 @@ struct rtl9603d_epon_rx_slot {
 	u8 data[RTL9603D_EPON_FRAME_MAX];
 };
 
+enum rtl9603d_wedge_action {
+	WEDGE_ACT_NONE = 0,
+	WEDGE_ACT_RECOVER,
+	WEDGE_ACT_EXHAUSTED,
+};
+
+struct rtl9603d_pbo_wedge_sample {
+	u32 now_ms;
+	u32 gate0;
+	u32 tx_sid;
+	u32 rx_err;
+	u32 reg_done;
+	bool llid_valid;
+	bool oam_up;
+};
+
+struct rtl9603d_pbo_wedge {
+	bool primed;
+	bool has_recovered;
+	bool limit_logged;
+	u32 last_sample_ms;
+	u32 last_recover_ms;
+	u32 prev_gate0;
+	u32 prev_tx_sid;
+	u32 prev_rx_err;
+	u32 prev_reg_done;
+	u32 stall_samples;
+	u32 reg_loop_cnt;
+	u32 recoveries;
+};
+
 struct rtl9603d_pon {
 	struct device *dev;
 	struct mutex lock;
@@ -142,6 +178,9 @@ struct rtl9603d_pon {
 	bool cdr_waiting;
 	u32 cdr_since_ms;
 	u32 cdr_resets;
+
+	/* Bounded PBO_US wedge auto-recovery state (under lock) */
+	struct rtl9603d_pbo_wedge pbo_wedge;
 
 	/* Async flags set by NAPI RX hook */
 	unsigned long pending;
@@ -615,7 +654,7 @@ static void rtl9603d_pbo_tcont_en_set(struct rtl9603d_pon *p,
 {
 	u32 bit, v;
 
-	if (!p->pbo_ready || !p->pbo || tcont > RTL9603D_PBO_NUM_TCONTS)
+	if (!p->pbo_ready || !p->pbo || tcont >= RTL9603D_PBO_NUM_TCONTS)
 		return;
 	bit = BIT(tcont);
 	v = readl(p->pbo + RTL9603D_PBO_US_TCONT_EN);
@@ -1230,26 +1269,162 @@ static void rtl9603d_epon_cdr_tick(struct rtl9603d_pon *p, u32 rx)
 			 p->cdr_resets, rx & 0x1ffU);
 }
 
-static void rtl9603d_epon_work_fn(struct work_struct *work)
-{
-	struct rtl9603d_pon *p = container_of(to_delayed_work(work),
-					      struct rtl9603d_pon, epon_work);
-	unsigned long bits;
-	bool valid = false;
-	u16 llid = RTL9603D_EPON_LLID_NONE;
-	u32 rx;
-	int los;
-	unsigned int next_ms = EPON_WATCH_IDLE_MS;
+static int rtl9603d_pbo_sdk_reset(struct rtl9603d_pon *p, bool cold_init);
 
-	mutex_lock(&p->lock);
-	if (p->removing || !p->epon_mode) {
-		mutex_unlock(&p->lock);
+static void rtl9603d_pbo_wedge_disarm(struct rtl9603d_pbo_wedge *w)
+{
+	w->primed = false;
+	w->stall_samples = 0;
+	w->reg_loop_cnt = 0;
+}
+
+static void rtl9603d_pbo_wedge_reset(struct rtl9603d_pbo_wedge *w)
+{
+	rtl9603d_pbo_wedge_disarm(w);
+	w->has_recovered = false;
+	w->limit_logged = false;
+	w->last_recover_ms = 0;
+	w->recoveries = 0;
+}
+
+static void rtl9603d_pbo_wedge_update_stall(struct rtl9603d_pbo_wedge *w,
+					    const struct rtl9603d_pbo_wedge_sample *in)
+{
+	u32 d_gate = in->gate0 - w->prev_gate0;
+	u32 d_tx_sid = in->tx_sid - w->prev_tx_sid;
+	u32 d_rx_err = in->rx_err - w->prev_rx_err;
+	u32 d_reg = in->reg_done - w->prev_reg_done;
+	bool reg_loop;
+
+	if (!d_gate || d_tx_sid) {
+		w->stall_samples = 0;
+		w->reg_loop_cnt = 0;
+		return;
+	}
+	if (in->oam_up)
+		w->reg_loop_cnt = 0;
+	else
+		w->reg_loop_cnt += d_reg;
+
+	reg_loop = !in->oam_up && w->reg_loop_cnt >= EPON_WEDGE_REG_LOOP_MIN;
+	if (d_rx_err || reg_loop)
+		w->stall_samples++;
+	else
+		w->stall_samples = 0;
+}
+
+static enum rtl9603d_wedge_action
+rtl9603d_pbo_wedge_check_budget(struct rtl9603d_pbo_wedge *w, u32 now_ms)
+{
+	if (w->has_recovered &&
+	    (u32)(now_ms - w->last_recover_ms) < EPON_WEDGE_COOLDOWN_MS)
+		return WEDGE_ACT_NONE;
+	if (w->recoveries >= EPON_WEDGE_MAX_REC) {
+		if (w->limit_logged)
+			return WEDGE_ACT_NONE;
+		w->limit_logged = true;
+		return WEDGE_ACT_EXHAUSTED;
+	}
+	w->recoveries++;
+	w->has_recovered = true;
+	w->last_recover_ms = now_ms;
+	rtl9603d_pbo_wedge_disarm(w);
+	return WEDGE_ACT_RECOVER;
+}
+
+static enum rtl9603d_wedge_action
+rtl9603d_pbo_wedge_eval(struct rtl9603d_pbo_wedge *w,
+			const struct rtl9603d_pbo_wedge_sample *in)
+{
+	if (!w->primed) {
+		w->primed = true;
+		w->last_sample_ms = in->now_ms;
+		w->prev_gate0 = in->gate0;
+		w->prev_tx_sid = in->tx_sid;
+		w->prev_rx_err = in->rx_err;
+		w->prev_reg_done = in->reg_done;
+		return WEDGE_ACT_NONE;
+	}
+	if ((u32)(in->now_ms - w->last_sample_ms) < EPON_WEDGE_CHECK_MS)
+		return WEDGE_ACT_NONE;
+
+	rtl9603d_pbo_wedge_update_stall(w, in);
+	w->last_sample_ms = in->now_ms;
+	w->prev_gate0 = in->gate0;
+	w->prev_tx_sid = in->tx_sid;
+	w->prev_rx_err = in->rx_err;
+	w->prev_reg_done = in->reg_done;
+
+	if (!in->llid_valid || w->stall_samples < EPON_WEDGE_STALL_MIN)
+		return WEDGE_ACT_NONE;
+	return rtl9603d_pbo_wedge_check_budget(w, in->now_ms);
+}
+
+static bool rtl9603d_pbo_wedge_active(const struct rtl9603d_pon *p, int los)
+{
+	return !los && p->laser_on && !p->tx_tripped && p->pbo_ready &&
+	       p->pbo && !p->data_hold;
+}
+
+static void rtl9603d_pbo_wedge_log_and_recover(struct rtl9603d_pon *p,
+					       const struct rtl9603d_pbo_wedge_sample *s,
+					       u32 gate_d, u32 rx_err_d,
+					       u32 reg_loop)
+{
+	int err;
+
+	dev_warn(p->dev, "PBO_US wedge detected (gate_d=%u tx_sid=%u rx_err_d=%u reg_loop=%u oam_up=%u); SDK reset %u/%u\n",
+		 gate_d, s->tx_sid, rx_err_d, reg_loop, s->oam_up,
+		 p->pbo_wedge.recoveries, EPON_WEDGE_MAX_REC);
+	err = rtl9603d_pbo_sdk_reset(p, false);
+	if (err)
+		dev_err(p->dev, "PBO_US wedge auto-recovery failed: %d\n", err);
+}
+
+static void rtl9603d_pbo_wedge_tick(struct rtl9603d_pon *p, int los,
+				    bool llid_valid)
+{
+	struct rtl9603d_pbo_wedge *w = &p->pbo_wedge;
+	struct rtl9603d_pbo_wedge_sample s;
+	enum rtl9603d_wedge_action act;
+	u32 prev_gate, prev_rx_err, reg_loop;
+
+	if (!rtl9603d_pbo_wedge_active(p, los)) {
+		rtl9603d_pbo_wedge_disarm(w);
 		return;
 	}
 
-	bits = xchg(&p->pending, 0);
-	rtl9603d_epon_poll_intr(p);
+	s.now_ms = (u32)ktime_to_ms(ktime_get());
+	if (w->primed && (u32)(s.now_ms - w->last_sample_ms) < EPON_WEDGE_CHECK_MS)
+		return;
 
+	s.gate0 = 0;
+	if (regmap_read(p->switch_regmap, RTL9603D_EPON_CNT_RX_GATE, &s.gate0))
+		return;
+	s.tx_sid = readl(p->pbo + RTL9603D_PBO_US_TX_SID_CNT);
+	s.rx_err = readl(p->pbo + RTL9603D_PBO_US_RX_ERR_CNT);
+	s.reg_done = p->cnt_reg_done;
+	s.llid_valid = llid_valid;
+	s.oam_up = p->oam_up;
+
+	prev_gate = w->prev_gate0;
+	prev_rx_err = w->prev_rx_err;
+	reg_loop = s.oam_up ? 0U :
+		   (w->reg_loop_cnt + (u32)(s.reg_done - w->prev_reg_done));
+	act = rtl9603d_pbo_wedge_eval(w, &s);
+	if (act == WEDGE_ACT_EXHAUSTED)
+		dev_err(p->dev, "PBO_US wedge recovery budget exhausted (%u/%u); leaving hardware until manual pbo_init\n",
+			w->recoveries, EPON_WEDGE_MAX_REC);
+	else if (act == WEDGE_ACT_RECOVER)
+		rtl9603d_pbo_wedge_log_and_recover(p, &s,
+						   (u32)(s.gate0 - prev_gate),
+						   (u32)(s.rx_err - prev_rx_err),
+						   reg_loop);
+}
+
+static void rtl9603d_epon_handle_pending(struct rtl9603d_pon *p,
+					 unsigned long bits)
+{
 	if (test_bit(EPON_PEND_DEREG, &bits)) {
 		(void)rtl9603d_epon_llid_set(p, 0, false,
 					     RTL9603D_EPON_LLID_NONE, NULL);
@@ -1263,48 +1438,83 @@ static void rtl9603d_epon_work_fn(struct work_struct *work)
 		dev_info(p->dev, "EPON registration refused by OLT (Nack)\n");
 		rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_REFUSED);
 	}
+}
+
+static void rtl9603d_epon_update_los(struct rtl9603d_pon *p, u32 rx, int los)
+{
+	if (los == p->last_los)
+		return;
+	if (los) {
+		rtl9603d_epon_los_drop_all(p);
+		p->oam_up = false;
+		dev_info(p->dev, "EPON LOS (rx_state=0x%03x)\n", rx & 0x1ffU);
+		rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_LOS);
+	} else {
+		dev_info(p->dev, "EPON signal lock (rx_state=0x%03x)\n", rx & 0x1ffU);
+		rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_SIGNAL);
+	}
+	p->last_los = los;
+}
+
+static void rtl9603d_epon_update_llid0(struct rtl9603d_pon *p, bool *valid_out)
+{
+	u16 llid = RTL9603D_EPON_LLID_NONE;
+	bool valid = false;
+
+	rtl9603d_epon_llid_get(p, 0, NULL, &llid, &valid);
+	*valid_out = valid;
+	if (valid && !(p->llid_flows & BIT(0))) {
+		rtl9603d_epon_llid_drain_data(p, 0);
+		if (!p->data_hold)
+			rtl9603d_epon_llid_flows(p, 0, true);
+		else
+			p->llid_flows |= BIT(0);
+		p->cnt_reg_done++;
+		dev_info(p->dev, "EPON LLID0 registered (0x%04x, flows=%s)\n",
+			 llid, p->data_hold ? "held" : "open");
+		rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_REGISTERED);
+	} else if (!valid && (p->llid_flows & BIT(0))) {
+		rtl9603d_epon_llid_flows(p, 0, false);
+		p->oam_up = false;
+		p->cnt_dereg++;
+		dev_info(p->dev, "EPON LLID0 cleared by MAC\n");
+		rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_DEREGISTERED);
+	}
+}
+
+static void rtl9603d_epon_work_fn(struct work_struct *work)
+{
+	struct rtl9603d_pon *p = container_of(to_delayed_work(work),
+					      struct rtl9603d_pon, epon_work);
+	unsigned long bits;
+	bool valid = false;
+	u32 rx;
+	int los;
+	unsigned int next_ms = EPON_WATCH_IDLE_MS;
+
+	mutex_lock(&p->lock);
+	if (p->removing || !p->epon_mode) {
+		mutex_unlock(&p->lock);
+		return;
+	}
+
+	bits = xchg(&p->pending, 0);
+	rtl9603d_epon_poll_intr(p);
+	rtl9603d_epon_handle_pending(p, bits);
 
 	rx = readl(p->serdes + RTL9603D_SDS_EXT_REG29);
 	los = ((rx >> 4) & 0xfU) != 1U;
-	if (los != p->last_los) {
-		if (los) {
-			rtl9603d_epon_los_drop_all(p);
-			p->oam_up = false;
-			dev_info(p->dev, "EPON LOS (rx_state=0x%03x)\n", rx & 0x1ffU);
-			rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_LOS);
-		} else {
-			dev_info(p->dev, "EPON signal lock (rx_state=0x%03x)\n", rx & 0x1ffU);
-			rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_SIGNAL);
-		}
-		p->last_los = los;
-	}
-
+	rtl9603d_epon_update_los(p, rx, los);
 	rtl9603d_epon_cdr_tick(p, rx);
 
 	if (!los) {
-		rtl9603d_epon_llid_get(p, 0, NULL, &llid, &valid);
-		if (valid && !(p->llid_flows & BIT(0))) {
-			rtl9603d_epon_llid_drain_data(p, 0);
-			if (!p->data_hold)
-				rtl9603d_epon_llid_flows(p, 0, true);
-			else
-				p->llid_flows |= BIT(0);
-			p->cnt_reg_done++;
-			dev_info(p->dev, "EPON LLID0 registered (0x%04x, flows=%s)\n",
-				 llid, p->data_hold ? "held" : "open");
-			rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_REGISTERED);
-		} else if (!valid && (p->llid_flows & BIT(0))) {
-			rtl9603d_epon_llid_flows(p, 0, false);
-			p->oam_up = false;
-			p->cnt_dereg++;
-			dev_info(p->dev, "EPON LLID0 cleared by MAC\n");
-			rtl9603d_epon_event_push(p, 0, RTL9603D_EPON_EV_DEREGISTERED);
-		}
+		rtl9603d_epon_update_llid0(p, &valid);
 		if (!valid)
 			next_ms = EPON_WATCH_FAST_MS;
 	} else {
 		next_ms = EPON_WATCH_FAST_MS;
 	}
+	rtl9603d_pbo_wedge_tick(p, los, valid);
 
 	schedule_delayed_work(&p->epon_work, msecs_to_jiffies(next_ms));
 	mutex_unlock(&p->lock);
@@ -1531,6 +1741,7 @@ static int rtl9603d_apply_mode(struct rtl9603d_pon *p, bool epon, bool start_wor
 	p->laser_tx_held = false;
 	p->oam_up = false;
 	p->llid_flows = 0;
+	rtl9603d_pbo_wedge_reset(&p->pbo_wedge);
 
 	regmap_update_bits(p->switch_regmap, RTL9603D_SERDES_PON_CTRL,
 			   RTL9603D_SERDES_PON_CTRL_MODE,
@@ -2198,6 +2409,7 @@ static int rtl9603d_epon_status_show(struct seq_file *s, void *unused)
 	unsigned int i;
 
 	(void)unused;
+	mutex_lock(&p->lock);
 	regmap_read(p->switch_regmap, RTL9603D_SERDES_PON_CTRL, &pon_ctrl);
 	regmap_read(p->switch_regmap, RTL9603D_EPON_CTRL, &fec);
 	regmap_read(p->switch_regmap, RTL9603D_EPON_RGSTR1, &rg1);
@@ -2298,6 +2510,7 @@ static int rtl9603d_epon_status_show(struct seq_file *s, void *unused)
 	}
 	rtl9603d_seq_gpio_regs(s, p);
 	rtl9603d_seq_ben_cfg(s, p);
+	mutex_unlock(&p->lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(rtl9603d_epon_status);
@@ -2529,6 +2742,8 @@ static ssize_t rtl9603d_pbo_init_write(struct file *file,
 	(void)ubuf; (void)ppos;
 	mutex_lock(&p->lock);
 	err = rtl9603d_pbo_enable_clk_and_init(p);
+	if (!err)
+		rtl9603d_pbo_wedge_reset(&p->pbo_wedge);
 	mutex_unlock(&p->lock);
 	if (err)
 		dev_warn(p->dev, "runtime pbo_init failed: %d\n", err);
@@ -2541,6 +2756,7 @@ static const struct file_operations rtl9603d_pbo_init_fops = {
 	.owner = THIS_MODULE,
 	.open  = simple_open,
 	.write = rtl9603d_pbo_init_write,
+	.llseek = noop_llseek,
 };
 
 static ssize_t rtl9603d_epon_init_write(struct file *file,
@@ -2665,27 +2881,48 @@ static const struct pon_omci_port_ops rtl9603d_omci_ops = {
 	.tx = rtl9603d_omci_tx,
 };
 
-static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
-{
-	u32 us_stat, ds_stat;
-	int err_us, err_ds;
+static void rtl9603d_pbo_rmw(struct rtl9603d_pon *p, u32 off, u32 mask, u32 val);
 
-	if (!p->pktbuf_on || !p->pbo || !p->pbo_us_phys || !p->pbo_ds_phys)
-		return -ENODEV;
+static void rtl9603d_pbo_gmii_disable(struct rtl9603d_pon *p, bool cold_init)
+{
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
+	if (cold_init) {
+		writel(RTL9603D_PBO_IO_CMD_0_US_SDK_VAL &
+		       ~RTL9603D_PBO_IO_GMII_EN_MASK,
+		       p->pbo + RTL9603D_PBO_US_DMA_CTRL);
+		writel(RTL9603D_PBO_IO_CMD_0_DS_SDK_VAL &
+		       ~RTL9603D_PBO_IO_GMII_EN_MASK,
+		       p->pbo + RTL9603D_PBO_DS_DMA_CTRL);
+	}
+}
+
+static void rtl9603d_pbo_program_base(struct rtl9603d_pon *p)
+{
+	u32 us_fec = 0;
+
+	if (p->pbo_ready)
+		us_fec = readl(p->pbo + RTL9603D_PBO_US_CTRL) &
+			 RTL9603D_PBO_CTL_US_FEC_ON;
 
 	writel((u32)p->pbo_us_phys, p->pbo + RTL9603D_PBO_US_DRAM_BASE);
 	writel((u32)p->pbo_ds_phys, p->pbo + RTL9603D_PBO_DS_DRAM_BASE);
-
-	writel(RTL9603D_PBO_CTL_PBUF_EN | RTL9603D_PBO_CTL_STOP_RXC_EN |
+	writel(RTL9603D_PBO_CTL_STOP_RXC_EN | us_fec |
 	       (p->epon_mode ? RTL9603D_PBO_CTL_EPON_MODE : 0),
 	       p->pbo + RTL9603D_PBO_US_CTRL);
-	writel((readl(p->pbo + RTL9603D_PBO_DS_CTRL) & ~RTL9603D_PBO_CTL_EPON_MODE) |
-	       RTL9603D_PBO_CTL_PBUF_EN |
-	       (p->epon_mode ? RTL9603D_PBO_CTL_EPON_MODE : 0),
-	       p->pbo + RTL9603D_PBO_DS_CTRL);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL,
+			 RTL9603D_PBO_CTL_EPON_MODE | RTL9603D_PBO_CTL_PBUF_EN,
+			 p->epon_mode ? RTL9603D_PBO_CTL_EPON_MODE : 0);
+}
 
-	writel(0x90101070, p->pbo + RTL9603D_PBO_US_DMA_CTRL);
-	writel(0x90081070, p->pbo + RTL9603D_PBO_DS_DMA_CTRL);
+static int rtl9603d_pbo_wait_init_done(struct rtl9603d_pon *p, const char *tag)
+{
+	u32 us_stat = 0, ds_stat = 0;
+	int err_us, err_ds;
 
 	err_us = readl_poll_timeout(p->pbo + RTL9603D_PBO_US_STAT, us_stat,
 				    us_stat & RTL9603D_PBO_STAT_INIT_DONE,
@@ -2693,13 +2930,33 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 	err_ds = readl_poll_timeout(p->pbo + RTL9603D_PBO_DS_STAT, ds_stat,
 				    ds_stat & RTL9603D_PBO_STAT_INIT_DONE,
 				    50, 50000);
-
 	if (err_us || err_ds) {
-		dev_warn(p->dev, "PBO init timeout: us=0x%08x ds=0x%08x\n",
-			 us_stat, ds_stat);
+		p->pbo_ready = false;
+		dev_warn(p->dev, "%s timeout: us=0x%08x ds=0x%08x\n",
+			 tag, us_stat, ds_stat);
 		rtl9603d_tx_safety_cutoff(p, "pbo_init_timeout");
 		return err_us ?: err_ds;
 	}
+	return 0;
+}
+
+static void rtl9603d_pbo_apply_sdk_mac_cfg(struct rtl9603d_pon *p)
+{
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_MAC_CFG,
+			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_MAC_CFG,
+			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
+	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_US_TX_CFG);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_RX_CFG,
+			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
+	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_DS_TX_CFG);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_RX_CFG,
+			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
+}
+
+static void rtl9603d_pbo_post_cold_init(struct rtl9603d_pon *p)
+{
+	bool valid = false;
 
 	/* Track OAM (flow 8), data (0..7), data0 (0), and SIDs 9..127 in groups 0..3. */
 	writel(BIT(rtl9603d_epon_oam_flow(0)),
@@ -2714,7 +2971,69 @@ static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
 	p->pbo_ready = true;
 	rtl9603d_pbo_us_sched_reset(p);
 	rtl9603d_pbo_mode_apply(p);
+	if (p->epon_mode && (p->llid_flows & BIT(0)) && !p->data_hold) {
+		rtl9603d_epon_llid_get(p, 0, NULL, NULL, &valid);
+		if (valid)
+			rtl9603d_epon_llid_flows(p, 0, true);
+	}
+}
+
+static void rtl9603d_pbo_gmii_enable(struct rtl9603d_pon *p, bool cold_init)
+{
+	if (cold_init) {
+		writel(RTL9603D_PBO_IO_CMD_0_US_SDK_VAL,
+		       p->pbo + RTL9603D_PBO_US_DMA_CTRL);
+		writel(RTL9603D_PBO_IO_CMD_0_DS_SDK_VAL,
+		       p->pbo + RTL9603D_PBO_DS_DMA_CTRL);
+		return;
+	}
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK,
+			 RTL9603D_PBO_IO_GMII_EN_MASK);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
+			 RTL9603D_PBO_IO_GMII_EN_MASK,
+			 RTL9603D_PBO_IO_GMII_EN_MASK);
+}
+
+/*
+ * Shared RTL9607C SDK PBO init/reset sequence (docs/PBO_8100_DEBUG.md,
+ * dal_rtl9607c_pbo.c:2466-2772). Leaves PROBE_SELECT_US/DS bit 6 out of the
+ * reset path because R_DBG_FUNC_SEL is unverified for burst-wedge prevention
+ * and pbo_diag "sdk" recovered hardware without touching it.
+ */
+static int rtl9603d_pbo_sdk_reset(struct rtl9603d_pon *p, bool cold_init)
+{
+	int err;
+
+	if (!p->pbo)
+		return -ENODEV;
+
+	rtl9603d_pbo_gmii_disable(p, cold_init);
+	if (cold_init)
+		rtl9603d_pbo_program_base(p);
+
+	writel(RTL9603D_PBO_USFIFO_SDK_VAL, p->pbo + RTL9603D_PBO_US_FIFO_CFG);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
+			 RTL9603D_PBO_CTL_PBUF_EN);
+	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
+			 RTL9603D_PBO_CTL_PBUF_EN);
+
+	err = rtl9603d_pbo_wait_init_done(p, cold_init ? "PBO init" : "pbo_diag sdk");
+	if (err)
+		return err;
+
+	rtl9603d_pbo_apply_sdk_mac_cfg(p);
+	if (cold_init)
+		rtl9603d_pbo_post_cold_init(p);
+	rtl9603d_pbo_gmii_enable(p, cold_init);
 	return 0;
+}
+
+static int rtl9603d_pbo_init(struct rtl9603d_pon *p)
+{
+	if (!p->pktbuf_on || !p->pbo || !p->pbo_us_phys || !p->pbo_ds_phys)
+		return -ENODEV;
+	return rtl9603d_pbo_sdk_reset(p, true);
 }
 
 static void rtl9603d_oam_dump_entry(struct seq_file *s,
@@ -2795,6 +3114,7 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 	unsigned long flags;
 
 	(void)unused;
+	mutex_lock(&p->lock);
 	regmap_read(p->switch_regmap, RTL9603D_RMA_CTRL01, &rma1);
 	regmap_read(p->switch_regmap, RTL9603D_RMA_CTRL02, &rma2);
 	regmap_read(p->switch_regmap, RTL9603D_OAM_PARSER, &op);
@@ -2928,6 +3248,7 @@ static int rtl9603d_oam_dump_show(struct seq_file *s, void *unused)
 			   aft, ing, vctl, svctl, pb45, egr5, egr9, mlen5, txerr5, misc);
 	}
 	rtl9603d_oam_dump_cf_dbg(s, p);
+	mutex_unlock(&p->lock);
 
 	rx_cnt = READ_ONCE(p->oam_rx_seq);
 	start = rx_cnt > OAM_DUMP_SLOTS ? rx_cnt - OAM_DUMP_SLOTS : 0;
@@ -3082,65 +3403,21 @@ static int rtl9603d_pbo_diag_aer(struct rtl9603d_pon *p, bool enable)
 
 static int rtl9603d_pbo_diag_sdk(struct rtl9603d_pon *p)
 {
-	u32 us_stat, ds_stat;
-	int err_us, err_ds;
+	int err;
 
 	if (!p->pbo_ready || !p->pbo)
 		return -ENODEV;
-
-	/* Mirror dal_rtl9607c_pbo_init ordering while preserving DRAM/mode bits. */
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
-			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
-			 RTL9603D_PBO_IO_GMII_EN_MASK, 0);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN, 0);
-
-	writel(RTL9603D_PBO_USFIFO_SDK_VAL, p->pbo + RTL9603D_PBO_US_FIFO_CFG);
-
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
-			 RTL9603D_PBO_CTL_PBUF_EN);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_CTRL, RTL9603D_PBO_CTL_PBUF_EN,
-			 RTL9603D_PBO_CTL_PBUF_EN);
-
-	err_us = readl_poll_timeout(p->pbo + RTL9603D_PBO_US_STAT, us_stat,
-				    us_stat & RTL9603D_PBO_STAT_INIT_DONE,
-				    50, 50000);
-	err_ds = readl_poll_timeout(p->pbo + RTL9603D_PBO_DS_STAT, ds_stat,
-				    ds_stat & RTL9603D_PBO_STAT_INIT_DONE,
-				    50, 50000);
-	if (err_us || err_ds) {
-		dev_warn(p->dev, "pbo_diag sdk timeout: us=0x%08x ds=0x%08x\n",
-			 us_stat, ds_stat);
-		rtl9603d_tx_safety_cutoff(p, "pbo_init_timeout");
-		return err_us ?: err_ds;
-	}
-
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_MAC_CFG,
-			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_MAC_CFG,
-			 RTL9603D_PBO_CFG_SDK_BITS, RTL9603D_PBO_CFG_SDK_BITS);
-	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_US_TX_CFG);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_RX_CFG,
-			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
-	writel(RTL9603D_PBO_TX_CFG_SDK_VAL, p->pbo + RTL9603D_PBO_DS_TX_CFG);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_RX_CFG,
-			 RTL9603D_PBO_RX_AER, RTL9603D_PBO_RX_AER);
-
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_US_DMA_CTRL,
-			 RTL9603D_PBO_IO_GMII_EN_MASK,
-			 RTL9603D_PBO_IO_GMII_EN_MASK);
-	rtl9603d_pbo_rmw(p, RTL9603D_PBO_DS_DMA_CTRL,
-			 RTL9603D_PBO_IO_GMII_EN_MASK,
-			 RTL9603D_PBO_IO_GMII_EN_MASK);
+	err = rtl9603d_pbo_sdk_reset(p, false);
+	if (err)
+		return err;
+	rtl9603d_pbo_wedge_reset(&p->pbo_wedge);
 	dev_info(p->dev, "pbo_diag sdk applied (laser stays %u)\n", p->laser_on);
 	return 0;
 }
 
-static int rtl9603d_pbo_diag_vlan(struct rtl9603d_pon *p, char *args)
+static int rtl9603d_parse_vlan_args(char *args, unsigned int v[2])
 {
 	char *tok;
-	unsigned int v[2];
 	int i = 0;
 
 	while ((tok = strsep(&args, " \t")) != NULL) {
@@ -3152,13 +3429,28 @@ static int rtl9603d_pbo_diag_vlan(struct rtl9603d_pon *p, char *args)
 	}
 	if (i != 2 || v[0] > 3U || v[1] > 1U)
 		return -EINVAL;
+	return 0;
+}
 
-	regmap_update_bits(p->switch_regmap,
-			   RTL9603D_SW_VLAN_EGR_TAG(RTL9603D_PORT_PON),
-			   RTL9603D_SW_VLAN_EGR_TAG_MASK, v[0]);
-	regmap_update_bits(p->switch_regmap, RTL9603D_SW_VLAN_CTRL,
-			   RTL9603D_SW_VLAN_CTRL_FILTER,
-			   v[1] ? RTL9603D_SW_VLAN_CTRL_FILTER : 0);
+static int rtl9603d_pbo_diag_vlan(struct rtl9603d_pon *p, char *args)
+{
+	unsigned int v[2];
+	int err;
+
+	err = rtl9603d_parse_vlan_args(args, v);
+	if (err)
+		return err;
+
+	err = regmap_update_bits(p->switch_regmap,
+				 RTL9603D_SW_VLAN_EGR_TAG(RTL9603D_PORT_PON),
+				 RTL9603D_SW_VLAN_EGR_TAG_MASK, v[0]);
+	if (err)
+		return err;
+	err = regmap_update_bits(p->switch_regmap, RTL9603D_SW_VLAN_CTRL,
+				 RTL9603D_SW_VLAN_CTRL_FILTER,
+				 v[1] ? RTL9603D_SW_VLAN_CTRL_FILTER : 0);
+	if (err)
+		return err;
 	dev_info(p->dev, "pbo_diag vlan egr5=%u vfilt=%u\n", v[0], v[1]);
 	return 0;
 }

@@ -139,19 +139,20 @@ _set_pon_address() {
 	cur_mac=$(cat /sys/class/net/pon0/address 2>/dev/null | tr 'A-F' 'a-f')
 	target_mac=""
 
-	if _valid_unicast_mac "$wan_mac" && [ "$wan_mac" != "$lan_mac" ]; then
+	if _valid_unicast_mac "$wan_mac" && [ "$wan_mac" != "$lan_mac" ] && [ "$wan_mac" != "$epon_mac" ]; then
 		target_mac="$wan_mac"
-	elif _valid_unicast_mac "$epon_mac" && [ "$epon_mac" != "$lan_mac" ]; then
-		target_mac="$epon_mac"
 	elif _valid_unicast_mac "$lan_mac" && [ -r /lib/functions/system.sh ]; then
 		# shellcheck source=/dev/null
 		. /lib/functions/system.sh
 		target_mac=$(macaddr_setbit_la "$(macaddr_add "$lan_mac" 1)" 2>/dev/null | tr 'A-F' 'a-f')
+		if [ "$target_mac" = "$epon_mac" ] || [ "$target_mac" = "$lan_mac" ]; then
+			target_mac=$(macaddr_setbit_la "$(macaddr_add "$lan_mac" 2)" 2>/dev/null | tr 'A-F' 'a-f')
+		fi
 	fi
 
-	if _valid_unicast_mac "$target_mac" && [ "$target_mac" != "$lan_mac" ] && [ "$target_mac" != "$cur_mac" ]; then
+	if _valid_unicast_mac "$target_mac" && [ "$target_mac" != "$lan_mac" ] && [ "$target_mac" != "$epon_mac" ] && [ "$target_mac" != "$cur_mac" ]; then
 		ip link set dev pon0 down 2>/dev/null
 		ip link set dev pon0 address "$target_mac" 2>/dev/null && \
-			logger -t hg323dac-tune "pon0 MAC set (isolated from br-lan)"
+			logger -t hg323dac-tune "pon0 MAC set (isolated from br-lan and epon_mac)"
 	fi
 }

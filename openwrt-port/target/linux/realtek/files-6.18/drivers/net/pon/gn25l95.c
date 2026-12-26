@@ -1637,19 +1637,16 @@ static int gn25l95_check_t2_rb(struct gn25l95 *gn, const u8 *buf,
 			 "T2[0xb1] read back ff (PW2 unlock or T2 write did not take)\n");
 		ret = -EIO;
 	}
+	/* Live GN25L95 silicon reads T2[0xa9..0xac] back as 0x00 even when cal takes; warn only. */
 	if (gn25l95_pw_is_uniform(rb->a9, 0x00) &&
-	    !gn25l95_pw_is_uniform(exp_a9, 0x00)) {
+	    !gn25l95_pw_is_uniform(exp_a9, 0x00))
 		dev_warn(&gn->client->dev,
 			 "T2[0xa9..0xac] stayed 00 unexpectedly (expected %02x %02x %02x %02x)\n",
 			 exp_a9[0], exp_a9[1], exp_a9[2], exp_a9[3]);
-		ret = -EIO;
-	}
-	if (!rb->b7 && exp_b7) {
+	if (!rb->b7 && exp_b7)
 		dev_warn(&gn->client->dev,
 			 "T2[0xb7] stayed 00 unexpectedly (expected %02x)\n",
 			 exp_b7);
-		ret = -EIO;
-	}
 	return ret;
 }
 

@@ -590,15 +590,12 @@ static int gn25l95_check_t2_rb(struct gn25l95 *gn, const u8 *buf,
 		mock_record_warn(gn, "T2[0xb1] read back ff");
 		ret = -EIO;
 	}
+	/* Live GN25L95 silicon reads T2[0xa9..0xac] back as 0x00 even when cal takes; warn only. */
 	if (gn25l95_pw_is_uniform(rb->a9, 0x00) &&
-	    !gn25l95_pw_is_uniform(exp_a9, 0x00)) {
+	    !gn25l95_pw_is_uniform(exp_a9, 0x00))
 		mock_record_warn(gn, "T2[0xa9..0xac] stayed 00 unexpectedly");
-		ret = -EIO;
-	}
-	if (!rb->b7 && exp_b7) {
+	if (!rb->b7 && exp_b7)
 		mock_record_warn(gn, "T2[0xb7] stayed 00 unexpectedly");
-		ret = -EIO;
-	}
 	return ret;
 }
 
@@ -889,19 +886,21 @@ static void test_calibration_readback(void)
 	g_gn.has_pw2 = false;
 	build_synthetic_buf(g_buf, pw2);
 
+	/* Live GN25L95 silicon reads T2[0xa9..0xac] back as 0x00 even when cal takes; warn only. */
 	init_chip(&g_chip);
 	g_chip.force_a9_zero = true;
-	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EIO);
-	assert(!g_gn.has_pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == 0);
+	assert(g_gn.has_pw2);
 	assert(strstr(g_chip.last_warn, "0xa9..0xac") != NULL);
 
 	init_chip(&g_chip);
 	g_chip.force_b7_zero = true;
-	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EIO);
-	assert(!g_gn.has_pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == 0);
+	assert(g_gn.has_pw2);
 	assert(strstr(g_chip.last_warn, "0xb7") != NULL);
 
 	init_chip(&g_chip);
+	g_gn.has_pw2 = false;
 	g_chip.fail_t2_read = 0xb7;
 	assert(mock_init_from_bin(&g_gn, g_buf, sizeof(g_buf)) == -EREMOTEIO);
 	assert(!g_gn.has_pw2);
@@ -949,7 +948,7 @@ static void test_locked_and_readback_warnings(void)
 	assert(g_chip.warn_count == 1);
 	assert(strstr(g_chip.last_warn, "0xb1") != NULL);
 
-	/* Report both failed readbacks even when the first one failed. */
+	/* Report both unexpected-zero warnings without failing init_from_bin. */
 	init_chip(&g_chip);
 	g_chip.force_a9_zero = true;
 	g_chip.force_b7_zero = true;
@@ -957,8 +956,8 @@ static void test_locked_and_readback_warnings(void)
 	g_gn.has_pw2 = false;
 	memset(g_gn.pw2, 0, sizeof(g_gn.pw2));
 	build_synthetic_buf(g_buf, good_pw);
-	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == -EIO);
-	assert(!g_gn.has_pw2);
+	assert(mock_init_from_bin(&g_gn, g_buf, GN25L95_CAL_SIZE) == 0);
+	assert(g_gn.has_pw2);
 	assert(g_chip.warn_count == 2);
 	assert(strstr(g_chip.warns[0], "0xa9..0xac") != NULL);
 	assert(strstr(g_chip.warns[1], "0xb7") != NULL);

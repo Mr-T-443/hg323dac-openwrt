@@ -167,10 +167,17 @@ int cfg_load(struct oamd_cfg *c, const char *conf_dir)
 		return -1;
 	if (conf_dir)
 		uci_set_confdir(ctx, conf_dir);
-	if ((uci_load(ctx, "hg323dac", &pkg) != UCI_OK || !pkg) &&
-	    (uci_load(ctx, "gr6011", &pkg) != UCI_OK || !pkg)) {
-		uci_free_context(ctx);
-		return -1;
+	if (uci_load(ctx, "hg323dac", &pkg) != UCI_OK || !pkg) {
+		if (pkg) {
+			uci_unload(ctx, pkg);
+			pkg = NULL;
+		}
+		if (uci_load(ctx, "gr6011", &pkg) != UCI_OK || !pkg) {
+			if (pkg)
+				uci_unload(ctx, pkg);
+			uci_free_context(ctx);
+			return -1;
+		}
 	}
 	sec = uci_lookup_section(ctx, pkg, "pon");
 	if (sec) {
@@ -206,15 +213,60 @@ static char *trim(char *s)
 	return s;
 }
 
+static FILE *cfg_open_file(const char *conf_dir)
+{
+	static const char *const names[2] = { "hg323dac", "gr6011" };
+	const char *dir = conf_dir ? conf_dir : "/etc/config";
+	char path[256];
+	unsigned i;
+
+	for (i = 0; i < 2; i++) {
+		int n = snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+
+		if (n > 0 && n < (int)sizeof(path)) {
+			FILE *fp = fopen(path, "r");
+
+			if (fp)
+				return fp;
+		}
+	}
+	return NULL;
+}
+
+static int cfg_parse_section(char *p)
+{
+	char *t = trim(p + 7);
+	char *name = strpbrk(t, " \t");
+
+	if (!name)
+		return strcmp(t, "pon") == 0;
+	*name++ = '\0';
+	return strcmp(trim(t), "pon") == 0 && strcmp(trim(name), "pon") == 0;
+}
+
+static void cfg_parse_option(struct oamd_cfg *c, char *p)
+{
+	char *k = p + 7, *v;
+
+	while (*k && isspace((unsigned char)*k))
+		k++;
+	v = k;
+	while (*v && !isspace((unsigned char)*v))
+		v++;
+	if (!*v)
+		return;
+	*v++ = '\0';
+	apply_kv(c, k, trim(v));
+}
+
 int cfg_load(struct oamd_cfg *c, const char *conf_dir)
 {
-	char path[256], line[256];
+	char line[256];
 	FILE *fp;
 	int in_pon = 0;
 
 	cfg_defaults(c);
-	snprintf(path, sizeof(path), "%s/gr6011", conf_dir ? conf_dir : "/etc/config");
-	fp = fopen(path, "r");
+	fp = cfg_open_file(conf_dir);
 	if (!fp)
 		return -1;
 	while (fgets(line, sizeof(line), fp)) {
@@ -222,32 +274,10 @@ int cfg_load(struct oamd_cfg *c, const char *conf_dir)
 
 		if (p[0] == '#' || p[0] == '\0')
 			continue;
-		if (strncmp(p, "config ", 7) == 0) {
-			char *t = trim(p + 7);
-			char *name = strpbrk(t, " \t");
-
-			if (name) {
-				*name++ = '\0';
-				in_pon = (strcmp(trim(t), "pon") == 0 &&
-					  strcmp(trim(name), "pon") == 0);
-			} else {
-				in_pon = (strcmp(t, "pon") == 0);
-			}
-			continue;
-		}
-		if (in_pon && strncmp(p, "option ", 7) == 0) {
-			char *k = p + 7, *v;
-
-			while (*k && isspace((unsigned char)*k))
-				k++;
-			v = k;
-			while (*v && !isspace((unsigned char)*v))
-				v++;
-			if (*v) {
-				*v++ = '\0';
-				apply_kv(c, k, trim(v));
-			}
-		}
+		if (strncmp(p, "config ", 7) == 0)
+			in_pon = cfg_parse_section(p);
+		else if (in_pon && strncmp(p, "option ", 7) == 0)
+			cfg_parse_option(c, p);
 	}
 	fclose(fp);
 	if (!(c->mac[0] | c->mac[1] | c->mac[2] | c->mac[3] | c->mac[4] | c->mac[5]))

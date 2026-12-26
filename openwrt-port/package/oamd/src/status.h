@@ -29,6 +29,8 @@ struct status_in {
 	uint32_t signal, laser, host_link;
 	int llid_known;
 	uint32_t registered, llid;
+	uint32_t reg_events, reg_no_oam_streak;
+	const char *last_reset_reason;
 	const struct oam_link *link;
 	const struct ctc *ctc;
 	const struct tk *tk;

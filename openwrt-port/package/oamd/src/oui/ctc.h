@@ -164,9 +164,13 @@ struct ctc {
 	uint8_t version;                /* agreed, 0 before */
 	uint8_t tlv_ext, tlv_ver, tlv_list;     /* of the TLV being answered */
 	uint8_t tlv_oui[3];
+	uint32_t disc_agrees;           /* times CTC version agreed */
+	uint32_t last_agree_sets;       /* cnt.set_vars at last agreement */
+	uint32_t agrees_no_prov;        /* repeated agrees without SET_REQ */
 
 	/* Authentication. */
 	uint8_t auth;                   /* enum ctc_auth */
+	uint8_t auth_implicit;          /* 1: auth OK came from set_implies_auth */
 	uint8_t auth_fail_type;
 	uint8_t sets_unauthed;
 

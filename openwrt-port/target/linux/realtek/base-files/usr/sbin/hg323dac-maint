@@ -125,7 +125,7 @@ cmd_pon_health() {
 				echo "oamd=stopped"
 			fi
 		else
-			printf '%s\n' "$oamd_out" | grep -E '^(state|auth|registered|oam_complete|deregistered|los) ' || true
+			printf '%s\n' "$oamd_out" | grep -E '^(state|auth|registered|oam_complete|deregistered|los|oam_lost|reg_events|reg_no_oam_streak|ctc_agrees_no_prov) ' || true
 		fi
 	fi
 
@@ -156,10 +156,19 @@ check_backoff() {
 		allow_at=0
 		cur_wait=$MIN_BACKOFF_S
 	}
-	if [ "$now" -lt "${allow_at:-0}" ] 2>/dev/null; then
+	case "${allow_at:-}" in
+	''|*[!0-9]*) allow_at=0 ;;
+	esac
+	case "${now:-}" in
+	''|*[!0-9]*) now=0 ;;
+	esac
+	if [ "$now" -lt "$allow_at" ] 2>/dev/null; then
 		rem=$((allow_at - now))
-		log_msg "reconnect: backing off (${rem}s remaining)"
-		return 1
+		if [ "$rem" -le "$MAX_BACKOFF_S" ]; then
+			log_msg "reconnect: backing off (${rem}s remaining)"
+			return 1
+		fi
+		rm -f "$BACKOFF_FILE"
 	fi
 	return 0
 }
@@ -173,6 +182,9 @@ update_backoff() {
 	cur_wait=$MIN_BACKOFF_S
 	if [ -r "$BACKOFF_FILE" ]; then
 		read -r _ prev_wait < "$BACKOFF_FILE" 2>/dev/null || prev_wait=$MIN_BACKOFF_S
+		case "${prev_wait:-}" in
+		''|*[!0-9]*) prev_wait=$MIN_BACKOFF_S ;;
+		esac
 		cur_wait=$((prev_wait * 2))
 		[ "$cur_wait" -gt "$MAX_BACKOFF_S" ] && cur_wait=$MAX_BACKOFF_S
 	fi

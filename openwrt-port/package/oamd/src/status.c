@@ -71,7 +71,7 @@ unsigned status_text(const struct status_in *in, char *buf, unsigned max)
 		st_x(&x, in->llid, 4);
 		st_c(&x, '\n');
 	}
-	st_ku(&x, "oam_complete", (uint32_t)oam_disc_done(&in->link->disc));
+	st_ku(&x, "oam_complete", (uint32_t)in->link->up);
 	if (in->link->disc.remote_valid)
 		st_hex(&x, "olt_oui", in->link->disc.remote.oui, 3, ':');
 	st_s(&x, "ctc_version ");
@@ -98,11 +98,16 @@ unsigned status_text(const struct status_in *in, char *buf, unsigned max)
 	if (in->ctc->ds_rate_len)
 		st_hex(&x, "olt_downstream_limit", in->ctc->ds_rate, in->ctc->ds_rate_len, 0);
 	st_ku(&x, "register_tries", in->link->cnt.reg_tries);
+	st_ku(&x, "reg_events", in->reg_events);
+	st_ku(&x, "reg_no_oam_streak", in->reg_no_oam_streak);
+	st_kv(&x, "last_reset_reason", in->last_reset_reason ? in->last_reset_reason : "none");
 	st_ku(&x, "register_refused", in->link->cnt.reg_refused);
 	st_ku(&x, "deregistered", in->link->cnt.deregistered);
 	st_ku(&x, "los", in->link->cnt.los);
 	st_ku(&x, "oam_lost", in->link->cnt.lost_links);
 	st_ku(&x, "oam_completions", in->link->cnt.completions);
+	st_ku(&x, "ctc_disc_agrees", in->ctc->disc_agrees);
+	st_ku(&x, "ctc_agrees_no_prov", in->ctc->agrees_no_prov);
 	st_ku(&x, "oam_rx", in->link->cnt.rx);
 	st_ku(&x, "oam_tx", in->link->cnt.tx);
 	st_ku(&x, "oam_dropped", in->link->cnt.dropped);

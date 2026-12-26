@@ -180,6 +180,33 @@ static void churn_draw(struct ctc *c)
 	c->churn_key[2] = (uint8_t)r;
 }
 
+static int is_pow2_u32(uint32_t v)
+{
+	return v != 0u && (v & (v - 1u)) == 0u;
+}
+
+static void note_ctc_agree(struct ctc *c)
+{
+	c->disc_agrees++;
+	if (c->disc_agrees > 1u && c->cnt.set_vars == c->last_agree_sets) {
+		c->agrees_no_prov++;
+		if (is_pow2_u32(c->agrees_no_prov)) {
+			char line[UTIL_LINE_MAX];
+			struct txt x = { line, 0, sizeof line };
+
+			line[0] = 0;
+			x_s(&x, "CTC version agreed again without re-provisioning (repeat #");
+			x_u(&x, c->agrees_no_prov);
+			x_c(&x, ')');
+			note(c, line);
+		}
+	} else {
+		c->agrees_no_prov = 0;
+		note(c, "CTC version agreed");
+	}
+	c->last_agree_sets = c->cnt.set_vars;
+}
+
 /* What a new registration starts from: the version is negotiated again,
  * the OLT authenticates again, and FEC is off until the OLT turns it on,
  * as the stock firmware starts every link. What the OLT configured stays:
@@ -188,8 +215,14 @@ static void link_start(struct ctc *c)
 {
 	c->disc_state = 1;
 	c->version = 0;
-	if (c->auth != CTC_AUTH_NONE)
+	c->sets_unauthed = 0;
+	c->auth_fail_type = 0;
+	if (c->auth_implicit) {
+		c->auth = CTC_AUTH_NONE;
+		c->auth_implicit = 0;
+	} else if (c->auth != CTC_AUTH_NONE) {
 		c->auth = CTC_AUTH_WAITING;
+	}
 	c->churn_idx = 0;
 	c->churn_any = 0;
 	churn_draw(c);
@@ -264,12 +297,52 @@ void ctc_tick(struct oam_link *l, void *priv, uint32_t now_ms)
  * answer says which. Agreed: nothing is added to an Information OAMPDU any
  * more, unless the OLT sends a list again, which starts over.
  */
+static uint32_t ctc_send_offer(struct ctc *c, const uint8_t *body, uint8_t ver,
+			       uint8_t *out, uint32_t room)
+{
+	unsigned i;
+
+	if (room < 27)
+		return 0;
+	c->disc_state = 2;
+	out[0] = OAM_TLV_ORG;
+	out[1] = 27;
+	copy(out + 2, body, 3);
+	out[5] = ctc_version_supported(body, ver) ? 1 : 0;
+	out[6] = 0;
+	for (i = 0; i < 5; i++)
+		copy(out + 7 + 4 * i, ctc_versions[i], 4);
+	return 27;
+}
+
+static uint32_t ctc_handle_offer(struct ctc *c, const uint8_t *body, uint8_t ext,
+				 uint8_t ver, uint8_t *out, uint32_t room)
+{
+	int ok = ctc_version_supported(body, ver) && ext == 1;
+
+	if (room < 7)
+		return 0;
+	if (ok) {
+		c->disc_state = 3;
+		c->version = ver;
+		note_ctc_agree(c);
+	} else {
+		c->disc_state = 1;
+	}
+	out[0] = OAM_TLV_ORG;
+	out[1] = 7;
+	copy(out + 2, body, 3);
+	out[5] = ok ? 1 : 0;
+	out[6] = ver;
+	return 7;
+}
+
 uint32_t ctc_info(struct oam_link *l, void *priv, const uint8_t *body, uint32_t blen,
 		  uint8_t *out, uint32_t room)
 {
 	struct ctc *c = priv;
 	uint8_t ext, ver;
-	unsigned i, entries;
+	unsigned entries;
 
 	(void)l;
 	if (blen < 5)
@@ -280,45 +353,15 @@ uint32_t ctc_info(struct oam_link *l, void *priv, const uint8_t *body, uint32_t 
 		return 0;
 	entries = (blen - 5) / 4;
 
-	switch (c->disc_state) {
-	case 1:
-		if (room < 27)
-			return 0;
-		c->disc_state = 2;
-		out[0] = OAM_TLV_ORG;
-		out[1] = 27;
-		copy(out + 2, body, 3);
-		out[5] = ctc_version_supported(body, ver) ? 1 : 0;
-		out[6] = 0;
-		for (i = 0; i < 5; i++)
-			copy(out + 7 + 4 * i, ctc_versions[i], 4);
-		return 27;
-	case 2: {
-		int ok = ctc_version_supported(body, ver) && ext == 1;
-
-		if (room < 7)
-			return 0;
-		if (ok) {
-			c->disc_state = 3;
-			c->version = ver;
-			note(c, "CTC version agreed");
-		} else {
-			c->disc_state = 1;
-		}
-		out[0] = OAM_TLV_ORG;
-		out[1] = 7;
-		copy(out + 2, body, 3);
-		out[5] = ok ? 1 : 0;
-		out[6] = ver;
-		return 7;
+	if (c->disc_state == 1)
+		return ctc_send_offer(c, body, ver, out, room);
+	if (c->disc_state == 2)
+		return ctc_handle_offer(c, body, ext, ver, out, room);
+	if (entries >= 1 && ext == 1) {
+		link_start(c);
+		return ctc_send_offer(c, body, ver, out, room);
 	}
-	default:
-		if (entries >= 1 && ext == 1) {
-			c->disc_state = 1;
-			c->version = 0;
-		}
-		return 0;
-	}
+	return 0;
 }
 
 /* ---- object instances -------------------------------------------------- */
@@ -1631,6 +1674,7 @@ static void set_implies_auth(struct ctc *c)
 		return;
 	if (++c->sets_unauthed >= 3) {
 		c->auth = CTC_AUTH_OK;
+		c->auth_implicit = 1;
 		note(c, "the OLT provisions without authenticating: taken as accepted");
 	}
 }
@@ -1762,6 +1806,8 @@ static void auth(struct ctc *c, const uint8_t *d, uint32_t len, struct wr *w)
 	case 0x01:
 		if (dlen < 1)
 			return;
+		c->auth_implicit = 0;
+		c->sets_unauthed = 0;
 		c->auth = CTC_AUTH_WAITING;
 		if (d[3] != 0x01) {
 			if (!wr_fits(w, 5))
@@ -1791,11 +1837,14 @@ static void auth(struct ctc *c, const uint8_t *d, uint32_t len, struct wr *w)
 		if (c->auth != CTC_AUTH_OK)
 			note(c, "authenticated by the OLT");
 		c->auth = CTC_AUTH_OK;
+		c->auth_implicit = 0;
+		c->sets_unauthed = 0;
 		return;
 	case 0x04:
 		if (c->auth != CTC_AUTH_FAILED)
 			note(c, "the OLT refused the LOID or the password");
 		c->auth = CTC_AUTH_FAILED;
+		c->auth_implicit = 0;
 		c->auth_fail_type = dlen ? d[3] : 0;
 		return;
 	}

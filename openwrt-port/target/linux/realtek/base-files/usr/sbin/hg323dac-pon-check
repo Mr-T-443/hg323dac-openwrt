@@ -1,31 +1,327 @@
 #!/bin/sh
-# One-command HG323DAC v4.1 optical / EPON / PON0 / LAN health summary (read-only).
+# One-command HG323DAC v4.1 optical / EPON / PON0 / VLAN-MAC / LAN health summary.
+# STRICTLY READ-ONLY: zero mutations, zero sysfs/debugfs/laser writes.
 
-echo "=== NETWORK ==="
-ip -4 addr show br-lan 2>/dev/null | grep -E "br-lan|inet "
-for p in lan1 lan2 pon0; do
-	[ -d "/sys/class/net/$p" ] && echo "$p state=$(cat /sys/class/net/$p/operstate 2>/dev/null) carrier=$(cat /sys/class/net/$p/carrier 2>/dev/null) speed=$(cat /sys/class/net/$p/speed 2>/dev/null) mtu=$(cat /sys/class/net/$p/mtu 2>/dev/null)"
-done
-irq=$(awk -F: '/eth0$/ {gsub(/ /,"",$1); print $1; exit}' /proc/interrupts)
-[ -n "$irq" ] && echo "eth0 irq=$irq smp_affinity=$(cat /proc/irq/$irq/smp_affinity)"
+SYS_NET="${PON_CHECK_SYS_NET:-/sys/class/net}"
+SYS_HWMON="${PON_CHECK_SYS_HWMON:-/sys/class/hwmon}"
+PROC_DIR="${PON_CHECK_PROC:-/proc}"
+DBG_DIR="${PON_CHECK_DBG_DIR:-/sys/kernel/debug/rtl9603d-pon}"
+DBG_DIR2="${PON_CHECK_DBG_DIR2:-}"
+OAMD_BIN="${PON_CHECK_OAMD:-/usr/sbin/oamd}"
+IP_CMD="${PON_CHECK_IP:-ip}"
+DMESG_CMD="${PON_CHECK_DMESG:-dmesg}"
+SAMPLE_DELAY="${PON_CHECK_DELAY:-1}"
 
-echo "=== GN25L95 DDM (hwmon) ==="
-for h in /sys/class/hwmon/hwmon*; do
-	[ -r "$h/name" ] && echo "--- $(basename "$h"): $(cat "$h/name") ---"
-	for f in temp1_input in0_input curr1_input power1_input power2_input; do
-		[ -r "$h/$f" ] && echo "  $f=$(cat "$h/$f")"
-	done
-done
-
-echo "=== EPON STATUS ==="
-cat /sys/kernel/debug/rtl9603d-pon/epon_status 2>/dev/null || echo "debugfs missing"
-
-echo "=== OAMD ==="
-if [ -x /usr/sbin/oamd ]; then
-	/usr/sbin/oamd -s 2>/dev/null || echo "oamd not running (epon_mac unset or bench mode)"
-else
-	echo "oamd not installed"
+case "$SAMPLE_DELAY" in
+''|*[!0-9]*) SAMPLE_DELAY=1 ;;
+esac
+if [ "$SAMPLE_DELAY" -gt 10 ]; then
+	SAMPLE_DELAY=10
 fi
 
+read_file_text() {
+	if [ -r "$1" ]; then
+		cat "$1" 2>/dev/null
+	fi
+}
+
+extract_metrics() {
+	# Args: epon_text status_text
+	# Outputs: oam_up reg rpt0 gate0 us_rx_good us_rx_err us_tx_sid sram
+	printf '%s\n__STATUS__\n%s\n' "$1" "$2" | awk '
+	function getnum(line, key,    s) {
+		if (match(line, key "=[0-9]+")) {
+			s = substr(line, RSTART, RLENGTH)
+			sub("^[^=]+=", "", s)
+			return s
+		}
+		return ""
+	}
+	function getsram(line,    s) {
+		if (match(line, "sram=[0-9]+")) {
+			s = substr(line, RSTART, RLENGTH)
+			sub(/^sram=/, "", s)
+			return s
+		}
+		return ""
+	}
+	$0 == "__STATUS__" { sec = 1; next }
+	sec == 0 && $1 == "oam_up" && $2 ~ /^[0-9]+$/ { oam_up = $2 }
+	sec == 1 && /^cfg:/ {
+		v = getnum($0, "oam_up")
+		if (oam_up == "" && v != "") oam_up = v
+	}
+	sec == 0 && /^cnt_032ea8 / {
+		v = getnum($0, "rpt0"); if (v != "") rpt0 = v
+		v = getnum($0, "gate0"); if (v != "") gate0 = v
+	}
+	sec == 0 && /^oam_rx=/ {
+		v = getnum($0, "reg_done"); if (v != "") reg = v
+	}
+	sec == 1 && /^cnt:/ {
+		v = getnum($0, "reg"); if (reg == "" && v != "") reg = v
+	}
+	sec == 1 && /^pbo_cnt:/ {
+		v = getnum($0, "us_rx_good"); if (v != "") us_good = v
+		v = getnum($0, "us_rx_err"); if (v != "") us_err = v
+		v = getnum($0, "us_tx_sid"); if (v != "") us_tx = v
+	}
+	(sec == 0 && /^pbo_pool /) || (sec == 1 && /^pbo: us_pool=/) {
+		v = getsram($0); if (v != "") sram = v
+	}
+	END {
+		printf "%s %s %s %s %s %s %s %s\n",
+			(oam_up == "" ? "-" : oam_up),
+			(reg == "" ? "-" : reg),
+			(rpt0 == "" ? "-" : rpt0),
+			(gate0 == "" ? "-" : gate0),
+			(us_good == "" ? "-" : us_good),
+			(us_err == "" ? "-" : us_err),
+			(us_tx == "" ? "-" : us_tx),
+			(sram == "" ? "-" : sram)
+	}'
+}
+
+evaluate_pon_deltas() {
+	# Args: m1 m2 have_s2
+	awk -v m1="$1" -v m2="$2" -v have_s2="$3" '
+	function u32_delta(a, b) {
+		if (a == "-" || b == "-") return "na"
+		a += 0; b += 0
+		if (b >= a) return b - a
+		if (a >= 2147483648 && b < 2147483648)
+			return (4294967296 - a) + b
+		return "reset"
+	}
+	function isnum(v) { return (v != "na" && v != "reset" && v != "") }
+	BEGIN {
+		split(m1, a, " ")
+		split(m2, b, " ")
+		oam1 = a[1]; reg1 = a[2]; rpt1 = a[3]; gate1 = a[4]
+		good1 = a[5]; err1 = a[6]; sid1 = a[7]; sram1 = a[8]
+		if (have_s2 == "1") {
+			oam2 = b[1]; reg2 = b[2]; rpt2 = b[3]; gate2 = b[4]
+			good2 = b[5]; err2 = b[6]; sid2 = b[7]; sram2 = b[8]
+		} else {
+			oam2 = oam1; reg2 = reg1; rpt2 = rpt1; gate2 = gate1
+			good2 = good1; err2 = err1; sid2 = sid1; sram2 = sram1
+		}
+
+		d_reg = (have_s2 == "1") ? u32_delta(reg1, reg2) : "na"
+		d_rpt = (have_s2 == "1") ? u32_delta(rpt1, rpt2) : "na"
+		d_gate = (have_s2 == "1") ? u32_delta(gate1, gate2) : "na"
+		d_good = (have_s2 == "1") ? u32_delta(good1, good2) : "na"
+		d_err = (have_s2 == "1") ? u32_delta(err1, err2) : "na"
+		d_sid = (have_s2 == "1") ? u32_delta(sid1, sid2) : "na"
+
+		if (d_reg == "reset" || d_rpt == "reset" || d_gate == "reset" ||
+		    d_good == "reset" || d_err == "reset" || d_sid == "reset") {
+			print "INFO: COUNTER_RESET detected (reg_d=" d_reg " gate0_d=" d_gate " rpt0_d=" d_rpt " us_tx_sid_d=" d_sid " us_rx_err_d=" d_err ")"
+		}
+
+		if (oam2 == "0") {
+			if (isnum(d_reg) && d_reg > 0) {
+				print "WARN: OAM_REG_LOOP oam_up=0 reg=" reg2 " delta_reg=" d_reg " (registration climbing without OAM up)"
+			} else if (reg2 != "-" && (reg2 + 0) >= 3) {
+				print "WARN: OAM_REG_LOOP oam_up=0 reg=" reg2 " delta_reg=" d_reg " (repeated registrations with OAM down)"
+			}
+		}
+
+		reasons = ""
+		if (isnum(d_gate) && isnum(d_rpt) && d_gate > 0 && d_rpt == 0)
+			reasons = reasons (reasons ? "," : "") "rpt0_stalled_while_gate0_advances"
+		if (isnum(d_sid) && d_sid == 0 &&
+		    ((isnum(d_gate) && d_gate > 0) || (isnum(d_good) && d_good > 0)))
+			reasons = reasons (reasons ? "," : "") "us_tx_sid_stalled"
+		if (isnum(d_err) && d_err > 0)
+			reasons = reasons (reasons ? "," : "") "rising_us_rx_err"
+		if (have_s2 == "1" && sram1 != "-" && sram2 != "-" && (sram2 + 0) > (sram1 + 0))
+			reasons = reasons (reasons ? "," : "") "us_pool_sram_growth"
+
+		if (reasons != "") {
+			print "WARN: PBO_US_WEDGE " reasons " (gate0_d=" d_gate " rpt0_d=" d_rpt " us_tx_sid_d=" d_sid " us_rx_err_d=" d_err " sram=" sram1 "->" sram2 ")"
+		} else if (have_s2 == "1") {
+			print "OK: pbo_us_healthy (gate0_d=" d_gate " rpt0_d=" d_rpt " us_tx_sid_d=" d_sid " us_rx_err_d=" d_err " sram=" sram1 "->" sram2 ")"
+		} else {
+			print "INFO: single_sample oam_up=" oam1 " reg=" reg1 " sram=" sram1
+		}
+	}'
+}
+
+check_vlan_macs() {
+	pon0_ifidx=""
+	if [ -r "$SYS_NET/pon0/ifindex" ]; then
+		pon0_ifidx=$(cat "$SYS_NET/pon0/ifindex" 2>/dev/null)
+	fi
+
+	vlan_rows=""
+	for d in "$SYS_NET"/*; do
+		[ -d "$d" ] || continue
+		iface=$(basename "$d")
+		[ "$iface" = "pon0" ] && continue
+		is_vlan=0
+		case "$iface" in
+		pon0.*) is_vlan=1 ;;
+		*)
+			if [ -n "$pon0_ifidx" ] && [ -r "$d/iflink" ] && [ -r "$d/ifindex" ]; then
+				ifl=$(cat "$d/iflink" 2>/dev/null)
+				ifi=$(cat "$d/ifindex" 2>/dev/null)
+				if [ "$ifl" = "$pon0_ifidx" ] && [ "$ifi" != "$pon0_ifidx" ]; then
+					is_vlan=1
+				fi
+			fi
+			;;
+		esac
+		[ "$is_vlan" -eq 1 ] || continue
+		mac=""
+		if [ -r "$d/address" ]; then
+			mac=$(tr 'A-F' 'a-f' < "$d/address" 2>/dev/null | tr -d ' \t\r\n')
+		fi
+		[ -n "$mac" ] || continue
+		[ "$mac" = "00:00:00:00:00:00" ] && continue
+		echo "vlan_if=$iface mac=$mac"
+		vlan_rows="${vlan_rows}${iface} ${mac}
+"
+	done
+
+	if [ -z "$vlan_rows" ]; then
+		echo "INFO: vlan_subinterfaces=0"
+		return 0
+	fi
+	printf '%s' "$vlan_rows" | awk '
+	NF == 2 {
+		cnt++
+		if (seen[$2] != "") {
+			seen[$2] = seen[$2] "," $1
+		} else {
+			seen[$2] = $1
+		}
+		n[$2]++
+	}
+	END {
+		dup = 0
+		for (m in n) {
+			if (n[m] >= 2) {
+				print "WARN: DUPLICATE_MAC mac=" m " ifaces=" seen[m]
+				dup++
+			}
+		}
+		if (dup == 0) {
+			if (cnt >= 2)
+				print "OK: vlan_macs_unique count=" cnt
+			else
+				print "INFO: vlan_subinterfaces=" cnt
+		}
+	}'
+}
+
+check_oamd() {
+	if [ ! -x "$OAMD_BIN" ]; then
+		echo "oamd not installed"
+		return 0
+	fi
+	oamd_out=$("$OAMD_BIN" -s 2>/dev/null)
+	if [ -z "$oamd_out" ]; then
+		echo "oamd not running (epon_mac unset or bench mode)"
+		return 0
+	fi
+	printf '%s\n' "$oamd_out"
+	printf '%s\n' "$oamd_out" | awk '
+	$1 == "oam_complete" && $2 ~ /^[0-9]+$/ { oc = $2 }
+	$1 == "reg_no_oam_streak" && $2 ~ /^[0-9]+$/ { st = $2 }
+	$1 == "register_tries" && $2 ~ /^[0-9]+$/ { rt = $2 }
+	$1 == "ctc_agrees_no_prov" && $2 ~ /^[0-9]+$/ { cr = $2 }
+	END {
+		if (oc == "0" && (st + 0) >= 3)
+			print "WARN: OAM_REG_LOOP oamd oam_complete=0 reg_no_oam_streak=" st
+		else if (oc == "0" && st == "" && (rt + 0) >= 3)
+			print "WARN: OAM_REG_LOOP oamd oam_complete=0 register_tries=" rt
+		if ((cr + 0) > 0)
+			print "WARN: CTC_RESTART_NO_PROV count=" cr
+	}'
+}
+
+echo "=== NETWORK ==="
+if command -v "$IP_CMD" >/dev/null 2>&1; then
+	"$IP_CMD" -4 addr show br-lan 2>/dev/null | grep -E "br-lan|inet " || true
+fi
+if [ ! -d "$SYS_NET/pon0" ]; then
+	echo "WARN: pon0 interface missing (non-fatal)"
+fi
+for p in lan1 lan2 pon0; do
+	if [ -d "$SYS_NET/$p" ]; then
+		echo "$p state=$(read_file_text "$SYS_NET/$p/operstate") carrier=$(read_file_text "$SYS_NET/$p/carrier") speed=$(read_file_text "$SYS_NET/$p/speed") mtu=$(read_file_text "$SYS_NET/$p/mtu")"
+	fi
+done
+if [ -r "$PROC_DIR/interrupts" ]; then
+	irq=$(awk -F: '/eth0$/ {gsub(/ /,"",$1); print $1; exit}' "$PROC_DIR/interrupts")
+	if [ -n "$irq" ] && [ -r "$PROC_DIR/irq/$irq/smp_affinity" ]; then
+		echo "eth0 irq=$irq smp_affinity=$(read_file_text "$PROC_DIR/irq/$irq/smp_affinity")"
+	fi
+fi
+if [ -r "$SYS_NET/eth0/queues/rx-0/rps_cpus" ]; then
+	echo "eth0 rps_cpus=$(read_file_text "$SYS_NET/eth0/queues/rx-0/rps_cpus")"
+fi
+
+echo "=== PON0 VLAN MAC CHECK ==="
+check_vlan_macs
+
+echo "=== GN25L95 DDM (hwmon) ==="
+hw_found=0
+for h in "$SYS_HWMON"/hwmon*; do
+	if [ -r "$h/name" ]; then
+		hw_found=1
+		echo "--- $(basename "$h"): $(read_file_text "$h/name") ---"
+		for f in temp1_input in0_input curr1_input power1_input power2_input; do
+			if [ -r "$h/$f" ]; then
+				echo "  $f=$(read_file_text "$h/$f")"
+			fi
+		done
+	fi
+done
+if [ "$hw_found" -eq 0 ]; then
+	echo "INFO: no hwmon sensors present"
+fi
+
+echo "=== EPON STATUS ==="
+ep1=$(read_file_text "$DBG_DIR/epon_status")
+st1=$(read_file_text "$DBG_DIR/status")
+if [ -z "$ep1" ] && [ -z "$st1" ]; then
+	echo "WARN: debugfs missing ($DBG_DIR); skipping EPON/PBO checks"
+else
+	if [ -n "$ep1" ]; then
+		printf '%s\n' "$ep1"
+	else
+		echo "WARN: epon_status missing; using status only"
+	fi
+	m1=$(extract_metrics "$ep1" "$st1")
+	m2="$m1"
+	have_s2=0
+	if [ -n "$DBG_DIR2" ]; then
+		ep2=$(read_file_text "$DBG_DIR2/epon_status")
+		st2=$(read_file_text "$DBG_DIR2/status")
+		if [ -n "$ep2" ] || [ -n "$st2" ]; then
+			m2=$(extract_metrics "$ep2" "$st2")
+			have_s2=1
+		fi
+	elif [ "$SAMPLE_DELAY" -gt 0 ]; then
+		sleep "$SAMPLE_DELAY"
+		ep2=$(read_file_text "$DBG_DIR/epon_status")
+		st2=$(read_file_text "$DBG_DIR/status")
+		if [ -n "$ep2" ] || [ -n "$st2" ]; then
+			m2=$(extract_metrics "$ep2" "$st2")
+			have_s2=1
+		fi
+	fi
+	echo "=== PON HEALTH CHECKS ==="
+	evaluate_pon_deltas "$m1" "$m2" "$have_s2"
+fi
+
+echo "=== OAMD ==="
+check_oamd
+
 echo "=== DMESG PON/BOSA ==="
-dmesg | grep -iE "rtl9603d-pon|rtl9607c-pon|gn25l95|bosa|hg323dac-bosa|pon0" | tail -n 20
+if command -v "$DMESG_CMD" >/dev/null 2>&1; then
+	"$DMESG_CMD" 2>/dev/null | grep -iE "rtl9603d-pon|rtl9607c-pon|gn25l95|bosa|hg323dac-bosa|pon0" | tail -n 20 || true
+fi
+exit 0

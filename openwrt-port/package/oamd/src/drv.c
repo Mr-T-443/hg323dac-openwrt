@@ -47,8 +47,10 @@ int drv_recv(unsigned *idx, unsigned *event, uint8_t *buf, uint32_t buf_sz,
 	ssize_t n;
 	int pr;
 
-	if (drv_fd < 0 || !buf || buf_sz < RTL9603D_EPON_HDR_LEN)
+	if (drv_fd < 0)
 		return -EBADF;
+	if (!idx || !event || !len || !buf || buf_sz < RTL9603D_EPON_HDR_LEN)
+		return -EINVAL;
 
 	pfd.fd = drv_fd;
 	pfd.events = POLLIN;
@@ -211,8 +213,9 @@ int drv_mib_read(unsigned port, uint32_t offset, int is_64bit, uint64_t *val)
 
 static int read_sysfs_long(const char *dir, const char *attr, long *out)
 {
-	char path[320], buf[64];
+	char path[320], buf[64], *end = NULL;
 	FILE *fp;
+	long val;
 
 	if (snprintf(path, sizeof(path), "%s/%s", dir, attr) >= (int)sizeof(path))
 		return -1;
@@ -224,17 +227,33 @@ static int read_sysfs_long(const char *dir, const char *attr, long *out)
 		return -1;
 	}
 	fclose(fp);
-	*out = strtol(buf, NULL, 10);
+	errno = 0;
+	val = strtol(buf, &end, 10);
+	if (errno != 0 || end == buf)
+		return -1;
+	*out = val;
 	return 0;
 }
 
-static uint16_t clamp_u16(long v)
+static uint16_t clamp_mul_u16(long v, long mul)
 {
-	if (v < 0)
+	if (v <= 0 || mul <= 0)
 		return 0;
-	if (v > 65535)
+	if (v > 65535L / mul)
 		return 65535;
-	return (uint16_t)v;
+	return (uint16_t)(v * mul);
+}
+
+static uint16_t clamp_temp_sff(long temp_mc)
+{
+	long min_mc = (-32768L * 1000L) / 256L;
+	long max_mc = (32767L * 1000L) / 256L;
+
+	if (temp_mc < min_mc)
+		temp_mc = min_mc;
+	else if (temp_mc > max_mc)
+		temp_mc = max_mc;
+	return (uint16_t)(int16_t)((temp_mc * 256L) / 1000L);
 }
 
 static int find_gn25l95_hwmon(char *out, size_t sz)
@@ -260,10 +279,11 @@ static int find_gn25l95_hwmon(char *out, size_t sz)
 		if (fgets(name, sizeof(name), fp)) {
 			name[strcspn(name, "\r\n")] = '\0';
 			if (strcmp(name, "gn25l95") == 0) {
-				snprintf(out, sz, "/sys/class/hwmon/%s", de->d_name);
+				int n = snprintf(out, sz, "/sys/class/hwmon/%s", de->d_name);
+
 				fclose(fp);
 				closedir(d);
-				return 0;
+				return (n > 0 && n < (int)sz) ? 0 : -1;
 			}
 		}
 		fclose(fp);
@@ -278,6 +298,8 @@ int drv_optics(uint8_t out[10])
 	char hdir[288];
 	long temp_mc = 0, vcc_mv = 0, bias_ma = 0, tx_uw = 0, rx_uw = 0;
 
+	if (!out)
+		return -EINVAL;
 	if (find_gn25l95_hwmon(hdir, sizeof(hdir)) != 0)
 		return -ENODEV;
 	if (read_sysfs_long(hdir, "temp1_input", &temp_mc) != 0 ||
@@ -287,10 +309,10 @@ int drv_optics(uint8_t out[10])
 	    read_sysfs_long(hdir, "power2_input", &rx_uw) != 0)
 		return -EIO;
 
-	oam_put16(out + 0, (uint16_t)(int16_t)((temp_mc * 256L) / 1000L));
-	oam_put16(out + 2, clamp_u16(vcc_mv * 10L));
-	oam_put16(out + 4, clamp_u16(bias_ma * 500L));
-	oam_put16(out + 6, clamp_u16(tx_uw * 10L));
-	oam_put16(out + 8, clamp_u16(rx_uw * 10L));
+	oam_put16(out + 0, clamp_temp_sff(temp_mc));
+	oam_put16(out + 2, clamp_mul_u16(vcc_mv, 10L));
+	oam_put16(out + 4, clamp_mul_u16(bias_ma, 500L));
+	oam_put16(out + 6, clamp_mul_u16(tx_uw, 10L));
+	oam_put16(out + 8, clamp_mul_u16(rx_uw, 10L));
 	return 0;
 }

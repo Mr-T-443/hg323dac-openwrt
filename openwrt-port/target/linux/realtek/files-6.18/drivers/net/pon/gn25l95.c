@@ -755,11 +755,12 @@ static int gn25l95_power_level_preflight(const struct gn25l95 *gn,
 
 static int gn25l95_set_power_level_locked(struct gn25l95 *gn, unsigned int mode,
 					  bool measure, u16 *tx, u16 *bias,
-					  u8 *apc)
+					  u8 *apc, bool *measured_ok)
 {
 	u8 tabsel;
 	int err;
 
+	*measured_ok = false;
 	err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
 	if (err)
 		return err;
@@ -770,12 +771,12 @@ static int gn25l95_set_power_level_locked(struct gn25l95 *gn, unsigned int mode,
 	if (err)
 		return err;
 	if (measure)
-		gn25l95_tx_bias(gn, tx, bias);
+		*measured_ok = !gn25l95_tx_bias(gn, tx, bias);
 	*apc = mode ? gn->apcset[mode] : gn->apcset0;
 	return 0;
 }
 
-static void gn25l95_power_level_log(struct gn25l95 *gn, bool measure,
+static void gn25l95_power_level_log(struct gn25l95 *gn, bool measured_ok,
 				    unsigned int now, u16 tx, u16 bias, u8 apc)
 {
 	/*
@@ -783,7 +784,7 @@ static void gn25l95_power_level_log(struct gn25l95 *gn, bool measure,
 	 * serial-number requests for as long as the OLT does not answer, so
 	 * that line is rate-limited.
 	 */
-	if (measure)
+	if (measured_ok)
 		dev_info(&gn->client->dev,
 			 "transmit power level mode %u: %u.%u uW, bias %u.%02u mA, set point %02x\n",
 			 now, tx / 10, tx % 10, bias / 500, bias % 500 / 5,
@@ -798,26 +799,26 @@ static int gn25l95_set_power_level(struct pon_optics *optics, unsigned int mode,
 				   bool measure, unsigned int *now)
 {
 	struct gn25l95 *gn = container_of(optics, struct gn25l95, optics);
+	bool measured_ok = false;
 	u16 tx = 0, bias = 0;
 	u8 apc = 0;
 	int err;
 
 	scoped_guard(gn25l95, gn) {
-		if (mode == gn->mode) {
-			*now = mode;
-			return 0;
-		}
 		*now = gn25l95_cur_mode(gn);
+		if (gn->ref && mode == gn->mode)
+			return 0;
 		err = gn25l95_power_level_preflight(gn, mode, measure);
 		if (err)
 			return err;
 		err = gn25l95_set_power_level_locked(gn, mode, measure,
-						     &tx, &bias, &apc);
+						     &tx, &bias, &apc,
+						     &measured_ok);
 		*now = gn25l95_cur_mode(gn);
 	}
 
 	if (!err)
-		gn25l95_power_level_log(gn, measure, *now, tx, bias, apc);
+		gn25l95_power_level_log(gn, measured_ok, *now, tx, bias, apc);
 	return err;
 }
 
@@ -834,10 +835,12 @@ static int gn25l95_factory_read(struct gn25l95 *gn, u8 *er, u8 *apc)
 		return err;
 
 	/*
-	 * Unless both PERSIST_OFF bits are set, the part could copy a table
-	 * write into its EEPROM: nothing in the table is written then.
+	 * Unless both PERSIST_OFF bits are set and the byte is not stuck at
+	 * 0xff (locked/unreadable table), the part could copy a table write
+	 * into its EEPROM: nothing in the table is written then.
 	 */
-	if ((eectl & GN25L95_TBL2_PERSIST_OFF) != GN25L95_TBL2_PERSIST_OFF) {
+	if (eectl == 0xff ||
+	    (eectl & GN25L95_TBL2_PERSIST_OFF) != GN25L95_TBL2_PERSIST_OFF) {
 		dev_warn(&gn->client->dev,
 			 "EEPROM updates are enabled (C7h %02x); the configuration table is left alone rather than written to the EEPROM\n",
 			 eectl);
@@ -886,9 +889,11 @@ static int gn25l95_factory_apply(struct gn25l95 *gn, u8 er, u8 apc)
  */
 static int __gn25l95_factory(struct gn25l95 *gn)
 {
+	bool refused;
 	u8 tabsel, er, apc;
 	int err;
 
+	gn->refused = false;
 	err = gn25l95_read(gn, GN25L95_A2 + GN25L95_A2_PAGE, &tabsel);
 	if (err)
 		return err;
@@ -898,8 +903,11 @@ static int __gn25l95_factory(struct gn25l95 *gn)
 	if (!err)
 		err = gn25l95_factory_apply(gn, er, apc);
 
+	/* Preserve whether the failure came from a read-only bus or PERSIST_OFF. */
+	refused = gn->refused;
 	/* Leave the page select as it was found. */
 	gn25l95_t2_hide(gn, tabsel);
+	gn->refused = refused;
 	return err;
 }
 
@@ -1219,9 +1227,12 @@ static int gn25l95_t2_open(struct gn25l95 *gn)
 	if (err)
 		return err;
 	err = gn25l95_t2_unlock(gn) ?:
-	      gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, &eectl) ?:
-	      gn25l95_write(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST,
-			    eectl & ~GN25L95_TBL2_PERSIST_OFF);
+	      gn25l95_read(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST, &eectl);
+	if (!err && eectl == 0xff)
+		err = -EIO;
+	if (!err)
+		err = gn25l95_write(gn, GN25L95_A2 + GN25L95_TBL2_PERSIST,
+				    eectl & ~GN25L95_TBL2_PERSIST_OFF);
 	if (err) {
 		gn25l95_write_busy(gn, GN25L95_A2 + GN25L95_A2_PAGE, tabsel);
 		return err;
@@ -1277,7 +1288,13 @@ static int gn25l95_reset(struct gn25l95 *gn)
 	if (err)
 		return err;
 	err = gn25l95_write_changed(gn, GN25L95_A2 + GN25L95_A2_PAGE, 0x0b);
+	if (err)
+		return err;
 	msleep(GN25L95_RESET_MS);
+	gn->ref = false;
+	gn->mode = 0;
+	gn->p0 = 0;
+	memset(gn->apcset, 0, sizeof(gn->apcset));
 	for (i = 0; i < 4 && !err; i++)
 		err = gn25l95_write_busy(gn, GN25L95_A2 + GN25L95_A2_PASSWORD + i, 0xff);
 	err = err ?: gn25l95_write_busy(gn, GN25L95_A2 + GN25L95_A2_PAGE, tabsel);
@@ -1685,6 +1702,10 @@ static ssize_t gn25l95_init_from_bin_write(struct file *file,
 	}
 
 	guard(gn25l95)(gn);
+	if (gn->t2_open) {
+		kfree(buf);
+		return -EBUSY;
+	}
 	err = gn25l95_apply_init_bin(gn, buf, &rb, &non_default);
 	if (!err) {
 		gn->has_pw2 = non_default;

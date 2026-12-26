@@ -29,24 +29,32 @@ WS_PATCH_CONTENT = """--- a/src/websockets.c
 """
 
 
-def patch_makefile(mk_path: pathlib.Path) -> None:
-    if not mk_path.is_file():
-        raise SystemExit(f"mosquitto Makefile not found: {mk_path}")
-    src = mk_path.read_text()
-    orig = src
-
-    # 1. Add +libwebsockets-mbedtls dependency (and CONFLICTS:=mosquitto-ssl) to mosquitto-nossl.
+def patch_dependencies(src: str, mk_path: pathlib.Path) -> str:
+    # Match only the broker variant, including an empty definition.
     nossl_pat = re.compile(
-        r"(define Package/mosquitto-nossl\n.*?)(\nendef)",
-        re.S,
+        r"(^define Package/mosquitto-nossl$(?:(?!^define ).)*?)(\nendef$)",
+        re.S | re.M,
     )
     m = nossl_pat.search(src)
     if not m:
         raise SystemExit(f"unexpected mosquitto Makefile: missing Package/mosquitto-nossl in {mk_path}")
     block = m.group(1)
-    if "+libwebsockets-mbedtls" not in block:
-        block = block.rstrip("\n") + "\n    DEPENDS+= +libwebsockets-mbedtls\n    CONFLICTS:=mosquitto-ssl"
-        src = src[:m.start(1)] + block + src[m.end(1):]
+    active = "\n".join(line.partition("#")[0] for line in block.splitlines())
+    active = active.replace("\\\n", " ")
+    if re.search(r"(?i)^\s*DEPENDS[^\n]*openssl", active, re.M):
+        raise SystemExit(f"unexpected OpenSSL dependency in mosquitto-nossl in {mk_path}")
+    if not re.search(r"^\s*DEPENDS[^\n]*\+libwebsockets-mbedtls(?:\s|$)", active, re.M):
+        block += "\n    DEPENDS+= +libwebsockets-mbedtls"
+    if not re.search(r"^\s*CONFLICTS[^\n]*\bmosquitto-ssl\b", active, re.M):
+        block += "\n    CONFLICTS+= mosquitto-ssl"
+    return src[:m.start(1)] + block + src[m.end(1):]
+
+
+def patch_makefile(mk_path: pathlib.Path) -> None:
+    if not mk_path.is_file():
+        raise SystemExit(f"mosquitto Makefile not found: {mk_path}")
+    orig = mk_path.read_text()
+    src = patch_dependencies(orig, mk_path)
 
     # 2. Flip nossl CMake options to enable WebSockets without TLS/OpenSSL and drop unused extras.
     old_nossl_cmake = "CMAKE_OPTIONS += -DWITH_TLS=OFF -DWITH_WEBSOCKETS=OFF"
@@ -56,13 +64,14 @@ def patch_makefile(mk_path: pathlib.Path) -> None:
         "-DWITH_PLUGINS=OFF -DWITH_APPS=OFF -DWITH_CLIENTS=OFF"
     )
     new_nossl_cmake = prev_nossl_cmake + " -DWITH_TLS_PSK=OFF -DWITH_EC=OFF"
-    if new_nossl_cmake not in src:
-        if prev_nossl_cmake in src:
-            src = src.replace(prev_nossl_cmake, new_nossl_cmake, 1)
-        elif old_nossl_cmake in src:
-            src = src.replace(old_nossl_cmake, new_nossl_cmake, 1)
-        else:
-            raise SystemExit(f"unexpected mosquitto Makefile: missing nossl CMAKE_OPTIONS in {mk_path}")
+    # Only accept one active assignment. A comment or trailing override is unsafe.
+    options = list(re.finditer(r"^[ \t]*(CMAKE_OPTIONS \+= -DWITH_TLS=OFF[^\n]*)", src, re.M))
+    if len(options) != 1:
+        raise SystemExit(f"expected one nossl CMAKE_OPTIONS in {mk_path}")
+    option = options[0]
+    if option[1].strip() not in (old_nossl_cmake, prev_nossl_cmake, new_nossl_cmake):
+        raise SystemExit(f"unexpected nossl CMAKE_OPTIONS in {mk_path}")
+    src = src[:option.start(1)] + new_nossl_cmake + src[option.end(1):]
 
     if src != orig:
         mk_path.write_text(src)

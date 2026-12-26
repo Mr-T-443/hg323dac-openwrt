@@ -19,6 +19,11 @@ if not mk.is_file():
 
 src = mk.read_text()
 orig = src
+# Keep the rest of a MAKE_FLAGS line (including any continuation).
+src = re.sub(r"""\bEXTRA\s*=\s*["']?py-smbus["']?""", 'EXTRA=""', src)
+# Treat continued build dependencies as a single assignment.
+src = re.sub(r"^PKG_BUILD_DEPENDS(?:[^\\\n]|\\\n)*",
+             lambda m: m[0].replace("\\\n", " "), src, flags=re.M)
 
 # 1. Remove python-setuptools/host (or any python* token) from PKG_BUILD_DEPENDS.
 out_lines = []
@@ -26,6 +31,8 @@ skip_block = False
 for line in src.splitlines(keepends=True):
     stripped = line.strip()
     if skip_block:
+        if stripped.startswith("define "):
+            raise SystemExit(f"unterminated python3-smbus definition in {mk}")
         if stripped == "endef":
             skip_block = False
         continue
@@ -35,8 +42,8 @@ for line in src.splitlines(keepends=True):
     if re.match(r'^\$\(eval \$\(call (?:BuildPackage|Py3Package),python3-smbus\)\)$', stripped):
         continue
     if stripped.startswith("PKG_BUILD_DEPENDS"):
-        cleaned = re.sub(r'\s*python[^\s\\]*', '', line)
-        if re.match(r'^PKG_BUILD_DEPENDS\s*:?=\s*$', cleaned.strip()):
+        cleaned = re.sub(r'(?<![\w-])python[^\s\\]*', '', line)
+        if re.match(r'^PKG_BUILD_DEPENDS\s*[:+]?=\s*$', cleaned.strip()):
             continue
         out_lines.append(cleaned)
         continue
@@ -48,6 +55,9 @@ for line in src.splitlines(keepends=True):
         continue
     out_lines.append(line)
 
+if skip_block:
+    raise SystemExit(f"unterminated python3-smbus definition in {mk}")
+
 res = "".join(out_lines)
 if "BUILD_DYNAMIC_LIB" not in res:
     res = res.replace(
@@ -56,8 +66,11 @@ if "BUILD_DYNAMIC_LIB" not in res:
         1,
     )
 
-# Also force USE_STATIC_LIB=0 / skip py-smbus if MAKE_FLAGS already sets EXTRA.
-res = re.sub(r'EXTRA\s*=\s*["\']?py-smbus["\']?', 'EXTRA=""', res)
+active = "\n".join(line.partition("#")[0] for line in res.splitlines())
+if "BUILD_DYNAMIC_LIB" not in active or "include $(INCLUDE_DIR)/package.mk" not in active:
+    raise SystemExit(f"unexpected i2c-tools Makefile layout in {mk}")
+if re.search(r"python|py-smbus|Py3Build|Py3Package", active, re.I):
+    raise SystemExit(f"unhandled Python dependency in {mk}")
 
 if res != orig:
     mk.write_text(res)

@@ -51,6 +51,7 @@ struct pt_data {
 	int32_t bias_ma;
 	int32_t tx_uw;
 	int32_t rx_uw;
+	int has_soc_temp;
 	int32_t soc_mc;
 
 	char pon_state[16];
